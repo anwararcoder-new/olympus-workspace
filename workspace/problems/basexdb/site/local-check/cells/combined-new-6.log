@@ -21,7 +21,7 @@ WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
 [INFO] maven is executed in offline mode, Updating project files from SCM: skipped.
 [INFO] ShortRevision tag detected. The value is '7'.
-[INFO] Storing buildNumber: 15d4e61 at timestamp: 1796856490261
+[INFO] Storing buildNumber: 15d4e61 at timestamp: 1796858926417
 [WARNING] Cannot get the branch information from the git repository: 
 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
 
@@ -611,7 +611,6 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-/tmp/repo-tests.tOOiVx/tmp/Sandbox-100/dots/: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -645,7 +644,68 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 7.608 s -- in org.basex.core.MainMemDatabaseef072fTest
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+/tmp/repo-tests.nGs5mc/tmp/Sandbox-103/dots/: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 33.86 s -- in org.basex.core.MainMemDatabaseef072fTest
 [INFO] 
 [INFO] Results:
 [INFO] 
@@ -654,6 +714,6 @@ Sandbox.xml: Updates are not written back.
 [INFO] ------------------------------------------------------------------------
 [INFO] BUILD SUCCESS
 [INFO] ------------------------------------------------------------------------
-[INFO] Total time:  24.333 s
-[INFO] Finished at: 2026-12-09T22:48:33Z
+[INFO] Total time:  48.640 s
+[INFO] Finished at: 2026-12-09T23:29:34Z
 [INFO] ------------------------------------------------------------------------

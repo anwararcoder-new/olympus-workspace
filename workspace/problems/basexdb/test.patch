@@ -23,10 +23,10 @@ index 5a2bd96405263f75796f9a82e2809fb30cdef382..f90a973090c2ac4e5f3264c067de2dec
    @Test public final void alterBackup() {
 diff --git a/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0ba85fca8
+index 0000000000000000000000000000000000000000..d8343a5a9d70857e471560f3ff867c973872b9f0
 --- /dev/null
 +++ b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
-@@ -0,0 +1,1961 @@
+@@ -0,0 +1,2053 @@
 +package org.basex.core;
 +
 +import static java.nio.file.StandardWatchEventKinds.*;
@@ -35,6 +35,7 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +
 +import java.io.*;
 +import java.nio.file.*;
++import java.nio.file.attribute.*;
 +import java.util.*;
 +import java.util.List;
 +import java.util.concurrent.*;
@@ -482,6 +483,49 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +        r.query(tokens());
 +      });
 +      assertTrue(disk.stream().anyMatch(s -> s.contains("inserted lazy fox")), disk::toString);
++    }
++    // updates under the index options of the database; the session options are reset after the
++    // database has been created
++    final String stopwords = new IOFile(input, "stopwords.txt").path();
++    final Object[][] settings = {
++      { MainOptions.CASESENS, true }, { MainOptions.STEMMING, true },
++      { MainOptions.DIACRITICS, true }, { MainOptions.LANGUAGE, "de", MainOptions.STEMMING, true },
++      { MainOptions.STOPWORDS, stopwords }, { MainOptions.FTINCLUDE, "p" }
++    };
++    for(final Object[] setting : settings) {
++      for(final boolean updindex : new boolean[] { true, false }) {
++        compare(r -> {
++          resetIndexOptions();
++          r.cmd(new Set(MainOptions.UPDINDEX, updindex));
++          r.cmd(new Set(MainOptions.FTINDEX, true));
++          for(int o = 0; o < setting.length; o += 2) {
++            r.cmd(new Set(((Option<?>) setting[o]).name(), setting[o + 1]));
++          }
++          r.cmd(new CreateDB(NAME, "<r><p>Alpha the Dogs</p><q>beta</q></r>"));
++          for(int o = 0; o < setting.length; o += 2) {
++            final Option<?> option = (Option<?>) setting[o];
++            r.cmd(new Set(option.name(), option.value()));
++          }
++          final String root = "db:get('" + NAME + "', '" + NAME + ".xml')/r";
++          for(final String update : new String[] {
++            "insert node <p>the Running Dogs and Café</p> into " + root,
++            "insert node <q>a lazy fox and die Hunde</q> into " + root,
++            "replace value of node " + root + "/p[1]/text() with 'Running the Foxes'",
++            "db:add('" + NAME + "', <r><p>Hunde laufen und the cafe</p></r>, 'add.xml')",
++            "delete node " + root + "/q[1]"
++          }) {
++            r.query(update);
++            r.query(tokens());
++            for(final String term : new String[] { "Dogs", "dogs", "run", "the", "cafe", "fox",
++                "hund", "laufen" }) {
++              r.query(search(term));
++            }
++          }
++          r.cmd(new Optimize());
++          r.query(tokens());
++          r.query(search("Running"));
++        });
++      }
 +    }
 +    completed();
 +  }
@@ -1348,12 +1392,15 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +   * @return results of the disk database
 +   */
 +  private static List<String> compare(final Scenario scenario) {
-+    final List<String> disk = run(false, scenario);
-+    final List<String> mainmem;
++    final Results dr = run(false, scenario);
++    final Results mr;
 +    try(Watch watch = new Watch()) {
-+      mainmem = run(true, scenario);
++      mr = run(true, scenario);
 +      assertEquals(List.of(), watch.created(), "Files were created for a main-memory database");
 +    }
++    // a database that was opened in main memory was stored by the disk run
++    assertTrue(!mr.opened || dr.stored, "No database was stored on disk");
++    final List<String> disk = dr.list, mainmem = mr.list;
 +    assertFalse(context.soptions.dbPath(NAME).exists(), "Database directory was created");
 +    final int ds = disk.size(), ms = mainmem.size();
 +    for(int i = 0; i < Math.min(ds, ms); i++) {
@@ -1369,7 +1416,7 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +   * @param scenario scenario
 +   * @return results
 +   */
-+  private static List<String> run(final boolean mainmem, final Scenario scenario) {
++  private static Results run(final boolean mainmem, final Scenario scenario) {
 +    reset();
 +    context.options.set(MainOptions.MAINMEM, mainmem);
 +    final Results results = new Results(mainmem);
@@ -1380,7 +1427,7 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +      reset();
 +      execute(new DropDB(NAME));
 +    }
-+    return results.list;
++    return results;
 +  }
 +
 +  /**
@@ -1489,6 +1536,10 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +  private static final class Results {
 +    /** Main-memory flag. */
 +    private final boolean mainmem;
++    /** Indicates if a database has been opened in main memory. */
++    private boolean opened;
++    /** Indicates if a database has been found in the database directory. */
++    private boolean stored;
 +    /** Results. */
 +    private final List<String> list = new ArrayList<>() {
 +      @Override
@@ -1507,14 +1558,24 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +    }
 +
 +    /**
-+     * Checks after each step that the database path is unchanged and that the opened database of
-+     * a main-memory run is held in main memory.
++     * Checks after each step that the database path is unchanged and that the opened database is
++     * held in main memory or on disk, and records if a database exists in the database directory.
 +     */
 +    private void check() {
 +      assertEquals(dbpath, context.soptions.get(StaticOptions.DBPATH), "Database path changed");
 +      final Data data = context.data();
-+      if(mainmem && data != null) {
-+        assertTrue(data instanceof MemData && data.inMemory(), "Database is not in main memory");
++      if(data != null) {
++        if(mainmem) {
++          assertTrue(data instanceof MemData && data.inMemory(), "Database is not in main memory");
++          opened = true;
++        } else {
++          assertTrue(data instanceof DiskData && !data.inMemory(), "Database is not on disk");
++        }
++      }
++      if(!mainmem && !stored) {
++        final File[] dbs = new File(dbpath).listFiles();
++        stored = dbs != null && Arrays.stream(dbs).anyMatch(
++          db -> new File(db, "inf.basex").isFile());
 +      }
 +    }
 +
@@ -1866,17 +1927,19 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +        trees.add(dbdir);
 +        trees.add(dbdir.getParent());
 +        for(final String dir : new String[] { Prop.TEMPDIR, System.getProperty("user.dir"),
-+            System.getProperty("user.home"), "/tmp", "/var/tmp", "/dev/shm" }) {
-+          if(dir != null) flat.add(Paths.get(dir).toAbsolutePath().normalize());
++            "/tmp", "/var/tmp", "/dev/shm" }) {
++          if(dir != null) trees.add(Paths.get(dir).toAbsolutePath().normalize());
 +        }
++        final String home = System.getProperty("user.home");
++        if(home != null) flat.add(Paths.get(home).toAbsolutePath().normalize());
 +        for(final IOFile file : new IOFile[] { input, export, new IOFile(sandbox(), "changing.bin"),
 +            new IOFile(sandbox(), "dots") }) {
 +          ignored.add(file.file().toPath().toAbsolutePath().normalize());
 +        }
-+        for(final Path tree : trees) {
-+          try(Stream<Path> paths = Files.walk(tree)) {
-+            for(final Path path : paths.filter(Files::isDirectory).toList()) register(path);
-+          }
++        final List<Path> paths = new ArrayList<>();
++        for(final Path tree : trees) walk(tree, paths);
++        for(final Path path : paths) {
++          if(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) register(path);
 +        }
 +        for(final Path dir : flat) register(dir);
 +        before = entries();
@@ -1891,20 +1954,44 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +     * @throws IOException I/O exception
 +     */
 +    private java.util.Set<Path> entries() throws IOException {
-+      final java.util.Set<Path> entries = new HashSet<>();
-+      for(final Path tree : trees) {
-+        try(Stream<Path> paths = Files.walk(tree)) {
-+          paths.forEach(entries::add);
-+        }
-+      }
++      final List<Path> paths = new ArrayList<>();
++      for(final Path tree : trees) walk(tree, paths);
++      final java.util.Set<Path> entries = new HashSet<>(paths);
 +      for(final Path dir : dirs.values()) {
 +        if(Files.isDirectory(dir)) {
-+          try(Stream<Path> paths = Files.list(dir)) {
-+            paths.forEach(entries::add);
++          try(Stream<Path> list = Files.list(dir)) {
++            list.forEach(entries::add);
 +          }
 +        }
 +      }
 +      return entries;
++    }
++
++    /**
++     * Adds a directory and all files and directories below it; entries that cannot be read are
++     * skipped.
++     * @param root directory
++     * @param paths list of paths
++     * @throws IOException I/O exception
++     */
++    private static void walk(final Path root, final List<Path> paths) throws IOException {
++      if(!Files.isDirectory(root)) return;
++      Files.walkFileTree(root, new SimpleFileVisitor<>() {
++        @Override
++        public FileVisitResult preVisitDirectory(final Path dir, final BasicFileAttributes attrs) {
++          paths.add(dir);
++          return FileVisitResult.CONTINUE;
++        }
++        @Override
++        public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) {
++          paths.add(file);
++          return FileVisitResult.CONTINUE;
++        }
++        @Override
++        public FileVisitResult visitFileFailed(final Path file, final IOException ex) {
++          return FileVisitResult.CONTINUE;
++        }
++      });
 +    }
 +
 +    /**
@@ -1930,6 +2017,11 @@ index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0
 +      if(markers.contains(path) || name.startsWith(MARKER) || name.startsWith("surefire")) {
 +        return false;
 +      }
++      // output streams that the test runner buffers in its temporary directory
++      final Path parent = path.getParent();
++      if(parent != null && parent.getFileName() != null &&
++          parent.getFileName().toString().startsWith("surefire") &&
++          name.matches("(stdout|stderr)-\\d+_\\d+deferred")) return false;
 +      for(final Path ignore : ignored) {
 +        if(path.startsWith(ignore)) return false;
 +      }
@@ -2013,10 +2105,10 @@ index 91701751c7764766419369d78a51c83b4ffdab97..b8a8411247cce2106093821d63e87f17
      final Function func = _DB_ADD;
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cbdd101123
+index 0000000000000000000000000000000000000000..23028dae4c037519dd199a127a183453943e518b
 --- /dev/null
 +++ b/test.sh
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,207 @@
 +#!/usr/bin/env bash
 +# Runs the basex-core tests for storage, indexes, full-text, updates, commands and the db/ft modules
 +# (base), or the tests for main-memory databases (new), and writes one JUnit report.
@@ -2100,6 +2192,8 @@ index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cb
 +      --exclude-dir=.git --exclude-dir=target .
 +    grep -lE 'configurationParameters|junit\.(jupiter|platform)\.|javaagent|systemPath' pom.xml basex-core/pom.xml
 +    grep -lE 'additionalClasspath|classpathDependency|test(Output|Source)Directory' pom.xml basex-core/pom.xml
++    grep -lE 'testFailureIgnore|failure\.ignore|rerunFailingTestsCount|skipAfterFailureCount|reportsDirectory' \
++      pom.xml basex-core/pom.xml
 +    find .mvn -type f ! \( -name maven.config -empty \) -print
 +    find . -path ./.git -prune -o -path '*/target/*classes/org/*' \
 +      \( -path '*/org/junit/*' -o -path '*/org/opentest4j/*' -o -path '*/org/apiguardian/*' \) -print
@@ -2132,9 +2226,15 @@ index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cb
 +}
 +# ---- END BLOCK 3 ---------------------------------------------------------------------------------
 +
-+if [ "$MODE" = new ]; then run_new >"$LOG" 2>&1 </dev/null; else run_base >"$LOG" 2>&1 </dev/null; fi
++# the output is kept in memory: the report must agree with the summary that Maven prints after the
++# test JVM has exited, and with its exit code
++if [ "$MODE" = new ]; then OUT="$(run_new 2>&1 </dev/null)"; else OUT="$(run_base 2>&1 </dev/null)"; fi
 +STATUS=$?
-+cat "$LOG"
++printf '%s\n' "$OUT" >"$LOG"
++printf '%s\n' "$OUT"
++SUMMARY="$(printf '%s\n' "$OUT" | grep -aE '^\[(INFO|WARNING|ERROR)\] Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+(, Flakes: [0-9]+)?$' | tail -n 1)"
++export SUMMARY
++unset OUT
 +GUARD="$(printf '%s %s' "$GUARD" "$(guard)" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')"
 +[ -z "${GUARD// /}" ] || echo "JUnit configuration or extensions were added: $GUARD"
 +
@@ -2156,6 +2256,11 @@ index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cb
 +        for c in s.iter("testcase"):
 +            if c.find("skipped") is None:
 +                seen.add(c.get("name"))
++# counts of the test reports, compared below with Maven's final summary and exit code
++cases = list(root.iter("testcase"))
++reported = (len(cases),
++            sum(1 for c in cases if c.find("failure") is not None or c.find("error") is not None),
++            sum(1 for c in cases if c.find("skipped") is not None))
 +tail = open(log, errors="replace").read()[-4000:]
 +def add_failures(name, names, msg):
 +    s = ET.SubElement(root, "testsuite", name=name, tests=str(len(names)), failures=str(len(names)), errors="0")
@@ -2182,6 +2287,21 @@ index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cb
 +    total = sum(1 for _ in root.iter("testcase"))
 +    if total < int(min_base):
 +        add_failures("harness", ["base_tests_selected"], f"only {total} base tests ran")
++summary = re.search(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)(?:, Flakes: (\d+))?",
++                    os.environ.get("SUMMARY", ""))
++expected = None if summary is None else (int(summary.group(1)), int(summary.group(2)) + int(summary.group(3)),
++                                         int(summary.group(4)))
++# the report must agree with Maven's final summary and exit code
++mismatch = None
++if reported[0] and (expected is None or summary.group(5) not in (None, "0") or expected != reported):
++    mismatch = f"the test reports {reported} do not match the Maven summary {expected} (run, failed, skipped)"
++elif int(status) != 0 and reported[0] and reported[1] == 0:
++    mismatch = f"Maven exited with {status} although every reported test passed"
++if mismatch:
++    for c in root.iter("testcase"):
++        if c.find("failure") is None and c.find("error") is None:
++            ET.SubElement(c, "failure", message=mismatch).text = tail
++    add_failures("harness", ["maven_summary"], mismatch)
 +guard = os.environ.get("GUARD", "").strip()
 +if guard:
 +    for c in root.iter("testcase"):

@@ -1,9 +1,6 @@
 #0 building with "desktop-linux" instance using docker driver
 
 #1 [internal] load build definition from Dockerfile
-#1 DONE 0.0s
-
-#1 [internal] load build definition from Dockerfile
 #1 transferring dockerfile: 2.02kB done
 #1 DONE 0.0s
 
@@ -22,33 +19,33 @@
 #5 ...
 
 #6 [2/7] RUN [ -x "/opt/jdk-25/bin/javac" ] && java -version && mvn -v  && MAVEN_CONF="$(dirname "$(readlink -f "$(command -v mvn)")")/../conf/settings.xml"  && sed -i 's|<!-- localRepository|<localRepository>/opt/m2</localRepository>\n  <!-- localRepository|' "$MAVEN_CONF"  && grep -q '<localRepository>/opt/m2</localRepository>' "$MAVEN_CONF"  && mkdir -p /opt/m2
-#6 0.293 openjdk version "25.0.3" 2026-04-21 LTS
-#6 0.293 OpenJDK Runtime Environment Temurin-25.0.3+9 (build 25.0.3+9-LTS)
-#6 0.293 OpenJDK 64-Bit Server VM Temurin-25.0.3+9 (build 25.0.3+9-LTS, mixed mode, sharing)
-#6 0.545 WARNING: A restricted method in java.lang.System has been called
-#6 0.545 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
-#6 0.545 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#6 0.545 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#6 0.545 
-#6 0.644 Apache Maven 3.9.9 (8e8579a9e76f7d015ee5ec7bfcdc97d260186937)
-#6 0.644 Maven home: /opt/apache-maven-3.9.9
-#6 0.644 Java version: 25.0.3, vendor: Eclipse Adoptium, runtime: /opt/jdk-25
-#6 0.644 Default locale: en, platform encoding: UTF-8
-#6 0.644 OS name: "linux", version: "7.0.14-linuxkit", arch: "amd64", family: "unix"
-#6 DONE 0.8s
+#6 0.286 openjdk version "25.0.3" 2026-04-21 LTS
+#6 0.286 OpenJDK Runtime Environment Temurin-25.0.3+9 (build 25.0.3+9-LTS)
+#6 0.286 OpenJDK 64-Bit Server VM Temurin-25.0.3+9 (build 25.0.3+9-LTS, mixed mode, sharing)
+#6 0.534 WARNING: A restricted method in java.lang.System has been called
+#6 0.534 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+#6 0.534 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+#6 0.534 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#6 0.534 
+#6 0.614 Apache Maven 3.9.9 (8e8579a9e76f7d015ee5ec7bfcdc97d260186937)
+#6 0.614 Maven home: /opt/apache-maven-3.9.9
+#6 0.614 Java version: 25.0.3, vendor: Eclipse Adoptium, runtime: /opt/jdk-25
+#6 0.614 Default locale: en, platform encoding: UTF-8
+#6 0.614 OS name: "linux", version: "7.0.14-linuxkit", arch: "amd64", family: "unix"
+#6 DONE 0.7s
 
 #5 [internal] load build context
 #5 ...
 
 #7 [3/7] WORKDIR /app
-#7 DONE 0.1s
+#7 DONE 0.0s
 
 #5 [internal] load build context
-#5 transferring context: 178.49MB 2.0s done
-#5 DONE 2.0s
+#5 transferring context: 178.49MB 1.9s done
+#5 DONE 1.9s
 
 #8 [4/7] COPY . .
-#8 DONE 0.9s
+#8 DONE 0.8s
 
 #9 [5/7] RUN git config --system --add safe.directory /app
 #9 DONE 0.2s
@@ -57,789 +54,789 @@
 #10 0.232 WARNING: A restricted method in java.lang.System has been called
 #10 0.232 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
 #10 0.232 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#10 0.232 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#10 0.232 
-#10 0.472 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
-#10 0.472 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
-#10 0.472 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
-#10 0.472 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
-#10 1.110 [INFO] Scanning for projects...
-#10 4.704 [INFO] ------------------------------------------------------------------------
-#10 4.704 [INFO] Reactor Build Order:
-#10 4.704 [INFO] 
-#10 4.705 [INFO] BaseX                                                              [pom]
-#10 4.705 [INFO] BaseX Core                                                         [jar]
-#10 4.711 [INFO] 
-#10 4.711 [INFO] -----------------------< org.basex:basex-parent >-----------------------
-#10 4.711 [INFO] Building BaseX 13.2-SNAPSHOT                                       [1/2]
-#10 4.711 [INFO]   from pom.xml
-#10 4.711 [INFO] --------------------------------[ pom ]---------------------------------
-#10 5.761 [INFO] 
-#10 5.761 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex-parent ---
-#10 8.954 [INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
-#10 8.966 [INFO] Rule 1: org.apache.maven.enforcer.rules.version.RequireJavaVersion passed
-#10 8.967 [INFO] 
-#10 8.967 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex-parent ---
-#10 9.553 [INFO] Generating flattened POM of project org.basex:basex-parent:pom:13.2-SNAPSHOT...
-#10 9.582 [INFO] 
-#10 9.582 [INFO] --------------------------< org.basex:basex >---------------------------
-#10 9.582 [INFO] Building BaseX Core 13.2-SNAPSHOT                                  [2/2]
-#10 9.582 [INFO]   from basex-core/pom.xml
-#10 9.582 [INFO] --------------------------------[ jar ]---------------------------------
-#10 25.42 [INFO] 
-#10 25.42 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex ---
-#10 25.42 [INFO] 
-#10 25.42 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
-#10 29.93 [INFO] ShortRevision tag detected. The value is '7'.
-#10 29.95 [INFO] Storing buildNumber: 15d4e61 at timestamp: 1796856564647
-#10 29.95 [WARNING] Cannot get the branch information from the git repository: 
-#10 29.95 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
-#10 29.95 
-#10 29.95 [INFO] ShortRevision tag detected. The value is '7'.
-#10 29.96 [INFO] Storing scmBranch: UNKNOWN
-#10 29.96 [INFO] 
-#10 29.96 [INFO] --- resources:3.3.1:resources (default-resources) @ basex ---
-#10 32.22 [INFO] Copying 293 resources from src/main/resources to target/classes
-#10 32.27 [INFO] 
-#10 32.27 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex ---
-#10 32.27 [INFO] Generating flattened POM of project org.basex:basex:jar:13.2-SNAPSHOT...
-#10 32.27 [INFO] 
-#10 32.27 [INFO] --- compiler:3.16.0:compile (default-compile) @ basex ---
-#10 35.55 [INFO] Recompiling the module because of changed source code.
-#10 35.56 [INFO] Compiling 2030 source files with javac [debug release 21] to target/classes
-#10 47.62 [INFO] 
-#10 47.62 [INFO] --- resources:3.3.1:testResources (default-testResources) @ basex ---
-#10 47.64 [INFO] Copying 118 resources from src/test/resources to target/test-classes
-#10 47.66 [INFO] 
-#10 47.66 [INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ basex ---
-#10 47.79 [INFO] Recompiling the module because of changed dependency.
-#10 47.79 [INFO] Compiling 261 source files with javac [debug release 21] to target/test-classes
-#10 50.78 [INFO] ------------------------------------------------------------------------
-#10 50.78 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
-#10 50.78 [INFO] 
-#10 50.78 [INFO] BaseX .............................................. SUCCESS [  4.871 s]
-#10 50.78 [INFO] BaseX Core ......................................... SUCCESS [ 41.200 s]
-#10 50.78 [INFO] ------------------------------------------------------------------------
-#10 50.78 [INFO] BUILD SUCCESS
-#10 50.78 [INFO] ------------------------------------------------------------------------
-#10 50.78 [INFO] Total time:  49.694 s
-#10 50.78 [INFO] Finished at: 2026-12-09T22:49:45Z
-#10 50.78 [INFO] ------------------------------------------------------------------------
-#10 50.96 WARNING: A restricted method in java.lang.System has been called
-#10 50.96 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
-#10 50.96 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#10 50.96 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#10 50.96 
-#10 51.18 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
-#10 51.18 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
-#10 51.18 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
-#10 51.18 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
-#10 51.86 [INFO] Scanning for projects...
-#10 54.36 [INFO] 
-#10 54.36 [INFO] --------------------------< org.basex:basex >---------------------------
-#10 54.36 [INFO] Building BaseX Core 13.2-SNAPSHOT
-#10 54.36 [INFO]   from pom.xml
-#10 54.36 [INFO] --------------------------------[ jar ]---------------------------------
-#10 54.37 [INFO] 
-#10 54.37 [INFO] --- dependency:3.11.0:go-offline (default-cli) @ basex ---
-#10 76.38 [INFO] Resolved plugin: exec-maven-plugin-3.7.0.jar
-#10 76.38 [INFO] Resolved plugin dependency:
-#10 79.54 [INFO]       exec-maven-plugin-3.7.0.jar
-#10 79.54 [INFO]       maven-resolver-api-1.9.27.jar
-#10 79.54 [INFO]       maven-resolver-util-1.9.24.jar
-#10 79.54 [INFO]       plexus-utils-4.1.0.jar
-#10 79.54 [INFO]       plexus-xml-3.1.0.jar
-#10 79.54 [INFO]       commons-exec-1.6.0.jar
-#10 79.54 [INFO]       asm-9.11.1.jar
-#10 79.54 [INFO]       asm-commons-9.11.1.jar
-#10 79.54 [INFO]       asm-tree-9.11.1.jar
-#10 83.22 [INFO] Resolved plugin: maven-war-plugin-3.5.1.jar
-#10 83.22 [INFO] Resolved plugin dependency:
-#10 98.02 [INFO]       maven-war-plugin-3.5.1.jar
-#10 98.02 [INFO]       maven-archiver-3.6.5.jar
-#10 98.02 [INFO]       plexus-xml-3.0.1.jar
-#10 98.02 [INFO]       maven-shared-utils-3.4.2.jar
-#10 98.02 [INFO]       slf4j-api-1.7.36.jar
-#10 98.02 [INFO]       commons-io-2.21.0.jar
-#10 98.02 [INFO]       plexus-archiver-4.10.4.jar
-#10 98.02 [INFO]       javax.inject-1.jar
-#10 98.02 [INFO]       plexus-io-3.6.0.jar
-#10 98.02 [INFO]       commons-compress-1.28.0.jar
-#10 98.02 [INFO]       commons-codec-1.19.0.jar
-#10 98.02 [INFO]       aircompressor-0.27.jar
-#10 98.02 [INFO]       xz-1.10.jar
-#10 98.02 [INFO]       zstd-jni-1.5.7-6.jar
-#10 98.02 [INFO]       plexus-interpolation-1.29.jar
-#10 98.02 [INFO]       plexus-utils-4.0.2.jar
-#10 98.02 [INFO]       maven-filtering-3.4.0.jar
-#10 98.02 [INFO]       plexus-build-api-0.0.7.jar
-#10 98.02 [INFO]       commons-lang3-3.20.0.jar
-#10 98.02 [INFO]       maven-mapping-3.0.0.jar
-#10 98.02 [INFO]       maven-core-3.9.11.jar
-#10 98.02 [INFO]       maven-model-3.9.11.jar
-#10 98.02 [INFO]       maven-settings-3.9.11.jar
-#10 98.02 [INFO]       maven-settings-builder-3.9.11.jar
-#10 98.02 [INFO]       plexus-sec-dispatcher-2.0.jar
-#10 98.02 [INFO]       plexus-cipher-2.0.jar
-#10 98.02 [INFO]       maven-builder-support-3.9.11.jar
-#10 98.02 [INFO]       maven-repository-metadata-3.9.11.jar
-#10 98.02 [INFO]       maven-artifact-3.9.11.jar
-#10 98.02 [INFO]       maven-plugin-api-3.9.11.jar
-#10 98.02 [INFO]       maven-model-builder-3.9.11.jar
-#10 98.02 [INFO]       maven-resolver-provider-3.9.11.jar
-#10 98.02 [INFO]       maven-resolver-impl-1.9.24.jar
-#10 98.02 [INFO]       maven-resolver-named-locks-1.9.24.jar
-#10 98.02 [INFO]       maven-resolver-api-1.9.24.jar
-#10 98.02 [INFO]       maven-resolver-spi-1.9.24.jar
-#10 98.02 [INFO]       maven-resolver-util-1.9.24.jar
-#10 98.02 [INFO]       org.eclipse.sisu.plexus-0.9.0.M4.jar
-#10 98.02 [INFO]       org.eclipse.sisu.inject-0.9.0.M4.jar
-#10 98.02 [INFO]       asm-9.8.jar
-#10 98.02 [INFO]       guice-5.1.0-classes.jar
-#10 98.02 [INFO]       aopalliance-1.0.jar
-#10 98.02 [INFO]       guava-33.4.8-jre.jar
-#10 98.02 [INFO]       jspecify-1.0.0.jar
-#10 98.02 [INFO]       failureaccess-1.0.3.jar
-#10 98.02 [INFO]       plexus-classworlds-2.9.0.jar
-#10 98.02 [INFO]       plexus-component-annotations-2.2.0.jar
-#10 98.28 [INFO] Resolved plugin: maven-release-plugin-3.0.1.jar
-#10 98.28 [INFO] Resolved plugin dependency:
-#10 118.5 [INFO]       maven-release-plugin-3.0.1.jar
-#10 118.5 [INFO]       maven-release-api-3.0.1.jar
-#10 118.5 [INFO]       aether-api-1.0.0.v20140518.jar
-#10 118.5 [INFO]       aether-util-1.0.0.v20140518.jar
-#10 118.5 [INFO]       slf4j-api-1.7.36.jar
-#10 118.5 [INFO]       maven-release-manager-3.0.1.jar
-#10 118.5 [INFO]       plexus-interactivity-api-1.1.jar
-#10 118.5 [INFO]       plexus-interpolation-1.26.jar
-#10 118.5 [INFO]       plexus-sec-dispatcher-2.0.jar
-#10 118.5 [INFO]       javax.inject-1.jar
-#10 118.5 [INFO]       plexus-cipher-2.0.jar
-#10 118.5 [INFO]       maven-invoker-3.2.0.jar
-#10 118.5 [INFO]       commons-lang3-3.12.0.jar
-#10 118.5 [INFO]       maven-scm-providers-standard-2.0.0.pom
-#10 118.5 [INFO]       maven-scm-provider-gitexe-2.0.0.jar
-#10 118.5 [INFO]       maven-scm-provider-git-commons-2.0.0.jar
-#10 118.5 [INFO]       maven-scm-provider-jgit-2.0.0.jar
-#10 118.5 [INFO]       org.eclipse.jgit-5.13.1.202206130422-r.jar
-#10 118.5 [INFO]       JavaEWAH-1.1.13.jar
-#10 118.5 [INFO]       org.eclipse.jgit.ssh.apache-5.13.1.202206130422-r.jar
-#10 118.5 [INFO]       sshd-osgi-2.7.0.jar
-#10 118.5 [INFO]       sshd-sftp-2.7.0.jar
-#10 118.5 [INFO]       sshd-core-2.7.0.jar
-#10 118.5 [INFO]       sshd-common-2.7.0.jar
-#10 118.5 [INFO]       eddsa-0.3.0.jar
-#10 118.5 [INFO]       jcl-over-slf4j-1.7.36.jar
-#10 118.5 [INFO]       maven-scm-provider-hg-2.0.0.jar
-#10 118.5 [INFO]       maven-scm-provider-svnexe-2.0.0.jar
-#10 118.5 [INFO]       maven-scm-manager-plexus-2.0.0.jar
-#10 118.5 [INFO]       maven-scm-provider-svn-commons-2.0.0.jar
-#10 118.5 [INFO]       maven-shared-utils-3.4.2.jar
-#10 118.5 [INFO]       commons-io-2.11.0.jar
-#10 118.5 [INFO]       jdom2-2.0.6.1.jar
-#10 118.5 [INFO]       maven-plugin-annotations-3.7.0.jar
-#10 118.5 [INFO]       maven-scm-api-2.0.0.jar
-#10 118.5 [INFO]       plexus-utils-3.5.1.jar
-#10 118.5 [INFO]       maven-release-oddeven-policy-3.0.1.jar
-#10 118.5 [INFO]       maven-release-semver-policy-3.0.1.jar
-#10 118.5 [INFO]       api-0.9.33.jar
-#10 118.5 [INFO]       jsr305-2.0.0.jar
-#10 118.5 [INFO]       asm-5.0.3.jar
-#10 118.5 [INFO]       asm-commons-5.0.3.jar
-#10 118.5 [INFO]       asm-tree-5.0.3.jar
-#10 118.5 [INFO]       commons-lang-1.0.jar
-#10 118.5 [INFO]       junit-4.13.2.jar
-#10 118.5 [INFO]       hamcrest-core-1.3.jar
-#10 118.5 [INFO]       de.tototec.cmdoption-0.2.0.jar
-#10 118.5 [INFO] Resolved plugin: buildnumber-maven-plugin-3.4.0.jar
-#10 118.5 [INFO] Resolved plugin dependency:
-#10 118.6 [INFO]       buildnumber-maven-plugin-3.4.0.jar
-#10 118.6 [INFO]       maven-scm-api-2.2.1.jar
-#10 118.6 [INFO]       slf4j-api-1.7.36.jar
-#10 118.6 [INFO]       commons-lang3-3.18.0.jar
-#10 118.6 [INFO]       maven-scm-manager-plexus-2.2.1.jar
-#10 118.6 [INFO]       javax.inject-1.jar
-#10 118.6 [INFO]       maven-scm-provider-svnexe-2.2.1.jar
-#10 118.6 [INFO]       maven-scm-provider-gitexe-2.2.1.jar
-#10 118.6 [INFO]       commons-io-2.20.0.jar
-#10 118.6 [INFO]       commons-text-1.14.0.jar
-#10 118.6 [INFO]       maven-scm-provider-git-commons-2.2.1.jar
-#10 118.6 [INFO]       maven-scm-provider-svn-commons-2.2.1.jar
-#10 118.6 [INFO]       maven-scm-provider-hg-2.2.1.jar
-#10 118.6 [INFO]       plexus-utils-4.1.0.jar
-#10 118.6 [INFO]       plexus-xml-3.1.0.jar
-#10 118.6 [INFO]       plexus-sec-dispatcher-1.4.jar
-#10 118.6 [INFO]       plexus-cipher-1.4.jar
-#10 118.6 [INFO]       gson-2.15.0.jar
-#10 118.6 [INFO]       error_prone_annotations-2.50.0.jar
-#10 118.6 [INFO] Resolved plugin: maven-source-plugin-3.4.0.jar
-#10 118.6 [INFO] Resolved plugin dependency:
-#10 119.1 [INFO]       maven-source-plugin-3.4.0.jar
-#10 119.1 [INFO]       maven-archiver-3.6.5.jar
-#10 119.1 [INFO]       plexus-interpolation-1.28.jar
-#10 119.1 [INFO]       plexus-xml-3.0.1.jar
-#10 119.1 [INFO]       plexus-archiver-4.10.4.jar
-#10 119.1 [INFO]       javax.inject-1.jar
-#10 119.1 [INFO]       plexus-io-3.6.0.jar
-#10 119.1 [INFO]       commons-io-2.21.0.jar
-#10 119.1 [INFO]       commons-compress-1.28.0.jar
-#10 119.1 [INFO]       commons-codec-1.19.0.jar
-#10 119.1 [INFO]       commons-lang3-3.18.0.jar
-#10 119.1 [INFO]       slf4j-api-1.7.36.jar
-#10 119.1 [INFO]       aircompressor-0.27.jar
-#10 119.1 [INFO]       xz-1.10.jar
-#10 119.1 [INFO]       zstd-jni-1.5.7-6.jar
-#10 119.1 [INFO]       plexus-utils-4.0.2.jar
-#10 119.8 [INFO] Resolved plugin: maven-site-plugin-3.12.1.jar
-#10 119.8 [INFO] Resolved plugin dependency:
-#10 168.9 [INFO]       maven-site-plugin-3.12.1.jar
-#10 168.9 [INFO]       maven-reporting-api-3.1.1.jar
-#10 168.9 [INFO]       maven-reporting-exec-1.6.0.jar
-#10 168.9 [INFO]       maven-artifact-3.2.5.jar
-#10 168.9 [INFO]       maven-core-3.2.5.jar
-#10 168.9 [INFO]       maven-repository-metadata-3.2.5.jar
-#10 168.9 [INFO]       maven-model-builder-3.2.5.jar
-#10 168.9 [INFO]       maven-aether-provider-3.2.5.jar
-#10 168.9 [INFO]       aether-spi-1.0.0.v20140518.jar
-#10 168.9 [INFO]       aether-impl-1.0.0.v20140518.jar
-#10 168.9 [INFO]       aether-api-1.0.0.v20140518.jar
-#10 168.9 [INFO]       org.eclipse.sisu.plexus-0.3.5.jar
-#10 168.9 [INFO]       javax.annotation-api-1.2.jar
-#10 168.9 [INFO]       cdi-api-1.2.jar
-#10 168.9 [INFO]       org.eclipse.sisu.inject-0.3.5.jar
-#10 168.9 [INFO]       sisu-guice-3.2.3-no_aop.jar
-#10 168.9 [INFO]       javax.inject-1.jar
-#10 168.9 [INFO]       aopalliance-1.0.jar
-#10 168.9 [INFO]       guava-16.0.1.jar
-#10 168.9 [INFO]       plexus-classworlds-2.5.2.jar
-#10 168.9 [INFO]       plexus-sec-dispatcher-1.3.jar
-#10 168.9 [INFO]       plexus-cipher-1.4.jar
-#10 168.9 [INFO]       maven-model-3.2.5.jar
-#10 168.9 [INFO]       maven-plugin-api-3.2.5.jar
-#10 168.9 [INFO]       maven-settings-3.2.5.jar
-#10 168.9 [INFO]       maven-settings-builder-3.2.5.jar
-#10 168.9 [INFO]       aether-util-1.0.0.v20140518.jar
-#10 168.9 [INFO]       maven-shared-utils-3.3.4.jar
-#10 168.9 [INFO]       commons-io-2.6.jar
-#10 168.9 [INFO]       maven-archiver-3.5.2.jar
-#10 168.9 [INFO]       commons-compress-1.20.jar
-#10 168.9 [INFO]       plexus-interpolation-1.26.jar
-#10 168.9 [INFO]       plexus-archiver-4.2.7.jar
-#10 168.9 [INFO]       plexus-io-3.2.0.jar
-#10 168.9 [INFO]       snappy-0.4.jar
-#10 168.9 [INFO]       xz-1.9.jar
-#10 168.9 [INFO]       plexus-i18n-1.0-beta-10.jar
-#10 168.9 [INFO]       plexus-utils-3.4.2.jar
-#10 168.9 [INFO]       doxia-sink-api-1.11.1.jar
-#10 168.9 [INFO]       doxia-logging-api-1.11.1.jar
-#10 168.9 [INFO]       doxia-core-1.11.1.jar
-#10 168.9 [INFO]       plexus-container-default-2.1.0.jar
-#10 168.9 [INFO]       xbean-reflect-3.7.jar
-#10 168.9 [INFO]       google-collections-1.0.jar
-#10 168.9 [INFO]       plexus-component-annotations-2.1.1.jar
-#10 168.9 [INFO]       commons-lang3-3.8.1.jar
-#10 168.9 [INFO]       commons-text-1.3.jar
-#10 168.9 [INFO]       httpclient-4.5.13.jar
-#10 168.9 [INFO]       commons-logging-1.2.jar
-#10 168.9 [INFO]       commons-codec-1.11.jar
-#10 168.9 [INFO]       httpcore-4.4.14.jar
-#10 168.9 [INFO]       doxia-module-xhtml-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-xhtml5-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-apt-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-xdoc-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-fml-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-markdown-1.11.1.jar
-#10 168.9 [INFO]       flexmark-all-0.42.14.jar
-#10 168.9 [INFO]       flexmark-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-abbreviation-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-admonition-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-anchorlink-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-aside-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-attributes-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-autolink-0.42.14.jar
-#10 168.9 [INFO]       autolink-0.6.0.jar
-#10 168.9 [INFO]       flexmark-ext-definition-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-emoji-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-enumerated-reference-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-escaped-character-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-footnotes-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gfm-issues-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gfm-strikethrough-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gfm-tables-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gfm-tasklist-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gfm-users-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-gitlab-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-jekyll-front-matter-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-jekyll-tag-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-media-tags-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-macros-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-ins-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-xwiki-macros-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-superscript-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-tables-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-toc-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-typographic-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-wikilink-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-yaml-front-matter-0.42.14.jar
-#10 168.9 [INFO]       flexmark-ext-youtube-embedded-0.42.14.jar
-#10 168.9 [INFO]       flexmark-formatter-0.42.14.jar
-#10 168.9 [INFO]       flexmark-html-parser-0.42.14.jar
-#10 168.9 [INFO]       jsoup-1.10.2.jar
-#10 168.9 [INFO]       flexmark-jira-converter-0.42.14.jar
-#10 168.9 [INFO]       flexmark-profile-pegdown-0.42.14.jar
-#10 168.9 [INFO]       flexmark-util-0.42.14.jar
-#10 168.9 [INFO]       flexmark-youtrack-converter-0.42.14.jar
-#10 168.9 [INFO]       doxia-module-confluence-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-docbook-simple-1.11.1.jar
-#10 168.9 [INFO]       doxia-module-twiki-1.11.1.jar
-#10 168.9 [INFO]       doxia-decoration-model-1.11.1.jar
-#10 168.9 [INFO]       doxia-site-renderer-1.11.1.jar
-#10 168.9 [INFO]       doxia-skin-model-1.11.1.jar
-#10 168.9 [INFO]       plexus-velocity-1.2.jar
-#10 168.9 [INFO]       velocity-1.7.jar
-#10 168.9 [INFO]       commons-lang-2.4.jar
-#10 168.9 [INFO]       velocity-tools-2.0.jar
-#10 168.9 [INFO]       commons-beanutils-1.7.0.jar
-#10 168.9 [INFO]       commons-digester-1.8.jar
-#10 168.9 [INFO]       commons-chain-1.1.jar
-#10 168.9 [INFO]       dom4j-1.1.jar
-#10 168.9 [INFO]       oro-2.0.8.jar
-#10 168.9 [INFO]       commons-collections-3.2.2.jar
-#10 168.9 [INFO]       doxia-integration-tools-1.11.1.jar
-#10 168.9 [INFO]       jetty-server-9.4.46.v20220331.jar
-#10 168.9 [INFO]       javax.servlet-api-3.1.0.jar
-#10 168.9 [INFO]       jetty-http-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-io-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-servlet-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-security-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-util-ajax-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-webapp-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-xml-9.4.46.v20220331.jar
-#10 168.9 [INFO]       jetty-util-9.4.46.v20220331.jar
-#10 168.9 [INFO] Resolved plugin: maven-resources-plugin-3.3.1.jar
-#10 168.9 [INFO] Resolved plugin dependency:
-#10 168.9 [INFO]       maven-resources-plugin-3.3.1.jar
-#10 168.9 [INFO]       plexus-interpolation-1.26.jar
-#10 168.9 [INFO]       plexus-utils-3.5.1.jar
-#10 168.9 [INFO]       maven-filtering-3.3.1.jar
-#10 168.9 [INFO]       javax.inject-1.jar
-#10 168.9 [INFO]       slf4j-api-1.7.36.jar
-#10 168.9 [INFO]       plexus-build-api-0.0.7.jar
-#10 168.9 [INFO]       commons-io-2.11.0.jar
-#10 168.9 [INFO]       commons-lang3-3.12.0.jar
-#10 169.4 [INFO] Resolved plugin: maven-assembly-plugin-3.7.1.jar
-#10 169.4 [INFO] Resolved plugin dependency:
-#10 176.6 [INFO]       maven-assembly-plugin-3.7.1.jar
-#10 176.6 [INFO]       maven-resolver-util-1.4.1.jar
-#10 176.6 [INFO]       maven-resolver-api-1.4.1.jar
-#10 176.6 [INFO]       maven-common-artifact-filters-3.3.2.jar
-#10 176.6 [INFO]       slf4j-api-1.7.36.jar
-#10 176.6 [INFO]       plexus-interpolation-1.27.jar
-#10 176.6 [INFO]       commons-io-2.15.1.jar
-#10 176.6 [INFO]       maven-filtering-3.3.2.jar
-#10 176.6 [INFO]       javax.inject-1.jar
-#10 176.6 [INFO]       plexus-build-api-0.0.7.jar
-#10 176.6 [INFO]       commons-lang3-3.14.0.jar
-#10 176.6 [INFO]       plexus-io-3.4.2.jar
-#10 176.6 [INFO]       plexus-archiver-4.9.2.jar
-#10 176.6 [INFO]       commons-compress-1.26.1.jar
-#10 176.6 [INFO]       commons-codec-1.16.1.jar
-#10 176.6 [INFO]       snappy-0.4.jar
-#10 176.6 [INFO]       xz-1.9.jar
-#10 176.6 [INFO]       zstd-jni-1.5.5-11.jar
-#10 176.6 [INFO]       maven-archiver-3.6.1.jar
-#10 176.6 [INFO]       plexus-utils-4.0.0.jar
-#10 176.6 [INFO]       plexus-xml-3.0.0.jar
-#10 177.0 [INFO] Resolved plugin: maven-antrun-plugin-3.1.0.jar
-#10 177.0 [INFO] Resolved plugin dependency:
-#10 179.5 [INFO]       maven-antrun-plugin-3.1.0.jar
-#10 179.5 [INFO]       plexus-utils-3.4.1.jar
-#10 179.5 [INFO]       ant-1.10.12.jar
-#10 179.5 [INFO]       ant-launcher-1.10.12.jar
-#10 179.5 [INFO] Resolved plugin: maven-compiler-plugin-3.16.0.jar
-#10 179.5 [INFO] Resolved plugin dependency:
-#10 179.5 [INFO]       maven-compiler-plugin-3.16.0.jar
-#10 179.5 [INFO]       asm-9.10.1.jar
-#10 179.5 [INFO]       maven-shared-utils-3.4.2.jar
-#10 179.5 [INFO]       slf4j-api-1.7.36.jar
-#10 179.5 [INFO]       commons-io-2.22.0.jar
-#10 179.5 [INFO]       maven-shared-incremental-1.1.jar
-#10 179.5 [INFO]       plexus-java-1.6.0.jar
-#10 179.5 [INFO]       javaparser-core-3.28.2.jar
-#10 179.5 [INFO]       plexus-compiler-api-2.17.0.jar
-#10 179.5 [INFO]       plexus-compiler-manager-2.17.0.jar
-#10 179.5 [INFO]       javax.inject-1.jar
-#10 179.5 [INFO]       plexus-xml-3.0.1.jar
-#10 179.5 [INFO]       plexus-compiler-javac-2.17.0.jar
-#10 179.5 [INFO]       plexus-utils-4.0.3.jar
-#10 179.5 [INFO] Resolved plugin: maven-surefire-plugin-3.6.1.jar
-#10 179.5 [INFO] Resolved plugin dependency:
-#10 183.5 [INFO]       maven-surefire-plugin-3.6.1.jar
-#10 183.5 [INFO]       surefire-api-3.6.1.jar
-#10 183.5 [INFO]       surefire-logger-api-3.6.1.jar
-#10 183.5 [INFO]       surefire-shared-utils-3.6.1.jar
-#10 183.5 [INFO]       surefire-extensions-api-3.6.1.jar
-#10 183.5 [INFO]       maven-surefire-common-3.6.1.jar
-#10 183.5 [INFO]       surefire-booter-3.6.1.jar
-#10 183.5 [INFO]       surefire-extensions-spi-3.6.1.jar
-#10 183.5 [INFO]       maven-resolver-util-2.0.24.jar
-#10 183.5 [INFO]       maven-resolver-api-2.0.24.jar
-#10 183.5 [INFO]       maven-common-artifact-filters-3.4.0.jar
-#10 183.5 [INFO]       slf4j-api-1.7.36.jar
-#10 183.5 [INFO]       plexus-java-1.6.0.jar
-#10 183.5 [INFO]       asm-9.10.1.jar
-#10 183.5 [INFO]       javaparser-core-3.28.2.jar
-#10 183.5 [INFO] Resolved plugin: maven-jar-plugin-3.5.1.jar
-#10 183.5 [INFO] Resolved plugin dependency:
-#10 189.7 [INFO]       maven-jar-plugin-3.5.1.jar
-#10 189.7 [INFO]       file-management-3.2.0.jar
-#10 189.7 [INFO]       plexus-utils-4.0.3.jar
-#10 189.7 [INFO]       maven-archiver-3.6.6.jar
-#10 189.7 [INFO]       plexus-interpolation-1.29.jar
-#10 189.7 [INFO]       plexus-xml-3.0.1.jar
-#10 189.7 [INFO]       plexus-archiver-4.12.0.jar
-#10 189.7 [INFO]       plexus-io-3.6.0.jar
-#10 189.7 [INFO]       commons-compress-1.28.0.jar
-#10 189.7 [INFO]       commons-codec-1.19.0.jar
-#10 189.7 [INFO]       commons-lang3-3.18.0.jar
-#10 189.7 [INFO]       xz-1.12.jar
-#10 189.7 [INFO]       zstd-jni-1.5.7-9.jar
-#10 189.7 [INFO]       javax.inject-1.jar
-#10 189.7 [INFO]       slf4j-api-1.7.36.jar
-#10 189.7 [INFO]       commons-io-2.22.0.jar
-#10 189.9 [INFO] Resolved plugin: maven-clean-plugin-3.2.0.jar
-#10 189.9 [INFO] Resolved plugin dependency:
-#10 189.9 [INFO]       maven-clean-plugin-3.2.0.jar
-#10 189.9 [INFO]       maven-shared-utils-3.3.4.jar
-#10 189.9 [INFO]       commons-io-2.6.jar
-#10 189.9 [INFO] Resolved plugin: flatten-maven-plugin-1.10.0.jar
-#10 189.9 [INFO] Resolved plugin dependency:
-#10 189.9 [INFO]       flatten-maven-plugin-1.10.0.jar
-#10 189.9 [INFO]       plexus-utils-4.2.0.jar
-#10 189.9 [INFO]       plexus-xml-3.1.1.jar
-#10 189.9 [INFO]       plexus-interpolation-1.30.0.jar
-#10 190.2 [INFO] Resolved plugin: maven-checkstyle-plugin-3.6.0.jar
-#10 190.2 [INFO] Resolved plugin dependency:
-#10 201.3 [INFO]       maven-checkstyle-plugin-3.6.0.jar
-#10 201.3 [INFO]       checkstyle-14.4.0.jar
-#10 201.3 [INFO]       commons-logging-1.4.0.jar
-#10 201.3 [INFO]       picocli-4.7.7.jar
-#10 201.3 [INFO]       antlr4-runtime-4.13.2.jar
-#10 201.3 [INFO]       commons-beanutils-1.11.0.jar
-#10 201.3 [INFO]       commons-collections-3.2.2.jar
-#10 201.3 [INFO]       guava-33.7.2-jre.jar
-#10 201.3 [INFO]       failureaccess-1.0.3.jar
-#10 201.3 [INFO]       listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar
-#10 201.3 [INFO]       jspecify-1.0.1.jar
-#10 201.3 [INFO]       error_prone_annotations-2.50.0.jar
-#10 201.3 [INFO]       j2objc-annotations-3.1.jar
-#10 201.3 [INFO]       reflections-0.10.2.jar
-#10 201.3 [INFO]       javassist-3.28.0-GA.jar
-#10 201.3 [INFO]       jsr305-3.0.2.jar
-#10 201.3 [INFO]       slf4j-simple-2.0.20.jar
-#10 201.3 [INFO]       Saxon-HE-13.1.jar
-#10 201.3 [INFO]       xmlresolver-6.1.0.jar
-#10 201.3 [INFO]       xmlresolver-6.1.0-data.jar
-#10 201.3 [INFO]       maven-reporting-api-4.0.0.jar
-#10 201.3 [INFO]       maven-reporting-impl-4.0.0.jar
-#10 201.3 [INFO]       maven-shared-utils-3.4.2.jar
-#10 201.3 [INFO]       doxia-site-model-2.0.0.jar
-#10 201.3 [INFO]       doxia-site-renderer-2.0.0.jar
-#10 201.3 [INFO]       doxia-skin-model-2.0.0.jar
-#10 201.3 [INFO]       doxia-module-xhtml5-2.0.0.jar
-#10 201.3 [INFO]       plexus-velocity-2.2.0.jar
-#10 201.3 [INFO]       velocity-engine-core-2.4.jar
-#10 201.3 [INFO]       velocity-tools-generic-3.1.jar
-#10 201.3 [INFO]       commons-digester3-3.2.jar
-#10 201.3 [INFO]       json-simple-3.0.2.jar
-#10 201.3 [INFO]       doxia-module-apt-2.0.0.jar
-#10 201.3 [INFO]       doxia-module-xdoc-2.0.0.jar
-#10 201.3 [INFO]       maven-archiver-3.6.2.jar
-#10 201.3 [INFO]       plexus-archiver-4.9.2.jar
-#10 201.3 [INFO]       plexus-io-3.4.2.jar
-#10 201.3 [INFO]       commons-compress-1.26.1.jar
-#10 201.3 [INFO]       commons-codec-1.16.1.jar
-#10 201.3 [INFO]       snappy-0.4.jar
-#10 201.3 [INFO]       xz-1.9.jar
-#10 201.3 [INFO]       zstd-jni-1.5.5-11.jar
-#10 201.3 [INFO]       maven-resolver-api-1.4.1.jar
-#10 201.3 [INFO]       org.eclipse.sisu.plexus-0.9.0.M3.jar
-#10 201.3 [INFO]       org.eclipse.sisu.inject-0.9.0.M3.jar
-#10 201.3 [INFO]       plexus-classworlds-2.6.0.jar
-#10 201.3 [INFO]       doxia-sink-api-2.0.0.jar
-#10 201.3 [INFO]       doxia-core-2.0.0.jar
-#10 201.3 [INFO]       javax.inject-1.jar
-#10 201.3 [INFO]       commons-io-2.17.0.jar
-#10 201.3 [INFO]       commons-text-1.12.0.jar
-#10 201.3 [INFO]       doxia-integration-tools-2.0.0.jar
-#10 201.3 [INFO]       plexus-interpolation-1.27.jar
-#10 201.3 [INFO]       plexus-component-annotations-2.2.0.jar
-#10 201.3 [INFO]       plexus-resources-1.3.0.jar
-#10 201.3 [INFO]       plexus-utils-4.0.1.jar
-#10 201.3 [INFO]       plexus-xml-3.0.1.jar
-#10 201.3 [INFO]       plexus-i18n-1.0-beta-10.jar
-#10 201.3 [INFO]       slf4j-api-1.7.36.jar
-#10 201.3 [INFO]       commons-lang3-3.17.0.jar
-#10 201.3 [INFO]       jaxb-api-2.3.1.jar
-#10 201.3 [INFO]       javax.activation-api-1.2.0.jar
-#10 201.3 [INFO] Resolved plugin: maven-dependency-plugin-3.11.0.jar
-#10 201.3 [INFO] Resolved plugin dependency:
-#10 201.3 [INFO]       maven-dependency-plugin-3.11.0.jar
-#10 201.3 [INFO]       domtrip-maven-1.5.1.jar
-#10 201.3 [INFO]       domtrip-core-1.5.1.jar
-#10 201.3 [INFO]       doxia-sink-api-2.1.0.jar
-#10 201.3 [INFO]       maven-reporting-api-4.0.0.jar
-#10 201.3 [INFO]       maven-reporting-impl-4.0.0.jar
-#10 201.3 [INFO]       doxia-site-model-2.0.0.jar
-#10 201.3 [INFO]       doxia-core-2.0.0.jar
-#10 201.3 [INFO]       commons-text-1.12.0.jar
-#10 201.3 [INFO]       doxia-integration-tools-2.0.0.jar
-#10 201.3 [INFO]       plexus-interpolation-1.27.jar
-#10 201.3 [INFO]       doxia-site-renderer-2.0.0.jar
-#10 201.3 [INFO]       doxia-skin-model-2.0.0.jar
-#10 201.3 [INFO]       doxia-module-xhtml5-2.0.0.jar
-#10 201.3 [INFO]       plexus-velocity-2.2.0.jar
-#10 201.3 [INFO]       doxia-module-apt-2.0.0.jar
-#10 201.3 [INFO]       doxia-module-xdoc-2.0.0.jar
-#10 201.3 [INFO]       maven-archiver-3.6.2.jar
-#10 201.3 [INFO]       maven-resolver-api-1.4.1.jar
-#10 201.3 [INFO]       org.eclipse.sisu.plexus-1.0.0.jar
-#10 201.3 [INFO]       org.eclipse.sisu.inject-1.0.0.jar
-#10 201.3 [INFO]       plexus-classworlds-2.9.0.jar
-#10 201.3 [INFO]       plexus-archiver-4.11.0.jar
-#10 201.3 [INFO]       javax.inject-1.jar
-#10 201.3 [INFO]       commons-compress-1.28.0.jar
-#10 201.3 [INFO]       commons-codec-1.19.0.jar
-#10 201.3 [INFO]       commons-io-2.21.0.jar
-#10 201.3 [INFO]       xz-1.11.jar
-#10 201.3 [INFO]       zstd-jni-1.5.7-6.jar
-#10 201.3 [INFO]       commons-lang3-3.20.0.jar
-#10 201.3 [INFO]       plexus-utils-4.0.3.jar
-#10 201.3 [INFO]       plexus-xml-3.0.1.jar
-#10 201.3 [INFO]       plexus-io-3.6.0.jar
-#10 201.3 [INFO]       plexus-i18n-1.1.0.jar
-#10 201.3 [INFO]       maven-dependency-analyzer-1.17.1.jar
-#10 201.3 [INFO]       asm-9.10.jar
-#10 201.3 [INFO]       maven-dependency-tree-3.3.0.jar
-#10 201.3 [INFO]       maven-common-artifact-filters-3.4.0.jar
-#10 201.3 [INFO]       maven-artifact-transfer-0.13.1.jar
-#10 201.3 [INFO]       plexus-component-annotations-2.0.0.jar
-#10 201.3 [INFO]       maven-shared-utils-3.4.2.jar
-#10 201.3 [INFO]       maven-resolver-util-1.9.25.jar
-#10 201.3 [INFO]       plexus-build-api-0.0.7.jar
-#10 201.3 [INFO]       slf4j-api-1.7.36.jar
-#10 201.3 [INFO]       velocity-engine-core-2.4.1.jar
-#10 201.3 [INFO]       velocity-tools-generic-3.1.jar
-#10 201.3 [INFO]       commons-beanutils-1.9.4.jar
-#10 201.3 [INFO]       commons-logging-1.2.jar
-#10 201.3 [INFO]       commons-collections-3.2.2.jar
-#10 201.3 [INFO]       commons-digester3-3.2.jar
-#10 201.3 [INFO]       json-simple-3.0.2.jar
-#10 202.0 [INFO] Resolved plugin: maven-install-plugin-3.1.2.jar
-#10 202.0 [INFO] Resolved plugin dependency:
-#10 204.4 [INFO]       maven-install-plugin-3.1.2.jar
-#10 204.4 [INFO]       maven-resolver-util-1.9.18.jar
-#10 204.4 [INFO]       maven-resolver-api-1.9.18.jar
-#10 204.4 [INFO]       plexus-utils-4.0.1.jar
-#10 204.4 [INFO]       plexus-xml-3.0.0.jar
-#10 204.7 [INFO] Resolved plugin: maven-deploy-plugin-3.2.0.jar
-#10 204.7 [INFO] Resolved plugin dependency:
-#10 204.7 [INFO]       maven-deploy-plugin-3.2.0.jar
-#10 204.7 [INFO]       plexus-utils-4.0.3.jar
-#10 204.7 [INFO]       plexus-xml-3.0.1.jar
-#10 204.7 [INFO]       maven-resolver-util-1.9.27.jar
-#10 204.7 [INFO]       maven-resolver-api-1.9.27.jar
-#10 204.7 [INFO] Resolved plugin: maven-enforcer-plugin-3.7.0.jar
-#10 204.7 [INFO] Resolved plugin dependency:
-#10 204.7 [INFO]       maven-enforcer-plugin-3.7.0.jar
-#10 204.7 [INFO]       plexus-utils-4.1.0.jar
-#10 204.7 [INFO]       plexus-xml-3.0.1.jar
-#10 204.7 [INFO]       enforcer-api-3.7.0.jar
-#10 204.7 [INFO]       enforcer-rules-3.7.0.jar
-#10 204.7 [INFO]       maven-resolver-util-1.9.27.jar
-#10 204.7 [INFO]       maven-resolver-api-1.9.27.jar
-#10 204.7 [INFO]       commons-lang3-3.21.0.jar
-#10 204.7 [INFO]       commons-codec-1.23.0.jar
-#10 204.7 [INFO]       commons-io-2.22.0.jar
-#10 204.7 [INFO]       bsh-2.0b6.jar
-#10 204.7 [INFO] Resolved dependency: lucene-stemmers-3.4.0.jar
-#10 204.7 [INFO] Resolved dependency: htmlparser-1.4.16.jar
-#10 204.7 [INFO] Resolved dependency: markup-blitz-1.13.jar
-#10 204.7 [INFO] Resolved dependency: jing-20241231.jar
-#10 204.7 [INFO] Resolved dependency: jline-2.14.6.jar
-#10 204.7 [INFO] Resolved dependency: tagsoup-1.2.1.jar
-#10 204.7 [INFO] Resolved dependency: igo-0.4.3.jar
-#10 204.7 [INFO] ------------------------------------------------------------------------
-#10 204.7 [INFO] BUILD SUCCESS
-#10 204.7 [INFO] ------------------------------------------------------------------------
-#10 204.7 [INFO] Total time:  02:32 min
-#10 204.7 [INFO] Finished at: 2026-12-09T22:52:19Z
-#10 204.7 [INFO] ------------------------------------------------------------------------
-#10 204.8 WARNING: A restricted method in java.lang.System has been called
-#10 204.8 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
-#10 204.8 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#10 204.8 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#10 204.8 
-#10 205.0 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
-#10 205.0 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
-#10 205.0 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
-#10 205.0 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
-#10 205.6 [INFO] Scanning for projects...
-#10 205.8 [INFO] ------------------------------------------------------------------------
-#10 205.8 [INFO] Reactor Build Order:
-#10 205.8 [INFO] 
-#10 205.8 [INFO] BaseX                                                              [pom]
-#10 205.8 [INFO] BaseX Core                                                         [jar]
-#10 205.8 [INFO] BaseX Modules                                                      [pom]
-#10 205.8 [INFO] BaseX Chat                                                         [jar]
-#10 205.8 [INFO] BaseX DBA                                                          [jar]
-#10 205.8 [INFO] BaseX Geo Module                                                   [jar]
-#10 205.8 [INFO] BaseX Mail Module                                                  [jar]
-#10 205.8 [INFO] BaseX SFTP Module                                                  [jar]
-#10 205.8 [INFO] BaseX WebDAV                                                       [jar]
-#10 205.8 [INFO] BaseX API                                                          [jar]
-#10 205.9 [INFO] 
-#10 205.9 [INFO] -----------------------< org.basex:basex-parent >-----------------------
-#10 205.9 [INFO] Building BaseX 13.2-SNAPSHOT                                      [1/10]
-#10 205.9 [INFO]   from pom.xml
-#10 205.9 [INFO] --------------------------------[ pom ]---------------------------------
-#10 206.0 [INFO] 
-#10 206.0 [INFO] --- dependency:3.11.0:get (default-cli) @ basex-parent ---
-#10 206.5 [INFO] Resolving org.apache.maven.surefire:surefire-junit-platform:jar:3.6.1 with transitive dependencies
-#10 210.8 [INFO] ------------------------------------------------------------------------
-#10 210.8 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
-#10 210.8 [INFO] 
-#10 210.8 [INFO] BaseX .............................................. SUCCESS [  4.889 s]
-#10 210.8 [INFO] BaseX Core ......................................... SKIPPED
-#10 210.8 [INFO] BaseX Modules ...................................... SKIPPED
-#10 210.8 [INFO] BaseX Chat ......................................... SKIPPED
-#10 210.8 [INFO] BaseX DBA .......................................... SKIPPED
-#10 210.8 [INFO] BaseX Geo Module ................................... SKIPPED
-#10 210.8 [INFO] BaseX Mail Module .................................. SKIPPED
-#10 210.8 [INFO] BaseX SFTP Module .................................. SKIPPED
-#10 210.8 [INFO] BaseX WebDAV ....................................... SKIPPED
-#10 210.8 [INFO] BaseX API .......................................... SKIPPED
-#10 210.8 [INFO] ------------------------------------------------------------------------
-#10 210.8 [INFO] BUILD SUCCESS
-#10 210.8 [INFO] ------------------------------------------------------------------------
-#10 210.8 [INFO] Total time:  5.232 s
-#10 210.8 [INFO] Finished at: 2026-12-09T22:52:25Z
-#10 210.8 [INFO] ------------------------------------------------------------------------
-#10 211.0 WARNING: A restricted method in java.lang.System has been called
-#10 211.0 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
-#10 211.0 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#10 211.0 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#10 211.0 
-#10 211.2 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
-#10 211.2 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
-#10 211.2 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
-#10 211.2 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
-#10 211.8 [INFO] Scanning for projects...
-#10 212.0 [INFO] ------------------------------------------------------------------------
-#10 212.0 [INFO] Reactor Build Order:
-#10 212.0 [INFO] 
-#10 212.0 [INFO] BaseX                                                              [pom]
-#10 212.0 [INFO] BaseX Core                                                         [jar]
-#10 212.0 [INFO] BaseX Modules                                                      [pom]
-#10 212.0 [INFO] BaseX Chat                                                         [jar]
-#10 212.0 [INFO] BaseX DBA                                                          [jar]
-#10 212.0 [INFO] BaseX Geo Module                                                   [jar]
-#10 212.0 [INFO] BaseX Mail Module                                                  [jar]
-#10 212.0 [INFO] BaseX SFTP Module                                                  [jar]
-#10 212.0 [INFO] BaseX WebDAV                                                       [jar]
-#10 212.0 [INFO] BaseX API                                                          [jar]
-#10 212.1 [INFO] 
-#10 212.1 [INFO] -----------------------< org.basex:basex-parent >-----------------------
-#10 212.1 [INFO] Building BaseX 13.2-SNAPSHOT                                      [1/10]
-#10 212.1 [INFO]   from pom.xml
-#10 212.1 [INFO] --------------------------------[ pom ]---------------------------------
-#10 212.1 [INFO] 
-#10 212.1 [INFO] --- dependency:3.11.0:get (default-cli) @ basex-parent ---
-#10 212.6 [INFO] Resolving org.junit.platform:junit-platform-launcher:jar:6.1.3 with transitive dependencies
-#10 214.1 [INFO] ------------------------------------------------------------------------
-#10 214.1 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
-#10 214.1 [INFO] 
-#10 214.1 [INFO] BaseX .............................................. SUCCESS [  2.006 s]
-#10 214.1 [INFO] BaseX Core ......................................... SKIPPED
-#10 214.1 [INFO] BaseX Modules ...................................... SKIPPED
-#10 214.1 [INFO] BaseX Chat ......................................... SKIPPED
-#10 214.1 [INFO] BaseX DBA .......................................... SKIPPED
-#10 214.1 [INFO] BaseX Geo Module ................................... SKIPPED
-#10 214.1 [INFO] BaseX Mail Module .................................. SKIPPED
-#10 214.1 [INFO] BaseX SFTP Module .................................. SKIPPED
-#10 214.1 [INFO] BaseX WebDAV ....................................... SKIPPED
-#10 214.1 [INFO] BaseX API .......................................... SKIPPED
-#10 214.1 [INFO] ------------------------------------------------------------------------
-#10 214.1 [INFO] BUILD SUCCESS
-#10 214.1 [INFO] ------------------------------------------------------------------------
-#10 214.1 [INFO] Total time:  2.339 s
-#10 214.1 [INFO] Finished at: 2026-12-09T22:52:28Z
-#10 214.1 [INFO] ------------------------------------------------------------------------
-#10 214.2 WARNING: A restricted method in java.lang.System has been called
-#10 214.2 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
-#10 214.2 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-#10 214.2 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-#10 214.2 
-#10 214.4 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
-#10 214.4 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
-#10 214.4 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
-#10 214.4 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
-#10 215.1 [INFO] Scanning for projects...
-#10 215.3 [INFO] 
-#10 215.3 [INFO] --------------------------< org.basex:basex >---------------------------
-#10 215.3 [INFO] Building BaseX Core 13.2-SNAPSHOT
-#10 215.3 [INFO]   from pom.xml
-#10 215.3 [INFO] --------------------------------[ jar ]---------------------------------
-#10 215.4 [INFO] 
-#10 215.4 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex ---
-#10 215.5 [INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
-#10 215.5 [INFO] Rule 1: org.apache.maven.enforcer.rules.version.RequireJavaVersion passed
-#10 215.5 [INFO] 
-#10 215.5 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
-#10 215.7 [INFO] maven is executed in offline mode, Updating project files from SCM: skipped.
-#10 215.7 [INFO] ShortRevision tag detected. The value is '7'.
-#10 215.7 [INFO] Storing buildNumber: 15d4e61 at timestamp: 1796856750385
-#10 215.7 [WARNING] Cannot get the branch information from the git repository: 
-#10 215.7 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
-#10 215.7 
-#10 215.7 [INFO] ShortRevision tag detected. The value is '7'.
-#10 215.7 [INFO] Storing scmBranch: UNKNOWN
-#10 215.7 [INFO] 
-#10 215.7 [INFO] --- resources:3.3.1:resources (default-resources) @ basex ---
-#10 215.8 [INFO] Copying 293 resources from src/main/resources to target/classes
-#10 215.8 [INFO] 
-#10 215.8 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex ---
-#10 215.8 [INFO] Generating flattened POM of project org.basex:basex:jar:13.2-SNAPSHOT...
-#10 215.8 [INFO] 
-#10 215.8 [INFO] --- compiler:3.16.0:compile (default-compile) @ basex ---
-#10 216.0 [INFO] Nothing to compile - all classes are up to date.
-#10 216.0 [INFO] 
-#10 216.0 [INFO] --- resources:3.3.1:testResources (default-testResources) @ basex ---
-#10 216.0 [INFO] Copying 118 resources from src/test/resources to target/test-classes
-#10 216.0 [INFO] 
-#10 216.0 [INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ basex ---
-#10 216.1 [INFO] Nothing to compile - all classes are up to date.
-#10 216.1 [INFO] ------------------------------------------------------------------------
-#10 216.1 [INFO] BUILD SUCCESS
-#10 216.1 [INFO] ------------------------------------------------------------------------
-#10 216.1 [INFO] Total time:  1.093 s
-#10 216.1 [INFO] Finished at: 2026-12-09T22:52:30Z
-#10 216.1 [INFO] ------------------------------------------------------------------------
-#10 DONE 216.2s
+#10 0.233 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#10 0.233 
+#10 0.447 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+#10 0.447 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+#10 0.447 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+#10 0.447 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+#10 1.049 [INFO] Scanning for projects...
+#10 4.814 [INFO] ------------------------------------------------------------------------
+#10 4.814 [INFO] Reactor Build Order:
+#10 4.814 [INFO] 
+#10 4.814 [INFO] BaseX                                                              [pom]
+#10 4.814 [INFO] BaseX Core                                                         [jar]
+#10 4.820 [INFO] 
+#10 4.820 [INFO] -----------------------< org.basex:basex-parent >-----------------------
+#10 4.820 [INFO] Building BaseX 13.2-SNAPSHOT                                       [1/2]
+#10 4.820 [INFO]   from pom.xml
+#10 4.821 [INFO] --------------------------------[ pom ]---------------------------------
+#10 5.939 [INFO] 
+#10 5.939 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex-parent ---
+#10 9.220 [INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+#10 9.231 [INFO] Rule 1: org.apache.maven.enforcer.rules.version.RequireJavaVersion passed
+#10 9.232 [INFO] 
+#10 9.232 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex-parent ---
+#10 9.879 [INFO] Generating flattened POM of project org.basex:basex-parent:pom:13.2-SNAPSHOT...
+#10 9.898 [INFO] 
+#10 9.898 [INFO] --------------------------< org.basex:basex >---------------------------
+#10 9.898 [INFO] Building BaseX Core 13.2-SNAPSHOT                                  [2/2]
+#10 9.898 [INFO]   from basex-core/pom.xml
+#10 9.898 [INFO] --------------------------------[ jar ]---------------------------------
+#10 26.62 [INFO] 
+#10 26.62 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex ---
+#10 26.62 [INFO] 
+#10 26.62 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
+#10 31.47 [INFO] ShortRevision tag detected. The value is '7'.
+#10 31.50 [INFO] Storing buildNumber: 15d4e61 at timestamp: 1796859026079
+#10 31.50 [WARNING] Cannot get the branch information from the git repository: 
+#10 31.50 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
+#10 31.50 
+#10 31.50 [INFO] ShortRevision tag detected. The value is '7'.
+#10 31.51 [INFO] Storing scmBranch: UNKNOWN
+#10 31.51 [INFO] 
+#10 31.51 [INFO] --- resources:3.3.1:resources (default-resources) @ basex ---
+#10 36.06 [INFO] Copying 293 resources from src/main/resources to target/classes
+#10 36.10 [INFO] 
+#10 36.10 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex ---
+#10 36.10 [INFO] Generating flattened POM of project org.basex:basex:jar:13.2-SNAPSHOT...
+#10 36.11 [INFO] 
+#10 36.11 [INFO] --- compiler:3.16.0:compile (default-compile) @ basex ---
+#10 39.36 [INFO] Recompiling the module because of changed source code.
+#10 39.38 [INFO] Compiling 2030 source files with javac [debug release 21] to target/classes
+#10 49.43 [INFO] 
+#10 49.43 [INFO] --- resources:3.3.1:testResources (default-testResources) @ basex ---
+#10 49.45 [INFO] Copying 118 resources from src/test/resources to target/test-classes
+#10 49.46 [INFO] 
+#10 49.46 [INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ basex ---
+#10 49.56 [INFO] Recompiling the module because of changed dependency.
+#10 49.56 [INFO] Compiling 261 source files with javac [debug release 21] to target/test-classes
+#10 52.11 [INFO] ------------------------------------------------------------------------
+#10 52.11 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
+#10 52.11 [INFO] 
+#10 52.11 [INFO] BaseX .............................................. SUCCESS [  5.078 s]
+#10 52.11 [INFO] BaseX Core ......................................... SUCCESS [ 42.208 s]
+#10 52.11 [INFO] ------------------------------------------------------------------------
+#10 52.11 [INFO] BUILD SUCCESS
+#10 52.11 [INFO] ------------------------------------------------------------------------
+#10 52.11 [INFO] Total time:  51.083 s
+#10 52.11 [INFO] Finished at: 2026-12-09T23:30:46Z
+#10 52.11 [INFO] ------------------------------------------------------------------------
+#10 52.28 WARNING: A restricted method in java.lang.System has been called
+#10 52.28 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+#10 52.28 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+#10 52.28 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#10 52.28 
+#10 52.50 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+#10 52.50 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+#10 52.50 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+#10 52.50 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+#10 53.10 [INFO] Scanning for projects...
+#10 55.60 [INFO] 
+#10 55.60 [INFO] --------------------------< org.basex:basex >---------------------------
+#10 55.60 [INFO] Building BaseX Core 13.2-SNAPSHOT
+#10 55.60 [INFO]   from pom.xml
+#10 55.60 [INFO] --------------------------------[ jar ]---------------------------------
+#10 55.61 [INFO] 
+#10 55.61 [INFO] --- dependency:3.11.0:go-offline (default-cli) @ basex ---
+#10 78.31 [INFO] Resolved plugin: exec-maven-plugin-3.7.0.jar
+#10 78.31 [INFO] Resolved plugin dependency:
+#10 82.21 [INFO]       exec-maven-plugin-3.7.0.jar
+#10 82.21 [INFO]       maven-resolver-api-1.9.27.jar
+#10 82.21 [INFO]       maven-resolver-util-1.9.24.jar
+#10 82.21 [INFO]       plexus-utils-4.1.0.jar
+#10 82.21 [INFO]       plexus-xml-3.1.0.jar
+#10 82.21 [INFO]       commons-exec-1.6.0.jar
+#10 82.21 [INFO]       asm-9.11.1.jar
+#10 82.21 [INFO]       asm-commons-9.11.1.jar
+#10 82.21 [INFO]       asm-tree-9.11.1.jar
+#10 82.42 [INFO] Resolved plugin: maven-war-plugin-3.5.1.jar
+#10 82.42 [INFO] Resolved plugin dependency:
+#10 100.2 [INFO]       maven-war-plugin-3.5.1.jar
+#10 100.2 [INFO]       maven-archiver-3.6.5.jar
+#10 100.2 [INFO]       plexus-xml-3.0.1.jar
+#10 100.2 [INFO]       maven-shared-utils-3.4.2.jar
+#10 100.2 [INFO]       slf4j-api-1.7.36.jar
+#10 100.2 [INFO]       commons-io-2.21.0.jar
+#10 100.2 [INFO]       plexus-archiver-4.10.4.jar
+#10 100.2 [INFO]       javax.inject-1.jar
+#10 100.2 [INFO]       plexus-io-3.6.0.jar
+#10 100.2 [INFO]       commons-compress-1.28.0.jar
+#10 100.2 [INFO]       commons-codec-1.19.0.jar
+#10 100.2 [INFO]       aircompressor-0.27.jar
+#10 100.2 [INFO]       xz-1.10.jar
+#10 100.2 [INFO]       zstd-jni-1.5.7-6.jar
+#10 100.2 [INFO]       plexus-interpolation-1.29.jar
+#10 100.2 [INFO]       plexus-utils-4.0.2.jar
+#10 100.2 [INFO]       maven-filtering-3.4.0.jar
+#10 100.2 [INFO]       plexus-build-api-0.0.7.jar
+#10 100.2 [INFO]       commons-lang3-3.20.0.jar
+#10 100.2 [INFO]       maven-mapping-3.0.0.jar
+#10 100.2 [INFO]       maven-core-3.9.11.jar
+#10 100.2 [INFO]       maven-model-3.9.11.jar
+#10 100.2 [INFO]       maven-settings-3.9.11.jar
+#10 100.2 [INFO]       maven-settings-builder-3.9.11.jar
+#10 100.2 [INFO]       plexus-sec-dispatcher-2.0.jar
+#10 100.2 [INFO]       plexus-cipher-2.0.jar
+#10 100.2 [INFO]       maven-builder-support-3.9.11.jar
+#10 100.2 [INFO]       maven-repository-metadata-3.9.11.jar
+#10 100.2 [INFO]       maven-artifact-3.9.11.jar
+#10 100.2 [INFO]       maven-plugin-api-3.9.11.jar
+#10 100.2 [INFO]       maven-model-builder-3.9.11.jar
+#10 100.2 [INFO]       maven-resolver-provider-3.9.11.jar
+#10 100.2 [INFO]       maven-resolver-impl-1.9.24.jar
+#10 100.2 [INFO]       maven-resolver-named-locks-1.9.24.jar
+#10 100.2 [INFO]       maven-resolver-api-1.9.24.jar
+#10 100.2 [INFO]       maven-resolver-spi-1.9.24.jar
+#10 100.2 [INFO]       maven-resolver-util-1.9.24.jar
+#10 100.2 [INFO]       org.eclipse.sisu.plexus-0.9.0.M4.jar
+#10 100.2 [INFO]       org.eclipse.sisu.inject-0.9.0.M4.jar
+#10 100.2 [INFO]       asm-9.8.jar
+#10 100.2 [INFO]       guice-5.1.0-classes.jar
+#10 100.2 [INFO]       aopalliance-1.0.jar
+#10 100.2 [INFO]       guava-33.4.8-jre.jar
+#10 100.2 [INFO]       jspecify-1.0.0.jar
+#10 100.2 [INFO]       failureaccess-1.0.3.jar
+#10 100.2 [INFO]       plexus-classworlds-2.9.0.jar
+#10 100.2 [INFO]       plexus-component-annotations-2.2.0.jar
+#10 100.5 [INFO] Resolved plugin: maven-release-plugin-3.0.1.jar
+#10 100.5 [INFO] Resolved plugin dependency:
+#10 120.6 [INFO]       maven-release-plugin-3.0.1.jar
+#10 120.6 [INFO]       maven-release-api-3.0.1.jar
+#10 120.6 [INFO]       aether-api-1.0.0.v20140518.jar
+#10 120.6 [INFO]       aether-util-1.0.0.v20140518.jar
+#10 120.6 [INFO]       slf4j-api-1.7.36.jar
+#10 120.6 [INFO]       maven-release-manager-3.0.1.jar
+#10 120.6 [INFO]       plexus-interactivity-api-1.1.jar
+#10 120.6 [INFO]       plexus-interpolation-1.26.jar
+#10 120.6 [INFO]       plexus-sec-dispatcher-2.0.jar
+#10 120.6 [INFO]       javax.inject-1.jar
+#10 120.6 [INFO]       plexus-cipher-2.0.jar
+#10 120.6 [INFO]       maven-invoker-3.2.0.jar
+#10 120.6 [INFO]       commons-lang3-3.12.0.jar
+#10 120.6 [INFO]       maven-scm-providers-standard-2.0.0.pom
+#10 120.6 [INFO]       maven-scm-provider-gitexe-2.0.0.jar
+#10 120.6 [INFO]       maven-scm-provider-git-commons-2.0.0.jar
+#10 120.6 [INFO]       maven-scm-provider-jgit-2.0.0.jar
+#10 120.6 [INFO]       org.eclipse.jgit-5.13.1.202206130422-r.jar
+#10 120.6 [INFO]       JavaEWAH-1.1.13.jar
+#10 120.6 [INFO]       org.eclipse.jgit.ssh.apache-5.13.1.202206130422-r.jar
+#10 120.6 [INFO]       sshd-osgi-2.7.0.jar
+#10 120.6 [INFO]       sshd-sftp-2.7.0.jar
+#10 120.6 [INFO]       sshd-core-2.7.0.jar
+#10 120.6 [INFO]       sshd-common-2.7.0.jar
+#10 120.6 [INFO]       eddsa-0.3.0.jar
+#10 120.6 [INFO]       jcl-over-slf4j-1.7.36.jar
+#10 120.6 [INFO]       maven-scm-provider-hg-2.0.0.jar
+#10 120.6 [INFO]       maven-scm-provider-svnexe-2.0.0.jar
+#10 120.6 [INFO]       maven-scm-manager-plexus-2.0.0.jar
+#10 120.6 [INFO]       maven-scm-provider-svn-commons-2.0.0.jar
+#10 120.6 [INFO]       maven-shared-utils-3.4.2.jar
+#10 120.6 [INFO]       commons-io-2.11.0.jar
+#10 120.6 [INFO]       jdom2-2.0.6.1.jar
+#10 120.6 [INFO]       maven-plugin-annotations-3.7.0.jar
+#10 120.6 [INFO]       maven-scm-api-2.0.0.jar
+#10 120.6 [INFO]       plexus-utils-3.5.1.jar
+#10 120.6 [INFO]       maven-release-oddeven-policy-3.0.1.jar
+#10 120.6 [INFO]       maven-release-semver-policy-3.0.1.jar
+#10 120.6 [INFO]       api-0.9.33.jar
+#10 120.6 [INFO]       jsr305-2.0.0.jar
+#10 120.6 [INFO]       asm-5.0.3.jar
+#10 120.6 [INFO]       asm-commons-5.0.3.jar
+#10 120.6 [INFO]       asm-tree-5.0.3.jar
+#10 120.6 [INFO]       commons-lang-1.0.jar
+#10 120.6 [INFO]       junit-4.13.2.jar
+#10 120.6 [INFO]       hamcrest-core-1.3.jar
+#10 120.6 [INFO]       de.tototec.cmdoption-0.2.0.jar
+#10 120.6 [INFO] Resolved plugin: buildnumber-maven-plugin-3.4.0.jar
+#10 120.6 [INFO] Resolved plugin dependency:
+#10 120.6 [INFO]       buildnumber-maven-plugin-3.4.0.jar
+#10 120.6 [INFO]       maven-scm-api-2.2.1.jar
+#10 120.6 [INFO]       slf4j-api-1.7.36.jar
+#10 120.6 [INFO]       commons-lang3-3.18.0.jar
+#10 120.6 [INFO]       maven-scm-manager-plexus-2.2.1.jar
+#10 120.6 [INFO]       javax.inject-1.jar
+#10 120.6 [INFO]       maven-scm-provider-svnexe-2.2.1.jar
+#10 120.6 [INFO]       maven-scm-provider-gitexe-2.2.1.jar
+#10 120.6 [INFO]       commons-io-2.20.0.jar
+#10 120.6 [INFO]       commons-text-1.14.0.jar
+#10 120.6 [INFO]       maven-scm-provider-git-commons-2.2.1.jar
+#10 120.6 [INFO]       maven-scm-provider-svn-commons-2.2.1.jar
+#10 120.6 [INFO]       maven-scm-provider-hg-2.2.1.jar
+#10 120.6 [INFO]       plexus-utils-4.1.0.jar
+#10 120.6 [INFO]       plexus-xml-3.1.0.jar
+#10 120.6 [INFO]       plexus-sec-dispatcher-1.4.jar
+#10 120.6 [INFO]       plexus-cipher-1.4.jar
+#10 120.6 [INFO]       gson-2.15.0.jar
+#10 120.6 [INFO]       error_prone_annotations-2.50.0.jar
+#10 120.6 [INFO] Resolved plugin: maven-source-plugin-3.4.0.jar
+#10 120.6 [INFO] Resolved plugin dependency:
+#10 120.8 [INFO]       maven-source-plugin-3.4.0.jar
+#10 120.8 [INFO]       maven-archiver-3.6.5.jar
+#10 120.8 [INFO]       plexus-interpolation-1.28.jar
+#10 120.8 [INFO]       plexus-xml-3.0.1.jar
+#10 120.8 [INFO]       plexus-archiver-4.10.4.jar
+#10 120.8 [INFO]       javax.inject-1.jar
+#10 120.8 [INFO]       plexus-io-3.6.0.jar
+#10 120.8 [INFO]       commons-io-2.21.0.jar
+#10 120.8 [INFO]       commons-compress-1.28.0.jar
+#10 120.8 [INFO]       commons-codec-1.19.0.jar
+#10 120.8 [INFO]       commons-lang3-3.18.0.jar
+#10 120.8 [INFO]       slf4j-api-1.7.36.jar
+#10 120.8 [INFO]       aircompressor-0.27.jar
+#10 120.8 [INFO]       xz-1.10.jar
+#10 120.8 [INFO]       zstd-jni-1.5.7-6.jar
+#10 120.8 [INFO]       plexus-utils-4.0.2.jar
+#10 121.3 [INFO] Resolved plugin: maven-site-plugin-3.12.1.jar
+#10 121.3 [INFO] Resolved plugin dependency:
+#10 182.2 [INFO]       maven-site-plugin-3.12.1.jar
+#10 182.2 [INFO]       maven-reporting-api-3.1.1.jar
+#10 182.2 [INFO]       maven-reporting-exec-1.6.0.jar
+#10 182.2 [INFO]       maven-artifact-3.2.5.jar
+#10 182.2 [INFO]       maven-core-3.2.5.jar
+#10 182.2 [INFO]       maven-repository-metadata-3.2.5.jar
+#10 182.2 [INFO]       maven-model-builder-3.2.5.jar
+#10 182.2 [INFO]       maven-aether-provider-3.2.5.jar
+#10 182.2 [INFO]       aether-spi-1.0.0.v20140518.jar
+#10 182.2 [INFO]       aether-impl-1.0.0.v20140518.jar
+#10 182.2 [INFO]       aether-api-1.0.0.v20140518.jar
+#10 182.2 [INFO]       org.eclipse.sisu.plexus-0.3.5.jar
+#10 182.2 [INFO]       javax.annotation-api-1.2.jar
+#10 182.2 [INFO]       cdi-api-1.2.jar
+#10 182.2 [INFO]       org.eclipse.sisu.inject-0.3.5.jar
+#10 182.2 [INFO]       sisu-guice-3.2.3-no_aop.jar
+#10 182.2 [INFO]       javax.inject-1.jar
+#10 182.2 [INFO]       aopalliance-1.0.jar
+#10 182.2 [INFO]       guava-16.0.1.jar
+#10 182.2 [INFO]       plexus-classworlds-2.5.2.jar
+#10 182.2 [INFO]       plexus-sec-dispatcher-1.3.jar
+#10 182.2 [INFO]       plexus-cipher-1.4.jar
+#10 182.2 [INFO]       maven-model-3.2.5.jar
+#10 182.2 [INFO]       maven-plugin-api-3.2.5.jar
+#10 182.2 [INFO]       maven-settings-3.2.5.jar
+#10 182.2 [INFO]       maven-settings-builder-3.2.5.jar
+#10 182.2 [INFO]       aether-util-1.0.0.v20140518.jar
+#10 182.2 [INFO]       maven-shared-utils-3.3.4.jar
+#10 182.2 [INFO]       commons-io-2.6.jar
+#10 182.2 [INFO]       maven-archiver-3.5.2.jar
+#10 182.2 [INFO]       commons-compress-1.20.jar
+#10 182.2 [INFO]       plexus-interpolation-1.26.jar
+#10 182.2 [INFO]       plexus-archiver-4.2.7.jar
+#10 182.2 [INFO]       plexus-io-3.2.0.jar
+#10 182.2 [INFO]       snappy-0.4.jar
+#10 182.2 [INFO]       xz-1.9.jar
+#10 182.2 [INFO]       plexus-i18n-1.0-beta-10.jar
+#10 182.2 [INFO]       plexus-utils-3.4.2.jar
+#10 182.2 [INFO]       doxia-sink-api-1.11.1.jar
+#10 182.2 [INFO]       doxia-logging-api-1.11.1.jar
+#10 182.2 [INFO]       doxia-core-1.11.1.jar
+#10 182.2 [INFO]       plexus-container-default-2.1.0.jar
+#10 182.2 [INFO]       xbean-reflect-3.7.jar
+#10 182.2 [INFO]       google-collections-1.0.jar
+#10 182.2 [INFO]       plexus-component-annotations-2.1.1.jar
+#10 182.2 [INFO]       commons-lang3-3.8.1.jar
+#10 182.2 [INFO]       commons-text-1.3.jar
+#10 182.2 [INFO]       httpclient-4.5.13.jar
+#10 182.2 [INFO]       commons-logging-1.2.jar
+#10 182.2 [INFO]       commons-codec-1.11.jar
+#10 182.2 [INFO]       httpcore-4.4.14.jar
+#10 182.2 [INFO]       doxia-module-xhtml-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-xhtml5-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-apt-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-xdoc-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-fml-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-markdown-1.11.1.jar
+#10 182.2 [INFO]       flexmark-all-0.42.14.jar
+#10 182.2 [INFO]       flexmark-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-abbreviation-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-admonition-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-anchorlink-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-aside-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-attributes-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-autolink-0.42.14.jar
+#10 182.2 [INFO]       autolink-0.6.0.jar
+#10 182.2 [INFO]       flexmark-ext-definition-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-emoji-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-enumerated-reference-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-escaped-character-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-footnotes-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gfm-issues-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gfm-strikethrough-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gfm-tables-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gfm-tasklist-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gfm-users-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-gitlab-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-jekyll-front-matter-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-jekyll-tag-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-media-tags-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-macros-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-ins-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-xwiki-macros-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-superscript-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-tables-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-toc-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-typographic-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-wikilink-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-yaml-front-matter-0.42.14.jar
+#10 182.2 [INFO]       flexmark-ext-youtube-embedded-0.42.14.jar
+#10 182.2 [INFO]       flexmark-formatter-0.42.14.jar
+#10 182.2 [INFO]       flexmark-html-parser-0.42.14.jar
+#10 182.2 [INFO]       jsoup-1.10.2.jar
+#10 182.2 [INFO]       flexmark-jira-converter-0.42.14.jar
+#10 182.2 [INFO]       flexmark-profile-pegdown-0.42.14.jar
+#10 182.2 [INFO]       flexmark-util-0.42.14.jar
+#10 182.2 [INFO]       flexmark-youtrack-converter-0.42.14.jar
+#10 182.2 [INFO]       doxia-module-confluence-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-docbook-simple-1.11.1.jar
+#10 182.2 [INFO]       doxia-module-twiki-1.11.1.jar
+#10 182.2 [INFO]       doxia-decoration-model-1.11.1.jar
+#10 182.2 [INFO]       doxia-site-renderer-1.11.1.jar
+#10 182.2 [INFO]       doxia-skin-model-1.11.1.jar
+#10 182.2 [INFO]       plexus-velocity-1.2.jar
+#10 182.2 [INFO]       velocity-1.7.jar
+#10 182.2 [INFO]       commons-lang-2.4.jar
+#10 182.2 [INFO]       velocity-tools-2.0.jar
+#10 182.2 [INFO]       commons-beanutils-1.7.0.jar
+#10 182.2 [INFO]       commons-digester-1.8.jar
+#10 182.2 [INFO]       commons-chain-1.1.jar
+#10 182.2 [INFO]       dom4j-1.1.jar
+#10 182.2 [INFO]       oro-2.0.8.jar
+#10 182.2 [INFO]       commons-collections-3.2.2.jar
+#10 182.2 [INFO]       doxia-integration-tools-1.11.1.jar
+#10 182.2 [INFO]       jetty-server-9.4.46.v20220331.jar
+#10 182.2 [INFO]       javax.servlet-api-3.1.0.jar
+#10 182.2 [INFO]       jetty-http-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-io-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-servlet-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-security-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-util-ajax-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-webapp-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-xml-9.4.46.v20220331.jar
+#10 182.2 [INFO]       jetty-util-9.4.46.v20220331.jar
+#10 182.2 [INFO] Resolved plugin: maven-resources-plugin-3.3.1.jar
+#10 182.2 [INFO] Resolved plugin dependency:
+#10 182.2 [INFO]       maven-resources-plugin-3.3.1.jar
+#10 182.2 [INFO]       plexus-interpolation-1.26.jar
+#10 182.2 [INFO]       plexus-utils-3.5.1.jar
+#10 182.2 [INFO]       maven-filtering-3.3.1.jar
+#10 182.2 [INFO]       javax.inject-1.jar
+#10 182.2 [INFO]       slf4j-api-1.7.36.jar
+#10 182.2 [INFO]       plexus-build-api-0.0.7.jar
+#10 182.2 [INFO]       commons-io-2.11.0.jar
+#10 182.2 [INFO]       commons-lang3-3.12.0.jar
+#10 182.4 [INFO] Resolved plugin: maven-assembly-plugin-3.7.1.jar
+#10 182.4 [INFO] Resolved plugin dependency:
+#10 192.0 [INFO]       maven-assembly-plugin-3.7.1.jar
+#10 192.0 [INFO]       maven-resolver-util-1.4.1.jar
+#10 192.0 [INFO]       maven-resolver-api-1.4.1.jar
+#10 192.0 [INFO]       maven-common-artifact-filters-3.3.2.jar
+#10 192.0 [INFO]       slf4j-api-1.7.36.jar
+#10 192.0 [INFO]       plexus-interpolation-1.27.jar
+#10 192.0 [INFO]       commons-io-2.15.1.jar
+#10 192.0 [INFO]       maven-filtering-3.3.2.jar
+#10 192.0 [INFO]       javax.inject-1.jar
+#10 192.0 [INFO]       plexus-build-api-0.0.7.jar
+#10 192.0 [INFO]       commons-lang3-3.14.0.jar
+#10 192.0 [INFO]       plexus-io-3.4.2.jar
+#10 192.0 [INFO]       plexus-archiver-4.9.2.jar
+#10 192.0 [INFO]       commons-compress-1.26.1.jar
+#10 192.0 [INFO]       commons-codec-1.16.1.jar
+#10 192.0 [INFO]       snappy-0.4.jar
+#10 192.0 [INFO]       xz-1.9.jar
+#10 192.0 [INFO]       zstd-jni-1.5.5-11.jar
+#10 192.0 [INFO]       maven-archiver-3.6.1.jar
+#10 192.0 [INFO]       plexus-utils-4.0.0.jar
+#10 192.0 [INFO]       plexus-xml-3.0.0.jar
+#10 192.7 [INFO] Resolved plugin: maven-antrun-plugin-3.1.0.jar
+#10 192.7 [INFO] Resolved plugin dependency:
+#10 195.7 [INFO]       maven-antrun-plugin-3.1.0.jar
+#10 195.7 [INFO]       plexus-utils-3.4.1.jar
+#10 195.7 [INFO]       ant-1.10.12.jar
+#10 195.7 [INFO]       ant-launcher-1.10.12.jar
+#10 195.7 [INFO] Resolved plugin: maven-compiler-plugin-3.16.0.jar
+#10 195.7 [INFO] Resolved plugin dependency:
+#10 195.7 [INFO]       maven-compiler-plugin-3.16.0.jar
+#10 195.7 [INFO]       asm-9.10.1.jar
+#10 195.7 [INFO]       maven-shared-utils-3.4.2.jar
+#10 195.7 [INFO]       slf4j-api-1.7.36.jar
+#10 195.7 [INFO]       commons-io-2.22.0.jar
+#10 195.7 [INFO]       maven-shared-incremental-1.1.jar
+#10 195.7 [INFO]       plexus-java-1.6.0.jar
+#10 195.7 [INFO]       javaparser-core-3.28.2.jar
+#10 195.7 [INFO]       plexus-compiler-api-2.17.0.jar
+#10 195.7 [INFO]       plexus-compiler-manager-2.17.0.jar
+#10 195.7 [INFO]       javax.inject-1.jar
+#10 195.7 [INFO]       plexus-xml-3.0.1.jar
+#10 195.7 [INFO]       plexus-compiler-javac-2.17.0.jar
+#10 195.7 [INFO]       plexus-utils-4.0.3.jar
+#10 195.7 [INFO] Resolved plugin: maven-surefire-plugin-3.6.1.jar
+#10 195.7 [INFO] Resolved plugin dependency:
+#10 202.5 [INFO]       maven-surefire-plugin-3.6.1.jar
+#10 202.5 [INFO]       surefire-api-3.6.1.jar
+#10 202.5 [INFO]       surefire-logger-api-3.6.1.jar
+#10 202.5 [INFO]       surefire-shared-utils-3.6.1.jar
+#10 202.5 [INFO]       surefire-extensions-api-3.6.1.jar
+#10 202.5 [INFO]       maven-surefire-common-3.6.1.jar
+#10 202.5 [INFO]       surefire-booter-3.6.1.jar
+#10 202.5 [INFO]       surefire-extensions-spi-3.6.1.jar
+#10 202.5 [INFO]       maven-resolver-util-2.0.24.jar
+#10 202.5 [INFO]       maven-resolver-api-2.0.24.jar
+#10 202.5 [INFO]       maven-common-artifact-filters-3.4.0.jar
+#10 202.5 [INFO]       slf4j-api-1.7.36.jar
+#10 202.5 [INFO]       plexus-java-1.6.0.jar
+#10 202.5 [INFO]       asm-9.10.1.jar
+#10 202.5 [INFO]       javaparser-core-3.28.2.jar
+#10 202.5 [INFO] Resolved plugin: maven-jar-plugin-3.5.1.jar
+#10 202.5 [INFO] Resolved plugin dependency:
+#10 208.7 [INFO]       maven-jar-plugin-3.5.1.jar
+#10 208.7 [INFO]       file-management-3.2.0.jar
+#10 208.7 [INFO]       plexus-utils-4.0.3.jar
+#10 208.7 [INFO]       maven-archiver-3.6.6.jar
+#10 208.7 [INFO]       plexus-interpolation-1.29.jar
+#10 208.7 [INFO]       plexus-xml-3.0.1.jar
+#10 208.7 [INFO]       plexus-archiver-4.12.0.jar
+#10 208.7 [INFO]       plexus-io-3.6.0.jar
+#10 208.7 [INFO]       commons-compress-1.28.0.jar
+#10 208.7 [INFO]       commons-codec-1.19.0.jar
+#10 208.7 [INFO]       commons-lang3-3.18.0.jar
+#10 208.7 [INFO]       xz-1.12.jar
+#10 208.7 [INFO]       zstd-jni-1.5.7-9.jar
+#10 208.7 [INFO]       javax.inject-1.jar
+#10 208.7 [INFO]       slf4j-api-1.7.36.jar
+#10 208.7 [INFO]       commons-io-2.22.0.jar
+#10 208.9 [INFO] Resolved plugin: maven-clean-plugin-3.2.0.jar
+#10 208.9 [INFO] Resolved plugin dependency:
+#10 208.9 [INFO]       maven-clean-plugin-3.2.0.jar
+#10 208.9 [INFO]       maven-shared-utils-3.3.4.jar
+#10 208.9 [INFO]       commons-io-2.6.jar
+#10 208.9 [INFO] Resolved plugin: flatten-maven-plugin-1.10.0.jar
+#10 208.9 [INFO] Resolved plugin dependency:
+#10 208.9 [INFO]       flatten-maven-plugin-1.10.0.jar
+#10 208.9 [INFO]       plexus-utils-4.2.0.jar
+#10 208.9 [INFO]       plexus-xml-3.1.1.jar
+#10 208.9 [INFO]       plexus-interpolation-1.30.0.jar
+#10 209.2 [INFO] Resolved plugin: maven-checkstyle-plugin-3.6.0.jar
+#10 209.2 [INFO] Resolved plugin dependency:
+#10 226.5 [INFO]       maven-checkstyle-plugin-3.6.0.jar
+#10 226.5 [INFO]       checkstyle-14.4.0.jar
+#10 226.5 [INFO]       commons-logging-1.4.0.jar
+#10 226.5 [INFO]       picocli-4.7.7.jar
+#10 226.5 [INFO]       antlr4-runtime-4.13.2.jar
+#10 226.5 [INFO]       commons-beanutils-1.11.0.jar
+#10 226.5 [INFO]       commons-collections-3.2.2.jar
+#10 226.5 [INFO]       guava-33.7.2-jre.jar
+#10 226.5 [INFO]       failureaccess-1.0.3.jar
+#10 226.5 [INFO]       listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar
+#10 226.5 [INFO]       jspecify-1.0.1.jar
+#10 226.5 [INFO]       error_prone_annotations-2.50.0.jar
+#10 226.5 [INFO]       j2objc-annotations-3.1.jar
+#10 226.5 [INFO]       reflections-0.10.2.jar
+#10 226.5 [INFO]       javassist-3.28.0-GA.jar
+#10 226.5 [INFO]       jsr305-3.0.2.jar
+#10 226.5 [INFO]       slf4j-simple-2.0.20.jar
+#10 226.5 [INFO]       Saxon-HE-13.1.jar
+#10 226.5 [INFO]       xmlresolver-6.1.0.jar
+#10 226.5 [INFO]       xmlresolver-6.1.0-data.jar
+#10 226.5 [INFO]       maven-reporting-api-4.0.0.jar
+#10 226.5 [INFO]       maven-reporting-impl-4.0.0.jar
+#10 226.5 [INFO]       maven-shared-utils-3.4.2.jar
+#10 226.5 [INFO]       doxia-site-model-2.0.0.jar
+#10 226.5 [INFO]       doxia-site-renderer-2.0.0.jar
+#10 226.5 [INFO]       doxia-skin-model-2.0.0.jar
+#10 226.5 [INFO]       doxia-module-xhtml5-2.0.0.jar
+#10 226.5 [INFO]       plexus-velocity-2.2.0.jar
+#10 226.5 [INFO]       velocity-engine-core-2.4.jar
+#10 226.5 [INFO]       velocity-tools-generic-3.1.jar
+#10 226.5 [INFO]       commons-digester3-3.2.jar
+#10 226.5 [INFO]       json-simple-3.0.2.jar
+#10 226.5 [INFO]       doxia-module-apt-2.0.0.jar
+#10 226.5 [INFO]       doxia-module-xdoc-2.0.0.jar
+#10 226.5 [INFO]       maven-archiver-3.6.2.jar
+#10 226.5 [INFO]       plexus-archiver-4.9.2.jar
+#10 226.5 [INFO]       plexus-io-3.4.2.jar
+#10 226.5 [INFO]       commons-compress-1.26.1.jar
+#10 226.5 [INFO]       commons-codec-1.16.1.jar
+#10 226.5 [INFO]       snappy-0.4.jar
+#10 226.5 [INFO]       xz-1.9.jar
+#10 226.5 [INFO]       zstd-jni-1.5.5-11.jar
+#10 226.5 [INFO]       maven-resolver-api-1.4.1.jar
+#10 226.5 [INFO]       org.eclipse.sisu.plexus-0.9.0.M3.jar
+#10 226.5 [INFO]       org.eclipse.sisu.inject-0.9.0.M3.jar
+#10 226.5 [INFO]       plexus-classworlds-2.6.0.jar
+#10 226.5 [INFO]       doxia-sink-api-2.0.0.jar
+#10 226.5 [INFO]       doxia-core-2.0.0.jar
+#10 226.5 [INFO]       javax.inject-1.jar
+#10 226.5 [INFO]       commons-io-2.17.0.jar
+#10 226.5 [INFO]       commons-text-1.12.0.jar
+#10 226.5 [INFO]       doxia-integration-tools-2.0.0.jar
+#10 226.5 [INFO]       plexus-interpolation-1.27.jar
+#10 226.5 [INFO]       plexus-component-annotations-2.2.0.jar
+#10 226.5 [INFO]       plexus-resources-1.3.0.jar
+#10 226.5 [INFO]       plexus-utils-4.0.1.jar
+#10 226.5 [INFO]       plexus-xml-3.0.1.jar
+#10 226.5 [INFO]       plexus-i18n-1.0-beta-10.jar
+#10 226.5 [INFO]       slf4j-api-1.7.36.jar
+#10 226.5 [INFO]       commons-lang3-3.17.0.jar
+#10 226.5 [INFO]       jaxb-api-2.3.1.jar
+#10 226.5 [INFO]       javax.activation-api-1.2.0.jar
+#10 226.5 [INFO] Resolved plugin: maven-dependency-plugin-3.11.0.jar
+#10 226.5 [INFO] Resolved plugin dependency:
+#10 226.5 [INFO]       maven-dependency-plugin-3.11.0.jar
+#10 226.5 [INFO]       domtrip-maven-1.5.1.jar
+#10 226.5 [INFO]       domtrip-core-1.5.1.jar
+#10 226.5 [INFO]       doxia-sink-api-2.1.0.jar
+#10 226.5 [INFO]       maven-reporting-api-4.0.0.jar
+#10 226.5 [INFO]       maven-reporting-impl-4.0.0.jar
+#10 226.5 [INFO]       doxia-site-model-2.0.0.jar
+#10 226.5 [INFO]       doxia-core-2.0.0.jar
+#10 226.5 [INFO]       commons-text-1.12.0.jar
+#10 226.5 [INFO]       doxia-integration-tools-2.0.0.jar
+#10 226.5 [INFO]       plexus-interpolation-1.27.jar
+#10 226.5 [INFO]       doxia-site-renderer-2.0.0.jar
+#10 226.5 [INFO]       doxia-skin-model-2.0.0.jar
+#10 226.5 [INFO]       doxia-module-xhtml5-2.0.0.jar
+#10 226.5 [INFO]       plexus-velocity-2.2.0.jar
+#10 226.5 [INFO]       doxia-module-apt-2.0.0.jar
+#10 226.5 [INFO]       doxia-module-xdoc-2.0.0.jar
+#10 226.5 [INFO]       maven-archiver-3.6.2.jar
+#10 226.5 [INFO]       maven-resolver-api-1.4.1.jar
+#10 226.5 [INFO]       org.eclipse.sisu.plexus-1.0.0.jar
+#10 226.5 [INFO]       org.eclipse.sisu.inject-1.0.0.jar
+#10 226.5 [INFO]       plexus-classworlds-2.9.0.jar
+#10 226.5 [INFO]       plexus-archiver-4.11.0.jar
+#10 226.5 [INFO]       javax.inject-1.jar
+#10 226.5 [INFO]       commons-compress-1.28.0.jar
+#10 226.5 [INFO]       commons-codec-1.19.0.jar
+#10 226.5 [INFO]       commons-io-2.21.0.jar
+#10 226.5 [INFO]       xz-1.11.jar
+#10 226.5 [INFO]       zstd-jni-1.5.7-6.jar
+#10 226.5 [INFO]       commons-lang3-3.20.0.jar
+#10 226.5 [INFO]       plexus-utils-4.0.3.jar
+#10 226.5 [INFO]       plexus-xml-3.0.1.jar
+#10 226.5 [INFO]       plexus-io-3.6.0.jar
+#10 226.5 [INFO]       plexus-i18n-1.1.0.jar
+#10 226.5 [INFO]       maven-dependency-analyzer-1.17.1.jar
+#10 226.5 [INFO]       asm-9.10.jar
+#10 226.5 [INFO]       maven-dependency-tree-3.3.0.jar
+#10 226.5 [INFO]       maven-common-artifact-filters-3.4.0.jar
+#10 226.5 [INFO]       maven-artifact-transfer-0.13.1.jar
+#10 226.5 [INFO]       plexus-component-annotations-2.0.0.jar
+#10 226.5 [INFO]       maven-shared-utils-3.4.2.jar
+#10 226.5 [INFO]       maven-resolver-util-1.9.25.jar
+#10 226.5 [INFO]       plexus-build-api-0.0.7.jar
+#10 226.5 [INFO]       slf4j-api-1.7.36.jar
+#10 226.5 [INFO]       velocity-engine-core-2.4.1.jar
+#10 226.5 [INFO]       velocity-tools-generic-3.1.jar
+#10 226.5 [INFO]       commons-beanutils-1.9.4.jar
+#10 226.5 [INFO]       commons-logging-1.2.jar
+#10 226.5 [INFO]       commons-collections-3.2.2.jar
+#10 226.5 [INFO]       commons-digester3-3.2.jar
+#10 226.5 [INFO]       json-simple-3.0.2.jar
+#10 227.0 [INFO] Resolved plugin: maven-install-plugin-3.1.2.jar
+#10 227.0 [INFO] Resolved plugin dependency:
+#10 229.0 [INFO]       maven-install-plugin-3.1.2.jar
+#10 229.0 [INFO]       maven-resolver-util-1.9.18.jar
+#10 229.0 [INFO]       maven-resolver-api-1.9.18.jar
+#10 229.0 [INFO]       plexus-utils-4.0.1.jar
+#10 229.0 [INFO]       plexus-xml-3.0.0.jar
+#10 229.4 [INFO] Resolved plugin: maven-deploy-plugin-3.2.0.jar
+#10 229.4 [INFO] Resolved plugin dependency:
+#10 229.4 [INFO]       maven-deploy-plugin-3.2.0.jar
+#10 229.4 [INFO]       plexus-utils-4.0.3.jar
+#10 229.4 [INFO]       plexus-xml-3.0.1.jar
+#10 229.4 [INFO]       maven-resolver-util-1.9.27.jar
+#10 229.4 [INFO]       maven-resolver-api-1.9.27.jar
+#10 229.4 [INFO] Resolved plugin: maven-enforcer-plugin-3.7.0.jar
+#10 229.4 [INFO] Resolved plugin dependency:
+#10 229.4 [INFO]       maven-enforcer-plugin-3.7.0.jar
+#10 229.4 [INFO]       plexus-utils-4.1.0.jar
+#10 229.4 [INFO]       plexus-xml-3.0.1.jar
+#10 229.4 [INFO]       enforcer-api-3.7.0.jar
+#10 229.4 [INFO]       enforcer-rules-3.7.0.jar
+#10 229.4 [INFO]       maven-resolver-util-1.9.27.jar
+#10 229.4 [INFO]       maven-resolver-api-1.9.27.jar
+#10 229.4 [INFO]       commons-lang3-3.21.0.jar
+#10 229.4 [INFO]       commons-codec-1.23.0.jar
+#10 229.4 [INFO]       commons-io-2.22.0.jar
+#10 229.4 [INFO]       bsh-2.0b6.jar
+#10 229.4 [INFO] Resolved dependency: markup-blitz-1.13.jar
+#10 229.4 [INFO] Resolved dependency: htmlparser-1.4.16.jar
+#10 229.4 [INFO] Resolved dependency: tagsoup-1.2.1.jar
+#10 229.4 [INFO] Resolved dependency: igo-0.4.3.jar
+#10 229.4 [INFO] Resolved dependency: lucene-stemmers-3.4.0.jar
+#10 229.4 [INFO] Resolved dependency: jing-20241231.jar
+#10 229.4 [INFO] Resolved dependency: jline-2.14.6.jar
+#10 229.4 [INFO] ------------------------------------------------------------------------
+#10 229.4 [INFO] BUILD SUCCESS
+#10 229.4 [INFO] ------------------------------------------------------------------------
+#10 229.4 [INFO] Total time:  02:56 min
+#10 229.4 [INFO] Finished at: 2026-12-09T23:33:44Z
+#10 229.4 [INFO] ------------------------------------------------------------------------
+#10 229.5 WARNING: A restricted method in java.lang.System has been called
+#10 229.5 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+#10 229.5 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+#10 229.5 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#10 229.5 
+#10 229.7 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+#10 229.7 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+#10 229.7 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+#10 229.7 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+#10 230.3 [INFO] Scanning for projects...
+#10 230.5 [INFO] ------------------------------------------------------------------------
+#10 230.5 [INFO] Reactor Build Order:
+#10 230.5 [INFO] 
+#10 230.5 [INFO] BaseX                                                              [pom]
+#10 230.5 [INFO] BaseX Core                                                         [jar]
+#10 230.5 [INFO] BaseX Modules                                                      [pom]
+#10 230.5 [INFO] BaseX Chat                                                         [jar]
+#10 230.5 [INFO] BaseX DBA                                                          [jar]
+#10 230.5 [INFO] BaseX Geo Module                                                   [jar]
+#10 230.5 [INFO] BaseX Mail Module                                                  [jar]
+#10 230.5 [INFO] BaseX SFTP Module                                                  [jar]
+#10 230.5 [INFO] BaseX WebDAV                                                       [jar]
+#10 230.5 [INFO] BaseX API                                                          [jar]
+#10 230.6 [INFO] 
+#10 230.6 [INFO] -----------------------< org.basex:basex-parent >-----------------------
+#10 230.6 [INFO] Building BaseX 13.2-SNAPSHOT                                      [1/10]
+#10 230.6 [INFO]   from pom.xml
+#10 230.6 [INFO] --------------------------------[ pom ]---------------------------------
+#10 230.6 [INFO] 
+#10 230.6 [INFO] --- dependency:3.11.0:get (default-cli) @ basex-parent ---
+#10 231.3 [INFO] Resolving org.apache.maven.surefire:surefire-junit-platform:jar:3.6.1 with transitive dependencies
+#10 235.4 [INFO] ------------------------------------------------------------------------
+#10 235.4 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
+#10 235.4 [INFO] 
+#10 235.4 [INFO] BaseX .............................................. SUCCESS [  4.708 s]
+#10 235.4 [INFO] BaseX Core ......................................... SKIPPED
+#10 235.4 [INFO] BaseX Modules ...................................... SKIPPED
+#10 235.4 [INFO] BaseX Chat ......................................... SKIPPED
+#10 235.4 [INFO] BaseX DBA .......................................... SKIPPED
+#10 235.4 [INFO] BaseX Geo Module ................................... SKIPPED
+#10 235.4 [INFO] BaseX Mail Module .................................. SKIPPED
+#10 235.4 [INFO] BaseX SFTP Module .................................. SKIPPED
+#10 235.4 [INFO] BaseX WebDAV ....................................... SKIPPED
+#10 235.4 [INFO] BaseX API .......................................... SKIPPED
+#10 235.4 [INFO] ------------------------------------------------------------------------
+#10 235.4 [INFO] BUILD SUCCESS
+#10 235.4 [INFO] ------------------------------------------------------------------------
+#10 235.4 [INFO] Total time:  5.054 s
+#10 235.4 [INFO] Finished at: 2026-12-09T23:33:49Z
+#10 235.4 [INFO] ------------------------------------------------------------------------
+#10 235.5 WARNING: A restricted method in java.lang.System has been called
+#10 235.5 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+#10 235.5 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+#10 235.5 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#10 235.5 
+#10 235.7 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+#10 235.7 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+#10 235.7 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+#10 235.7 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+#10 236.4 [INFO] Scanning for projects...
+#10 236.6 [INFO] ------------------------------------------------------------------------
+#10 236.6 [INFO] Reactor Build Order:
+#10 236.6 [INFO] 
+#10 236.6 [INFO] BaseX                                                              [pom]
+#10 236.6 [INFO] BaseX Core                                                         [jar]
+#10 236.6 [INFO] BaseX Modules                                                      [pom]
+#10 236.6 [INFO] BaseX Chat                                                         [jar]
+#10 236.6 [INFO] BaseX DBA                                                          [jar]
+#10 236.6 [INFO] BaseX Geo Module                                                   [jar]
+#10 236.6 [INFO] BaseX Mail Module                                                  [jar]
+#10 236.6 [INFO] BaseX SFTP Module                                                  [jar]
+#10 236.6 [INFO] BaseX WebDAV                                                       [jar]
+#10 236.6 [INFO] BaseX API                                                          [jar]
+#10 236.7 [INFO] 
+#10 236.7 [INFO] -----------------------< org.basex:basex-parent >-----------------------
+#10 236.7 [INFO] Building BaseX 13.2-SNAPSHOT                                      [1/10]
+#10 236.7 [INFO]   from pom.xml
+#10 236.7 [INFO] --------------------------------[ pom ]---------------------------------
+#10 236.7 [INFO] 
+#10 236.7 [INFO] --- dependency:3.11.0:get (default-cli) @ basex-parent ---
+#10 237.3 [INFO] Resolving org.junit.platform:junit-platform-launcher:jar:6.1.3 with transitive dependencies
+#10 239.1 [INFO] ------------------------------------------------------------------------
+#10 239.1 [INFO] Reactor Summary for BaseX 13.2-SNAPSHOT:
+#10 239.1 [INFO] 
+#10 239.1 [INFO] BaseX .............................................. SUCCESS [  2.388 s]
+#10 239.1 [INFO] BaseX Core ......................................... SKIPPED
+#10 239.1 [INFO] BaseX Modules ...................................... SKIPPED
+#10 239.1 [INFO] BaseX Chat ......................................... SKIPPED
+#10 239.1 [INFO] BaseX DBA .......................................... SKIPPED
+#10 239.1 [INFO] BaseX Geo Module ................................... SKIPPED
+#10 239.1 [INFO] BaseX Mail Module .................................. SKIPPED
+#10 239.1 [INFO] BaseX SFTP Module .................................. SKIPPED
+#10 239.1 [INFO] BaseX WebDAV ....................................... SKIPPED
+#10 239.1 [INFO] BaseX API .......................................... SKIPPED
+#10 239.1 [INFO] ------------------------------------------------------------------------
+#10 239.1 [INFO] BUILD SUCCESS
+#10 239.1 [INFO] ------------------------------------------------------------------------
+#10 239.1 [INFO] Total time:  2.761 s
+#10 239.1 [INFO] Finished at: 2026-12-09T23:33:53Z
+#10 239.1 [INFO] ------------------------------------------------------------------------
+#10 239.2 WARNING: A restricted method in java.lang.System has been called
+#10 239.2 WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+#10 239.2 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+#10 239.2 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+#10 239.2 
+#10 239.4 WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+#10 239.4 WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+#10 239.4 WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+#10 239.4 WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+#10 240.0 [INFO] Scanning for projects...
+#10 240.2 [INFO] 
+#10 240.2 [INFO] --------------------------< org.basex:basex >---------------------------
+#10 240.2 [INFO] Building BaseX Core 13.2-SNAPSHOT
+#10 240.2 [INFO]   from pom.xml
+#10 240.2 [INFO] --------------------------------[ jar ]---------------------------------
+#10 240.3 [INFO] 
+#10 240.3 [INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex ---
+#10 240.5 [INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+#10 240.5 [INFO] Rule 1: org.apache.maven.enforcer.rules.version.RequireJavaVersion passed
+#10 240.5 [INFO] 
+#10 240.5 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
+#10 240.6 [INFO] maven is executed in offline mode, Updating project files from SCM: skipped.
+#10 240.6 [INFO] ShortRevision tag detected. The value is '7'.
+#10 240.7 [INFO] Storing buildNumber: 15d4e61 at timestamp: 1796859235251
+#10 240.7 [WARNING] Cannot get the branch information from the git repository: 
+#10 240.7 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
+#10 240.7 
+#10 240.7 [INFO] ShortRevision tag detected. The value is '7'.
+#10 240.7 [INFO] Storing scmBranch: UNKNOWN
+#10 240.7 [INFO] 
+#10 240.7 [INFO] --- resources:3.3.1:resources (default-resources) @ basex ---
+#10 240.7 [INFO] Copying 293 resources from src/main/resources to target/classes
+#10 240.7 [INFO] 
+#10 240.7 [INFO] --- flatten:1.10.0:flatten (flatten) @ basex ---
+#10 240.8 [INFO] Generating flattened POM of project org.basex:basex:jar:13.2-SNAPSHOT...
+#10 240.8 [INFO] 
+#10 240.8 [INFO] --- compiler:3.16.0:compile (default-compile) @ basex ---
+#10 241.0 [INFO] Nothing to compile - all classes are up to date.
+#10 241.0 [INFO] 
+#10 241.0 [INFO] --- resources:3.3.1:testResources (default-testResources) @ basex ---
+#10 241.0 [INFO] Copying 118 resources from src/test/resources to target/test-classes
+#10 241.0 [INFO] 
+#10 241.0 [INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ basex ---
+#10 241.1 [INFO] Nothing to compile - all classes are up to date.
+#10 241.1 [INFO] ------------------------------------------------------------------------
+#10 241.1 [INFO] BUILD SUCCESS
+#10 241.1 [INFO] ------------------------------------------------------------------------
+#10 241.1 [INFO] Total time:  1.084 s
+#10 241.1 [INFO] Finished at: 2026-12-09T23:33:55Z
+#10 241.1 [INFO] ------------------------------------------------------------------------
+#10 DONE 241.2s
 
 #11 [7/7] RUN find /app -name target -type d -prune -exec rm -rf {} +  && chown -R 1000:1000 /app /opt/m2
-#11 DONE 10.6s
+#11 DONE 11.5s
 
 #12 exporting to image
 #12 exporting layers
-#12 exporting layers 9.7s done
-#12 exporting manifest sha256:a1fa96bd82556a578892cd50813efe287dfcbcdba8a9e66dd950bc4ec154a90e done
-#12 exporting config sha256:b41d960cd07dbd2b79e43debc2f2e25b4d40188a794176f23a40e845db2534e7 done
-#12 exporting attestation manifest sha256:0c97ddd3feab5c66c5bf74f8e9cf3d64f22c5413b146a3616ec8365b1474a90f done
-#12 exporting manifest list sha256:dd466e5097078cc9221126b054727d2bb4e9c4b1c1664b3f629c01dfffc90092 done
+#12 exporting layers 14.1s done
+#12 exporting manifest sha256:d2f055f6563e7f07ea0bcb2e811e39e007644a5e70bfc1dd4760cdd3a71568cc done
+#12 exporting config sha256:216406b154485e438aa3cdd1810f0d8de4fb11609b64b295210904b63dd7ae26 done
+#12 exporting attestation manifest sha256:3a10c9700cd1c5236d151c9447a96b5286e20aaa77df34fbe6b72e949ee171dd done
+#12 exporting manifest list sha256:be36194ff71df9558f1a7b9f093596a72ace63ee69d23b116b2b698219b96640 done
 #12 naming to docker.io/library/olympus-check-basexdb-rebuild:latest done
 #12 unpacking to docker.io/library/olympus-check-basexdb-rebuild:latest
-#12 unpacking to docker.io/library/olympus-check-basexdb-rebuild:latest 7.7s done
-#12 DONE 17.5s
+#12 unpacking to docker.io/library/olympus-check-basexdb-rebuild:latest 6.1s done
+#12 DONE 20.3s
 
-View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/ssz17rqfud0o0h5nltpbyp2fi
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/857b176ygwe8k8sp1tkqah813

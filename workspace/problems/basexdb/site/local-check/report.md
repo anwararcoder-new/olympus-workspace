@@ -1,6 +1,6 @@
 # Local check: basexdb
 
-2026-12-10 00:53 · mode full · upload fingerprint `fe6247876f3c3b18` · **NOT READY (1 failing)**
+2026-12-10 01:35 · mode full · upload fingerprint `b8705f362624293d` · **NOT READY (1 failing)**
 
 | Gate | Status | Detail |
 |---|---|---|
@@ -14,7 +14,7 @@
 | D3 Verify Solution (base + new green with solution, offline, uid 1000) | PASS | base cases=968 failed=0 skipped=1 passed=967 / new cases=18 failed=0 skipped=0 passed=18 |
 | D4 Flakiness (6 runs per cell, site does 6) | PASS | identical per-test results in every run |
 | D5 image hygiene (pin only, no future refs, uid 1000 writable) | PASS | HEAD = pin, no history past the pin, /app writable by uid 1000 |
-| D6 runtime | PASS | slowest cell 39s |
+| D6 runtime | PASS | slowest cell 53s |
 | D7 rebuild-safe (no-cache rebuild) | PASS | rebuilt from scratch, same results |
 | S3 ledger (<=10 requirements, rule matrix) (18 authored ids from this run) | PASS | requirements=9 matrix_rows=18 authored_ids=18 |
 | M  local AI mocks (DQ, SQ, RH, TQ on the current bytes) | FAIL | RH: STALE; TQ: STALE<br>run the olympus-local-review skill for these, then `local_check.py record` |

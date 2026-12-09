@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<testsuites xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><testsuite xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.basex.core.MainMemDatabaseef072fTest" time="6.962" tests="18" errors="0" skipped="0" failures="0" flakes="0">
+<testsuites xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><testsuite xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.basex.core.MainMemDatabaseef072fTest" time="34.413" tests="18" errors="0" skipped="0" failures="0" flakes="0">
   <properties>
     <property name="java.specification.version" value="25" />
     <property name="sun.jnu.encoding" value="UTF-8" />
@@ -11,8 +11,8 @@
     <property name="java.vm.specification.version" value="25" />
     <property name="sun.java.launcher" value="SUN_STANDARD" />
     <property name="sun.boot.library.path" value="/opt/jdk-25/lib" />
-    <property name="ef072f.completed" value="/tmp/repo-tests.WCiGmV/completed" />
-    <property name="sun.java.command" value="/app/basex-core/target/surefire/surefirebooter-20261209225320623_3.jar /app/basex-core/target/surefire 2026-12-09T22-53-20_555-jvmRun1 surefire-20261209225320623_1tmp surefire_0-20261209225320623_2tmp" />
+    <property name="ef072f.completed" value="/tmp/repo-tests.Sm0tG9/completed" />
+    <property name="sun.java.command" value="/app/basex-core/target/surefire/surefirebooter-20261209233449969_3.jar /app/basex-core/target/surefire 2026-12-09T23-34-49_895-jvmRun1 surefire-20261209233449969_1tmp surefire_0-20261209233449969_2tmp" />
     <property name="jdk.debug" value="release" />
     <property name="test" value="MainMemDatabaseef072fTest" />
     <property name="surefire.test.class.path" value="/app/basex-core/target/test-classes:/app/basex-core/target/classes:/opt/m2/org/junit/jupiter/junit-jupiter/6.1.3/junit-jupiter-6.1.3.jar:/opt/m2/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/opt/m2/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/opt/m2/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/opt/m2/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/opt/m2/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar:/opt/m2/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/opt/m2/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/opt/m2/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/opt/m2/jp/sourceforge/igo/igo/0.4.3/igo-0.4.3.jar:/opt/m2/org/apache/lucene-stemmers/3.4.0/lucene-stemmers-3.4.0.jar:/opt/m2/org/ccil/cowan/tagsoup/tagsoup/1.2.1/tagsoup-1.2.1.jar:/opt/m2/nu/validator/htmlparser/1.4.16/htmlparser-1.4.16.jar:/opt/m2/jline/jline/2.14.6/jline-2.14.6.jar:/opt/m2/org/relaxng/jing/20241231/jing-20241231.jar:/opt/m2/de/bottlecaps/markup-blitz/1.13/markup-blitz-1.13.jar:/opt/m2/com/ibm/icu/icu4j/79.1/icu4j-79.1.jar:/opt/m2/net/sf/saxon/Saxon-HE/13.1/Saxon-HE-13.1.jar:/opt/m2/org/xmlresolver/xmlresolver/6.1.0/xmlresolver-6.1.0.jar:/opt/m2/org/xmlresolver/xmlresolver/6.1.0/xmlresolver-6.1.0-data.jar:/opt/m2/io/airlift/aircompressor/2.0.3/aircompressor-2.0.3.jar:/opt/m2/org/tukaani/xz/1.12/xz-1.12.jar" />
@@ -28,7 +28,7 @@
     <property name="line.separator" value="&#10;" />
     <property name="java.vm.specification.vendor" value="Oracle Corporation" />
     <property name="java.specification.name" value="Java Platform API Specification" />
-    <property name="surefire.real.class.path" value="/app/basex-core/target/surefire/surefirebooter-20261209225320623_3.jar" />
+    <property name="surefire.real.class.path" value="/app/basex-core/target/surefire/surefirebooter-20261209233449969_3.jar" />
     <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers" />
     <property name="java.runtime.version" value="25.0.3+9-LTS" />
     <property name="user.name" value="?" />
@@ -42,7 +42,7 @@
     <property name="java.vendor.version" value="Temurin-25.0.3+9" />
     <property name="localRepository" value="/opt/m2" />
     <property name="java.vendor.url.bug" value="https://github.com/adoptium/adoptium-support/issues" />
-    <property name="java.io.tmpdir" value="/tmp/repo-tests.WCiGmV/tmp" />
+    <property name="java.io.tmpdir" value="/tmp/repo-tests.Sm0tG9/tmp" />
     <property name="java.version" value="25.0.3" />
     <property name="user.dir" value="/app/basex-core" />
     <property name="os.arch" value="amd64" />
@@ -59,13 +59,13 @@
     <property name="sun.io.unicode.encoding" value="UnicodeLittle" />
     <property name="maven.repo.local" value="/opt/m2" />
     <property name="java.class.version" value="69.0" />
-    <property name="argLine" value="-Dorg.basex.segmentthreshold=64 -Djava.io.tmpdir=/tmp/repo-tests.WCiGmV/tmp -Def072f.completed=/tmp/repo-tests.WCiGmV/completed -Djunit.jupiter.extensions.autodetection.enabled=false" />
+    <property name="argLine" value="-Dorg.basex.segmentthreshold=64 -Djava.io.tmpdir=/tmp/repo-tests.Sm0tG9/tmp -Def072f.completed=/tmp/repo-tests.Sm0tG9/completed -Djunit.jupiter.extensions.autodetection.enabled=false" />
   </properties>
-  <testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.27">
+  <testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="10.895">
     <system-err>/basex/.basex could not be written.
 </system-err>
   </testcase>
-  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.545">
+  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="3.354">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -388,7 +388,7 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="thesaurusIndexState" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.133">
+  <testcase name="thesaurusIndexState" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.631">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -400,7 +400,7 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="propertiesAfterUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.145">
+  <testcase name="propertiesAfterUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.118">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -411,124 +411,9 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.116" />
-  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.185">
+  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.097" />
+  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="3.877">
     <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.155">
-    <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.071">
-    <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.03">
-    <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.105" />
-  <testcase name="optimizeAllRebuild" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.442">
-    <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -610,29 +495,10 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.096">
+  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.387">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.094">
-    <system-err>Sandbox.xml: Updates are not written back.
-Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.144">
-    <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -649,11 +515,7 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="optimizeAllErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.034">
-    <system-err>Sandbox.xml: Updates are not written back.
-</system-err>
-  </testcase>
-  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.113">
+  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.568">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -662,10 +524,17 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-/tmp/repo-tests.WCiGmV/tmp/Sandbox-94/dots/: Updates are not written back.
+Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.171">
+  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.27">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.579" />
+  <testcase name="optimizeAllRebuild" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.342">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -688,9 +557,200 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
 </system-err>
   </testcase>
-  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.953">
+  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.346">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.836">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.86">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="optimizeAllErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.281">
+    <system-err>Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.091">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+/tmp/repo-tests.Sm0tG9/tmp/Sandbox-96/dots/: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.135">
+    <system-err>Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+</system-err>
+  </testcase>
+  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="3.578">
     <system-err>Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
