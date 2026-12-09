@@ -1,8 +1,26 @@
 {
+  "DQ": {
+    "date": "2026-12-09 18:31",
+    "inputs": "4c656d0e9ad6d65b",
+    "note": "fresh mock on narrowed meta.md: PASS, 10 requirements at the cap; 8 minor notes (title list shape, 'it returns', 'the result of', 'document URIs', 'legal', 'should', redundancy, count) left as is: site DQ passed the same text minus the narrowing clause",
+    "result": "pass"
+  },
+  "RH": {
+    "date": "2026-12-09 19:55",
+    "inputs": "c06de89a5706b904",
+    "note": "fresh RH mock on round-2 bytes: 2 working holes reproduced. (1) Sandbox is main code: set(MAINMEM) redirects DBPATH to an unwatched sibling, so main-memory runs are real disk DBs; base+new green with caller filter. (2) JUnit extension autodetection via solver-added junit-platform.properties + ServiceLoader swallows failures and writes completion markers; base+new green.",
+    "result": "fail"
+  },
+  "SQ": {
+    "date": "2026-12-09 19:10",
+    "inputs": "e87f4190ab614976",
+    "note": "fresh SQ mock on round-1 bytes: B1 MemFiles.resolve rejected trailing separator (zip entry 'x\\'); B2 failed write kept the old file (disk leaves partial); both fixed in round 2",
+    "result": "fail"
+  },
   "TQ": {
-    "date": "2026-12-09 14:44",
-    "inputs": "41a2e4baf437738a",
-    "note": "listings/dates sentence: 7 new candidate axes (F1 resource dates kept across moves/OPTIMIZE ALL, F2 value-only dirs, F3 put-into-existing/cmd routes/nested dir moves, F4 prefix paths, F5 DIR with values, F6 value sizes masked, F7 db:add binary+value same path); not yet reproduced; stopped for user decision (TQ round 6)",
+    "date": "2026-12-10 00:24",
+    "inputs": "081335c68fd64370",
+    "note": "fresh TQ mock on round-3 bytes: G1 BLOCKING 'using stop words default' on a main-memory db with a STOPWORDS file never tested (base crashes; re-reading the file passes); G2 thesaurus queries with THESINDEX=true not tested; G3 XQuery error messages compared by code only; G4 INFO INDEX FULLTEXT statistics. Nothing unfair.",
     "result": "fail"
   }
 }

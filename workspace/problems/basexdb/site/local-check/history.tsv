@@ -1,2 +1,7 @@
 date	mode	fingerprint	verdict	failing
 2026-12-09 14:43	standard	2204ae5f40274a21	NOT READY (3 failing)	S5 Dockerfile guidelines; D5 image hygiene (pin only, no future refs, uid 1000 writable); M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
+2026-12-09 15:23	full	405b2af63ce2bf05	NOT READY (4 failing)	D3 Verify Solution (base + new green with solution, offline, uid 1000); D4 Flakiness (6 runs per cell, site does 6); D7 rebuild-safe (no-cache rebuild); M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
+2026-12-09 18:48	full	405b2af63ce2bf05	NOT READY (1 failing)	M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
+2026-12-09 18:59	standard	067451f57c11705a	NOT READY (1 failing)	M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
+2026-12-09 19:28	full	b064c0d6ac5afb63	NOT READY (1 failing)	M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
+2026-12-10 00:19	full	e3d8bf8cab85c027	NOT READY (1 failing)	M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)

@@ -23,10 +23,10 @@ index 5a2bd96405263f75796f9a82e2809fb30cdef382..f90a973090c2ac4e5f3264c067de2dec
    @Test public final void alterBackup() {
 diff --git a/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c6c4c9526
+index 0000000000000000000000000000000000000000..8bb58f4fb7e891607d9d51fa755324f39c959779
 --- /dev/null
 +++ b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
-@@ -0,0 +1,1780 @@
+@@ -0,0 +1,1910 @@
 +package org.basex.core;
 +
 +import static java.nio.file.StandardWatchEventKinds.*;
@@ -94,7 +94,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    MainOptions.FTINDEX, MainOptions.UPDINDEX, MainOptions.AUTOOPTIMIZE, MainOptions.LANGUAGE,
 +    MainOptions.STEMMING, MainOptions.CASESENS, MainOptions.DIACRITICS, MainOptions.STOPWORDS,
 +    MainOptions.FTINCLUDE, MainOptions.FTMIXED, MainOptions.PARSER, MainOptions.ADDRAW,
-+    MainOptions.REPLACE, MainOptions.MAINMEM, MainOptions.AUTOFLUSH
++    MainOptions.REPLACE, MainOptions.AUTOFLUSH
 +  };
 +  /** Index options that OPTIMIZE ALL adopts from the database, and the thesaurus index option. */
 +  private static final Option<?>[] INDEX_OPTIONS = {
@@ -107,9 +107,12 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +  private static IOFile input;
 +  /** Target directory of exports. */
 +  private static IOFile export;
++  /** Database path. */
++  private static String dbpath;
 +
 +  /** Creates the input files. */
 +  @BeforeAll public static void inputs() {
++    dbpath = context.soptions.get(StaticOptions.DBPATH);
 +    input = new IOFile(sandbox(), "input-ef072f");
 +    export = new IOFile(sandbox(), "export-ef072f");
 +    write(new IOFile(input, "a.bin"), "\u0001\u0002\u0003 binary");
@@ -494,6 +497,8 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.query("db:get-binary('" + NAME + "', 'x/y.bin') => string()");
 +      r.query("db:put-binary('" + NAME + "', xs:hexBinary('0102'), 'x/z/w.bin')");
 +      r.resources();
++      r.info();
++      r.database();
 +      r.cmd(new Rename("bin/a.bin", "bin2/a2.bin"));
 +      r.resources();
 +      r.query("db:rename('" + NAME + "', 'x', 'renamed')");
@@ -506,6 +511,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.cmd(new Delete("del"));
 +      r.query("db:delete('" + NAME + "', 'renamed')");
 +      r.resources();
++      r.database();
 +      r.query("for $p in ('bin2/a2.bin', 'renamed/y.bin') return db:exists('" + NAME + "', $p)");
 +      r.query("let $m := db:get-binary('" + NAME + "') return " +
 +        "sort(map:keys($m)) ! (. || '=' || string($m(.)))");
@@ -528,6 +534,24 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +        "bin:encode-string(string-join((1 to 100000) ! string()))");
 +      r.resources();
 +      r.query("db:list-details('" + NAME + "') ! string-join((string(), @size), ' ')");
++      // binaries are copies of their input
++      final String changing = new IOFile(sandbox(), "changing.bin").path();
++      r.query("file:write-text('" + changing + "', 'old')");
++      r.cmd(new BinaryPut("changing.bin", changing));
++      r.query("db:put-binary('" + NAME + "', file:read-binary('" + changing + "'), 'read.bin')");
++      r.query("file:write-text('" + changing + "', 'new')");
++      r.out(new BinaryGet("changing.bin"));
++      r.query("db:get-binary('" + NAME + "', 'read.bin') => bin:decode-string()");
++      r.query("file:delete('" + changing + "')");
++      // binaries that are read by an update which also replaces them
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('00'), 'pa')");
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('01'), 'pa'), " +
++        "db:put-binary('" + NAME + "', db:get-binary('" + NAME + "', 'pa'), 'pb')");
++      r.query("db:put-binary('" + NAME + "', db:get-binary('" + NAME + "', 'pa'), 'pc'), " +
++        "db:put-binary('" + NAME + "', xs:hexBinary('02'), 'pa')");
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('03'), 'pa'), " +
++        "db:put-binary('" + NAME + "', db:get-binary('" + NAME + "', 'pa'), 'pd')");
++      r.query("('pa', 'pb', 'pc', 'pd') ! string(db:get-binary('" + NAME + "', .))");
 +      export.delete();
 +      r.cmd(new Export(target));
 +      r.query("file:read-binary('" + target + "/moved/copy.bin') = " + large);
@@ -592,10 +616,25 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +        r.resources();
 +      }
 +      r.cmd(new Set(MainOptions.ADDRAW, true));
-+      r.cmd(new Add("y/", path("dir")));
-+      r.cmd(new Add("y/z/", path("dir/sub")));
++      r.status(new Add("y/", path("dir")));
++      r.status(new Add("y/z/", path("dir/sub")));
 +      r.query("db:put('" + NAME + "', '" + path("dir") + "', 'z/', { 'addraw': true() })");
 +      r.resources();
++    });
++    // raw files whose names end with a dot
++    final String dots = new IOFile(sandbox(), "dots").path();
++    compare(r -> {
++      r.query("file:create-dir('" + dots + "/a.b.'), " +
++        "file:write-text('" + dots + "/notes.', 'n'), " +
++        "file:write-text('" + dots + "/a.b./c', 'c')");
++      r.cmd(new Set(MainOptions.ADDRAW, true));
++      r.cmd(new CreateDB(NAME, dots));
++      r.resources();
++      r.cmd(new Add("sub/", dots));
++      r.query("db:add('" + NAME + "', '" + dots + "', 'q/', { 'addraw': true() })");
++      r.resources();
++      r.table(new org.basex.core.cmd.List(NAME));
++      r.query("file:delete('" + dots + "', true())");
 +    });
 +    completed();
 +  }
@@ -616,12 +655,43 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.query("let $m := db:get-value('" + NAME + "') return " +
 +        "sort(map:keys($m)) ! (. || '=' || serialize($m(.), { 'method': 'adaptive' }))");
 +      r.resources();
++      for(final String path : new String[] { "v/seq/", "nothing/", "v/" }) {
++        r.query("db:exists('" + NAME + "', '" + path + "')");
++        r.query("db:list('" + NAME + "', '" + path + "')");
++      }
++      r.database();
++      // values are copies of the stored items
++      r.query("db:put-value('" + NAME + "', db:get('" + NAME + "')/root, 'n')");
++      r.query("insert node <z/> into db:get('" + NAME + "')/root");
++      r.query("serialize(db:get-value('" + NAME + "', 'n')), serialize(db:get('" + NAME + "'))");
++      r.query("let $b := db:get-value('" + NAME + "', 'v/map')?b return (exists($b/..), " +
++        "$b/.. instance of document-node(), $b is db:get-value('" + NAME + "', 'v/map')?b)");
++      // directories with values are renamed and moved
++      r.query("db:put-value('" + NAME + "', 1, 'rv/a'), " +
++        "db:put-value('" + NAME + "', 2, 'rv/s/b'), " +
++        "db:put-binary('" + NAME + "', xs:hexBinary('01'), 'rv/c.bin')");
++      r.query("db:rename('" + NAME + "', 'rv', 'nv')");
++      r.resources();
++      r.cmd(new Rename("nv", "deep/nv2"));
++      r.resources();
++      r.query("db:rename('" + NAME + "', 'deep/nv2/s/', 'sv')");
++      r.cmd(new Rename("sv", "sv2/x"));
++      r.resources();
++      r.database();
 +      r.query("db:delete('" + NAME + "', 'v/map')");
 +      r.resources();
 +      r.cmd(new Delete("nothing"));
 +      r.resources();
 +      r.query("db:delete('" + NAME + "', 'v')");
 +      r.resources();
++      r.database();
++      // function items cannot be stored, neither as a new value nor over an existing one
++      // (the value files that remain are not read: their contents are incomplete)
++      r.query("db:put-value('" + NAME + "', 1, 'g')");
++      r.query("db:put-value('" + NAME + "', fn { 1 }, 'f')");
++      r.query("db:put-value('" + NAME + "', fn { 2 }, 'g')");
++      r.query("db:list('" + NAME + "')");
++      r.query("('f', 'g') ! (db:exists('" + NAME + "', .), db:type('" + NAME + "', .))");
 +    });
 +    completed();
 +  }
@@ -634,12 +704,14 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.cmd(new BinaryPut("dir/c.bin", path("a.bin")));
 +      r.cmd(new BinaryPut("dir/sub/d.bin", path("dir/sub/d.bin")));
 +      for(final String dir : new String[] { "", "dir", "dir/sub", "missing" }) {
-+        r.out(new Dir(dir));
++        r.table(new Dir(dir));
 +      }
 +      r.query("db:put-value('" + NAME + "', 'value', 'dir/v')");
 +      r.query("db:put-value('" + NAME + "', 'top', 'top')");
 +      r.info();
-+      for(final String dir : new String[] { "", "dir", "dir/sub", "missing" }) r.listing(dir);
++      for(final String dir : new String[] { "", "dir", "dir/sub", "missing" }) {
++        r.table(new org.basex.core.cmd.List(NAME, dir));
++      }
 +      r.query("db:info('" + NAME + "')//(documents, binaries, values) ! string()");
 +      for(final String dir : new String[] { "", "dir", "dir/sub", "dir/", "missing" }) {
 +        r.query("db:list('" + NAME + "', '" + dir + "')");
@@ -656,58 +728,46 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      }
 +      r.query("sort(map:keys(db:get-value('" + NAME + "')))");
 +      r.query("sort(map:keys(db:get-binary('" + NAME + "')))");
-+      // modification dates of resources that are stored, and replaced more than a second later,
-+      // and of directories that are created, and whose entries are changed more than a second later
-+      final long stored = System.currentTimeMillis();
++      // directories with value resources only, and paths that end within a name or at a resource
++      r.query("db:put-value('" + NAME + "', 1, 'vd/s/a'), db:put-value('" + NAME + "', 2, 'vd/b')");
++      r.tree();
++      for(final String dir : new String[] { "", "dir", "vd", "vd/s" }) r.table(new Dir(dir));
++      for(final String path : new String[] { "di", "dir/su", "dir/c.bin", "top", "vd/s", "v" }) {
++        r.query("db:list('" + NAME + "', '" + path + "')");
++        r.query("db:list-details('" + NAME + "', '" + path + "') ! string-join((string(), " +
++          "@type), ' ')");
++        r.table(new org.basex.core.cmd.List(NAME, path));
++        r.query("sort(db:dir('" + NAME + "', '" + path + "') ! string())");
++      }
++      r.query("db:delete('" + NAME + "', 'vd/s/a')");
++      r.tree();
++      r.table(new Dir("vd"));
++      r.query("db:delete('" + NAME + "', 'vd/b')");
++      r.tree();
++      r.table(new Dir(""));
++      // deletions and moves that empty directories, at any depth and up to the root
 +      r.query("('gone/a.bin', 'gone/b.bin', 'nest/sub/a.bin', 'from/a.bin', 'from/b.bin', " +
 +        "'to/c.bin', 'empty/sub/a.bin', 'empty/b.bin', 'dsrc/sub/a.bin', 'ksrc/sub/a.bin', " +
 +        "'deep/s1/s2/s3/a.bin', 'deep/b.bin', 'part/s1/s2/a.bin', 'part/s1/b.bin', " +
 +        "'ddel/s1/s2/a.bin', 'ddel/b.bin', 'csrc/s1/s2/a.bin', 'csrc/b.bin', " +
 +        "'qsrc/s1/s2/a.bin', 'qsrc/b.bin', 'solo/s1/s2/a.bin') ! " +
 +        "db:put-binary('" + NAME + "', xs:hexBinary('01'), .)");
-+      // a directory is created with the resources that are stored below it
-+      r.modified(stored, System.currentTimeMillis(), "nest", true);
-+      final String nest = r.date("nest"), ksrc = r.date("ksrc"), sub = r.date("ksrc/sub");
-+      final String part = r.date("part");
-+      for(int i = 1; i <= 2; i++) {
-+        if(i == 2) Performance.sleep(1100);
-+        final long start = System.currentTimeMillis();
-+        r.query("db:put-binary('" + NAME + "', xs:hexBinary('0" + i + "'), 'dates/b.bin'), " +
-+          "db:put-value('" + NAME + "', " + i + ", 'dates/v')");
-+        if(i == 2) {
-+          r.query("db:delete('" + NAME + "', 'gone/b.bin')");
-+          r.query("db:put-binary('" + NAME + "', xs:hexBinary('02'), 'nest/sub/b.bin')");
-+          r.query("db:rename('" + NAME + "', 'from/b.bin', 'to/b.bin')");
-+          r.query("db:delete('" + NAME + "', 'empty/sub/a.bin')");
-+          r.query("db:rename('" + NAME + "', 'dsrc', 'made')");
-+          r.cmd(new Rename("ksrc", "kept/moved"));
-+          // deletions and moves that empty chains of directories, up to the root
-+          r.query("db:delete('" + NAME + "', 'deep/s1/s2/s3/a.bin')");
-+          r.query("db:delete('" + NAME + "', 'part/s1/s2/a.bin')");
-+          r.query("db:delete('" + NAME + "', 'ddel/s1/s2')");
-+          r.cmd(new Rename("csrc/s1/s2/a.bin", "to/csrc.bin"));
-+          r.query("db:rename('" + NAME + "', 'qsrc/s1/s2/a.bin', 'to/qsrc.bin')");
-+          r.query("db:delete('" + NAME + "', 'solo/s1/s2/a.bin')");
-+          r.cmd(new OptimizeAll());
-+        }
-+        final long end = System.currentTimeMillis();
-+        r.modified(start, end, "dates", i == 1);
-+        if(i == 2) {
-+          // a directory is modified when an entry is created, deleted, moved in or moved out
-+          final String[] changed = { "gone", "from", "to", "empty", "made", "kept", "deep",
-+            "part/s1", "ddel", "csrc", "qsrc" };
-+          for(final String dir : changed) r.modified(start, end, dir);
-+          // emptied directories are removed, up to the root of the database
-+          for(final String dir : new String[] { "", "deep", "part", "ddel", "csrc", "qsrc" }) {
-+            r.query("sort(db:dir('" + NAME + "', '" + dir + "') ! string())");
-+          }
-+          // a directory keeps its date when only its subdirectories change, or when it is moved
-+          r.kept("nest", nest);
-+          r.kept("part", part);
-+          r.kept("kept/moved", ksrc);
-+          r.kept("kept/moved/sub", sub);
-+        }
-+      }
++      r.tree();
++      r.query("db:delete('" + NAME + "', 'gone/b.bin')");
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('02'), 'nest/sub/b.bin')");
++      r.query("db:rename('" + NAME + "', 'from/b.bin', 'to/b.bin')");
++      r.query("db:delete('" + NAME + "', 'empty/sub/a.bin')");
++      r.query("db:rename('" + NAME + "', 'dsrc', 'made')");
++      r.cmd(new Rename("ksrc", "kept/moved"));
++      r.query("db:delete('" + NAME + "', 'deep/s1/s2/s3/a.bin')");
++      r.query("db:delete('" + NAME + "', 'part/s1/s2/a.bin')");
++      r.query("db:delete('" + NAME + "', 'ddel/s1/s2')");
++      r.cmd(new Rename("csrc/s1/s2/a.bin", "to/csrc.bin"));
++      r.query("db:rename('" + NAME + "', 'qsrc/s1/s2/a.bin', 'to/qsrc.bin')");
++      r.query("db:delete('" + NAME + "', 'solo/s1/s2/a.bin')");
++      r.tree();
++      r.cmd(new OptimizeAll());
++      r.tree();
 +    });
 +    completed();
 +  }
@@ -724,9 +784,11 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      export.delete();
 +      r.cmd(new Export(target));
 +      r.exported(target, NAME + ".xml", "dir/b.xml", "dir/c.bin", "top.bin");
++      r.query("sort(file:list('" + target + "', true()))");
 +      export.delete();
 +      r.query("db:export('" + NAME + "', '" + target + "')");
 +      r.exported(target, NAME + ".xml", "dir/b.xml", "dir/c.bin", "top.bin");
++      r.query("sort(file:list('" + target + "', true()))");
 +      export.delete();
 +    });
 +    completed();
@@ -742,6 +804,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.resources();
 +      r.query("db:put-value('" + NAME + "', 'v', 'p')");
 +      r.resources();
++      r.query("db:type('" + NAME + "', 'p')");
 +      r.query("db:put-binary('" + NAME + "', xs:hexBinary('02'), 'p')");
 +      r.resources();
 +      r.query("db:put('" + NAME + "', <p2/>, 'p')");
@@ -767,6 +830,27 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.resources();
 +      r.cmd(new Delete("e"));
 +      r.resources();
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('06'), 'q'), " +
++        "db:add('" + NAME + "', 6, 'q')");
++      r.query("db:put-value('" + NAME + "', 7, 'w'), " +
++        "db:add('" + NAME + "', xs:hexBinary('07'), 'w')");
++      r.resources();
++      r.query("('q', 'w') ! db:type('" + NAME + "', .)");
++    });
++    // raw files that are added at the path of a document and a value
++    compare(r -> {
++      r.cmd(new CreateDB(NAME, "<a/>"));
++      r.query("db:put-value('" + NAME + "', 1, 'r/c.txt'), " +
++        "db:add('" + NAME + "', <d/>, 'r/c.txt')");
++      r.cmd(new Set(MainOptions.PARSER, MainOptions.MainParser.RAW));
++      r.cmd(new Add("r/c.txt", path("dir/c.txt")));
++      r.cmd(new Set(MainOptions.PARSER, MainOptions.MainParser.XML));
++      r.resources();
++      r.query("db:put-value('" + NAME + "', 2, 's/c.txt'), " +
++        "db:add('" + NAME + "', <e/>, 's/c.txt')");
++      r.query("db:add('" + NAME + "', '" + path("dir") + "', 's/', { 'addraw': true() })");
++      r.resources();
++      r.query("('r/c.txt', 's/c.txt') ! db:type('" + NAME + "', .)");
 +    });
 +    for(final boolean updindex : new boolean[] { false, true }) {
 +      compare(r -> {
@@ -822,7 +906,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.query("db:rename('" + NAME + "', 'b', 'dir')");
 +      r.cmd(new BinaryPut("dir", path("a.bin")));
 +      for(final String target : new String[] { "b/c", "b/c/d", "b/c/d/e" }) {
-+        r.cmd(new BinaryPut(target, path("a.bin")));
++        r.status(new BinaryPut(target, path("a.bin")));
 +      }
 +      r.cmd(new Rename("dir", "dir/sub"));
 +      r.cmd(new Rename("vdir", "vdir/sub"));
@@ -842,6 +926,14 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      r.cmd(new Rename("dir", "b/d"));
 +      r.query("db:rename('" + NAME + "', 'dir/x', 'b/z')");
 +      r.query("db:rename('" + NAME + "', 'dir', 'b/e')");
++      // directories that are renamed to an existing directory
++      r.query("db:put-binary('" + NAME + "', xs:hexBinary('03'), 'bd/y'), " +
++        "db:put-value('" + NAME + "', 3, 'vs/a'), db:put-value('" + NAME + "', 4, 'vt/b')");
++      r.cmd(new Rename("dir", "bd"));
++      r.cmd(new Rename("vs", "vt"));
++      // paths below a binary that are deleted
++      r.query("db:delete('" + NAME + "', 'b/q')");
++      r.query("db:delete('" + NAME + "', 'y.bin/q.xml'), db:put-value('" + NAME + "', 8, 'w')");
 +      r.resources();
 +    });
 +    completed();
@@ -927,13 +1019,13 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +  private static void mainMemOff(final Results r, final String input, final Scenario route) {
 +    final boolean mainmem = context.options.get(MainOptions.MAINMEM);
 +    r.cmd(new CreateDB(NAME, input));
-+    set(MainOptions.MAINMEM, false);
++    context.options.set(MainOptions.MAINMEM, false);
 +    MemoryLimit.max(0);
 +    try {
 +      route.run(r);
 +    } finally {
 +      MemoryLimit.max(MemoryLimit.MAX);
-+      set(MainOptions.MAINMEM, mainmem);
++      context.options.set(MainOptions.MAINMEM, mainmem);
 +    }
 +    r.resources();
 +  }
@@ -1234,8 +1326,8 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +   */
 +  private static List<String> run(final boolean mainmem, final Scenario scenario) {
 +    reset();
-+    set(MainOptions.MAINMEM, mainmem);
-+    final Results results = new Results();
++    context.options.set(MainOptions.MAINMEM, mainmem);
++    final Results results = new Results(mainmem);
 +    try {
 +      scenario.run(results);
 +    } finally {
@@ -1267,6 +1359,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +  /** Resets the options that are changed by the scenarios. */
 +  private static void reset() {
 +    for(final Option<?> option : OPTIONS) set(option, option.value());
++    context.options.set(MainOptions.MAINMEM, false);
 +  }
 +
 +  /**
@@ -1349,8 +1442,36 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +
 +  /** Results of a scenario. */
 +  private static final class Results {
++    /** Main-memory flag. */
++    private final boolean mainmem;
 +    /** Results. */
-+    private final List<String> list = new ArrayList<>();
++    private final List<String> list = new ArrayList<>() {
++      @Override
++      public boolean add(final String result) {
++        check();
++        return super.add(result);
++      }
++    };
++
++    /**
++     * Constructor.
++     * @param mainmem main-memory flag
++     */
++    Results(final boolean mainmem) {
++      this.mainmem = mainmem;
++    }
++
++    /**
++     * Checks after each step that the database path is unchanged and that the opened database of
++     * a main-memory run is held in main memory.
++     */
++    private void check() {
++      assertEquals(dbpath, context.soptions.get(StaticOptions.DBPATH), "Database path changed");
++      final Data data = context.data();
++      if(mainmem && data != null) {
++        assertTrue(data instanceof MemData && data.inMemory(), "Database is not in main memory");
++      }
++    }
 +
 +    /**
 +     * Runs a command and records its info or error message.
@@ -1358,6 +1479,23 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +     */
 +    void cmd(final Command cmd) {
 +      list.add(cmd + " -> " + result(cmd, false));
++    }
++
++    /**
++     * Runs a command and records its info, or that it has failed: the messages of the errors that
++     * the file system raises are not compared.
++     * @param cmd command
++     */
++    void status(final Command cmd) {
++      String result;
++      try {
++        cmd.execute(context);
++        result = "ok: " + timeless(cmd.info());
++      } catch(final BaseXException ex) {
++        Util.debug(ex);
++        result = "failed";
++      }
++      list.add(cmd + " -> " + result);
 +    }
 +
 +    /**
@@ -1437,14 +1575,34 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    }
 +
 +    /**
-+     * Records the resources listed by the LIST command, without the sizes of value resources.
-+     * @param path path
++     * Records the rows of the table that a LIST or DIR command returns, without the sizes of value
++     * resources and without the padding of the columns, whose widths depend on these sizes.
++     * @param cmd command
 +     */
-+    void listing(final String path) {
-+      final Command cmd = new org.basex.core.cmd.List(NAME, path);
-+      final String output = output(cmd);
-+      list.add(cmd + " -> " + (output == null ? "failed" :
-+        output.replaceAll("(?m)^(\\S+ +value +\\S+ +)\\d+", "$1")));
++    void table(final Command cmd) {
++      String output;
++      try {
++        output = Stream.of(cmd.execute(context).split("\\R")).map(l -> l.trim().split(" {2,}")).
++          filter(c -> !c[0].matches("-*")).
++          map(c -> c.length == 4 && c[1].equals("value") ? Arrays.copyOf(c, 3) : c).
++          map(c -> String.join(" | ", c)).collect(Collectors.joining("; "));
++      } catch(final BaseXException ex) {
++        output = "failed: " + timeless(ex.getMessage());
++      }
++      list.add(cmd + " -> " + output);
++    }
++
++    /**
++     * Records the entries that db:dir returns for the root directory of the database and,
++     * recursively, for every directory that it lists, without the sizes of value resources.
++     */
++    void tree() {
++      query("directory tree", "declare function local:tree($dir) { " +
++        "for $e in db:dir('" + NAME + "', $dir) " +
++        "let $path := string-join(($dir[.], string($e)), '/') order by $path " +
++        "return (string-join(($path, name($e), $e/@type, $e/@content-type, " +
++        "$e/@size[../@type != 'value']), ' '), $e[name() = 'dir'] ! local:tree($path)) }; " +
++        "local:tree('')");
 +    }
 +
 +    /**
@@ -1497,79 +1655,6 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +      query("let $m := db:get-value('" + NAME + "') return " +
 +        "sort(map:keys($m)) ! (. || '=' || serialize($m(.), { 'method': 'adaptive' }))");
 +      query("db:get('" + NAME + "') ! (db:path(.) || '=' || serialize(.))");
-+    }
-+
-+    /**
-+     * Records if the modification dates of the resources in a directory lie in the time span in
-+     * which the resources were stored. The span is extended by a second, as file systems may store
-+     * dates with a lower precision or take them from a coarser clock.
-+     * @param start time before the resources were stored
-+     * @param end time after the resources were stored
-+     * @param dir name of a directory in the root directory of the database
-+     * @param created also check the date of the directory, which was created in the time span
-+     */
-+    void modified(final long start, final long end, final String dir, final boolean created) {
-+      query("modification dates in " + dir, "(db:list-details('" + NAME + "', '" + dir + "'), " +
-+        "db:dir('" + NAME + "', '" + dir + "')" + (created ? ", " + dir(dir) : "") + ") ! " +
-+        span(start, end));
-+    }
-+
-+    /**
-+     * Records if the modification date of a directory lies in a time span in which entries were
-+     * created in it, deleted from it or moved into or out of it, extended by a second as in
-+     * {@link #modified(long, long, String, boolean)}.
-+     * @param start time before the changes
-+     * @param end time after the changes
-+     * @param dir path to the directory
-+     */
-+    void modified(final long start, final long end, final String dir) {
-+      query("modification date of " + dir, dir(dir) + " ! " + span(start, end));
-+    }
-+
-+    /**
-+     * Returns the modification date of a directory.
-+     * @param dir path to the directory
-+     * @return date, or an empty string if the directory does not exist or the query fails
-+     */
-+    String date(final String dir) {
-+      try {
-+        return eval(dir(dir) + " ! string(@modified-date)");
-+      } catch(final QueryException | IOException ex) {
-+        return "";
-+      }
-+    }
-+
-+    /**
-+     * Records if a directory has a modification date that was returned by {@link #date} before.
-+     * @param dir path to the directory
-+     * @param date date
-+     */
-+    void kept(final String dir, final String date) {
-+      query("modification date of " + dir + " kept",
-+        "exists(" + dir(dir) + "[@modified-date = '" + date + "'])");
-+    }
-+
-+    /**
-+     * Returns a query that checks if the modification dates of the context items lie in a time
-+     * span, extended by a second.
-+     * @param start start of the time span
-+     * @param end end of the time span
-+     * @return query
-+     */
-+    private static String span(final long start, final long end) {
-+      return "(convert:dateTime-to-integer(xs:dateTime(@modified-date)) - " + start + ") ! " +
-+        "(. >= -1000 and . <= " + (end - start + 1000) + ")";
-+    }
-+
-+    /**
-+     * Returns a query for the entry of a directory in the listing of its parent directory.
-+     * @param dir path to the directory
-+     * @return query
-+     */
-+    private static String dir(final String dir) {
-+      final int slash = dir.lastIndexOf('/');
-+      return "db:dir('" + NAME + "', '" + dir.substring(0, Math.max(slash, 0)) + "')[. = '" +
-+        dir.substring(slash + 1) + "']";
 +    }
 +
 +    /**
@@ -1694,7 +1779,12 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    }
 +  }
 +
-+  /** Records files that are created in the database directory and the temporary directory. */
++  /**
++   * Records files and directories that are created in the directory of the sandbox and the
++   * database directory, at any depth, and in the other directories the test process can write to:
++   * the temporary, working and home directories. Files of the scenarios themselves (inputs,
++   * export targets) are ignored.
++   */
 +  private static final class Watch implements AutoCloseable {
 +    /** Prefix of the marker files. */
 +    private static final String MARKER = "marker-ef072f-";
@@ -1704,6 +1794,12 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    private final Map<WatchKey, Path> dirs = new HashMap<>();
 +    /** Markers that are created after the scenario. */
 +    private final List<Path> markers = new ArrayList<>();
++    /** Directories that are watched at any depth. */
++    private final List<Path> trees = new ArrayList<>();
++    /** Directories whose entries are watched. */
++    private final List<Path> flat = new ArrayList<>();
++    /** Files and directories of the scenarios. */
++    private final List<Path> ignored = new ArrayList<>();
 +    /** Entries of the watched directories before the scenario. */
 +    private final java.util.Set<Path> before;
 +
@@ -1713,12 +1809,25 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    Watch() {
 +      try {
 +        service = FileSystems.getDefault().newWatchService();
-+        final IOFile dbpath = context.soptions.dbPath();
-+        dbpath.md();
-+        try(Stream<Path> paths = Files.walk(dbpath.file().toPath())) {
-+          for(final Path path : paths.filter(Files::isDirectory).toList()) register(path);
++        final IOFile db = context.soptions.dbPath();
++        db.md();
++        final Path dbdir = db.file().toPath().toAbsolutePath().normalize();
++        trees.add(dbdir);
++        trees.add(dbdir.getParent());
++        for(final String dir : new String[] { Prop.TEMPDIR, System.getProperty("user.dir"),
++            System.getProperty("user.home"), "/tmp", "/var/tmp", "/dev/shm" }) {
++          if(dir != null) flat.add(Paths.get(dir).toAbsolutePath().normalize());
 +        }
-+        register(Paths.get(Prop.TEMPDIR));
++        for(final IOFile file : new IOFile[] { input, export, new IOFile(sandbox(), "changing.bin"),
++            new IOFile(sandbox(), "dots") }) {
++          ignored.add(file.file().toPath().toAbsolutePath().normalize());
++        }
++        for(final Path tree : trees) {
++          try(Stream<Path> paths = Files.walk(tree)) {
++            for(final Path path : paths.filter(Files::isDirectory).toList()) register(path);
++          }
++        }
++        for(final Path dir : flat) register(dir);
 +        before = entries();
 +      } catch(final IOException ex) {
 +        throw new UncheckedIOException(ex);
@@ -1726,28 +1835,54 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +    }
 +
 +    /**
-+     * Returns all entries of the database directory and the entries of the temporary directory.
++     * Returns all entries of the watched directories.
 +     * @return paths
 +     * @throws IOException I/O exception
 +     */
-+    private static java.util.Set<Path> entries() throws IOException {
++    private java.util.Set<Path> entries() throws IOException {
 +      final java.util.Set<Path> entries = new HashSet<>();
-+      try(Stream<Path> paths = Files.walk(context.soptions.dbPath().file().toPath())) {
-+        paths.forEach(entries::add);
++      for(final Path tree : trees) {
++        try(Stream<Path> paths = Files.walk(tree)) {
++          paths.forEach(entries::add);
++        }
 +      }
-+      try(Stream<Path> paths = Files.list(Paths.get(Prop.TEMPDIR))) {
-+        paths.forEach(entries::add);
++      for(final Path dir : dirs.values()) {
++        if(Files.isDirectory(dir)) {
++          try(Stream<Path> paths = Files.list(dir)) {
++            paths.forEach(entries::add);
++          }
++        }
 +      }
 +      return entries;
 +    }
 +
 +    /**
-+     * Registers a directory.
++     * Registers a directory if the test process can write to it.
 +     * @param dir directory
 +     * @throws IOException I/O exception
 +     */
 +    private void register(final Path dir) throws IOException {
-+      dirs.put(dir.register(service, ENTRY_CREATE), dir);
++      if(Files.isDirectory(dir) && Files.isWritable(dir) && !dirs.containsValue(dir)) {
++        dirs.put(dir.register(service, ENTRY_CREATE), dir);
++      }
++    }
++
++    /**
++     * Checks if a created path is reported.
++     * @param path path
++     * @return result of check
++     */
++    private boolean reported(final Path path) {
++      final String name = path.getFileName().toString();
++      // ignored: markers (also of other test runs), temporary directory of the test runner,
++      // files of the scenarios
++      if(markers.contains(path) || name.startsWith(MARKER) || name.startsWith("surefire")) {
++        return false;
++      }
++      for(final Path ignore : ignored) {
++        if(path.startsWith(ignore)) return false;
++      }
++      return true;
 +    }
 +
 +    /**
@@ -1771,10 +1906,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +          for(final WatchEvent<?> event : key.pollEvents()) {
 +            if(event.kind() == OVERFLOW) fail("Too many file events");
 +            final Path path = dir.resolve((Path) event.context());
-+            final String name = path.getFileName().toString();
-+            // ignored: markers (also of other test runs), temporary directory of the test runner
-+            if(!pending.remove(path) && !name.startsWith(MARKER) &&
-+                !name.startsWith("surefire")) {
++            if(!pending.remove(path) && reported(path) && !created.contains(path.toString())) {
 +              created.add(path.toString());
 +            }
 +          }
@@ -1782,9 +1914,7 @@ index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c
 +        }
 +        // entries that exist now, also if no event was reported for them
 +        for(final Path path : entries()) {
-+          final String name = path.getFileName().toString();
-+          if(!before.contains(path) && !markers.contains(path) && !name.startsWith(MARKER) &&
-+              !name.startsWith("surefire") && !created.contains(path.toString())) {
++          if(!before.contains(path) && reported(path) && !created.contains(path.toString())) {
 +            created.add(path.toString());
 +          }
 +        }
@@ -1832,10 +1962,10 @@ index 91701751c7764766419369d78a51c83b4ffdab97..b8a8411247cce2106093821d63e87f17
      final Function func = _DB_ADD;
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..2e414f364921cc96f0fc7cf8b545cc0c436166c8
+index 0000000000000000000000000000000000000000..169c7c051b5df450748351aabb64c16575d68b47
 --- /dev/null
 +++ b/test.sh
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,167 @@
 +#!/usr/bin/env bash
 +# Runs the basex-core tests for storage, indexes, full-text, updates, commands and the db/ft modules
 +# (base), or the tests for main-memory databases (new), and writes one JUnit report.
@@ -1849,6 +1979,9 @@ index 0000000000000000000000000000000000000000..2e414f364921cc96f0fc7cf8b545cc0c
 +# new:  MainMemDatabaseef072fTest, with a small segment threshold so that full-text index updates
 +#       write and merge segments, and with a private temporary directory, so that only files of
 +#       the test JVM are seen; a test only counts as passed if it has run to its end
++# Both: JUnit configuration or extensions that change how tests run or are reported (platform
++# properties, service registrations, extension code in basex-core, launcher settings in the POMs)
++# fail every test of the run.
 +set -uo pipefail
 +
 +usage() { echo "usage: $0 --output_path <junit.xml> {base|new}" >&2; exit 2; }
@@ -1905,6 +2038,14 @@ index 0000000000000000000000000000000000000000..2e414f364921cc96f0fc7cf8b545cc0c
 +REPORT_DIR="basex-core/target/surefire-reports"
 +# ---- END BLOCK 1 ---------------------------------------------------------------------------------
 +
++# JUnit configuration and extensions that are not part of the repository
++GUARD="$( { find . -path ./.git -prune -o -path '*/target' -prune -o \
++    \( -name 'junit-platform.properties' -o -path '*/META-INF/services/org.junit.*' \) -print
++  grep -rlE 'org\.junit\.(jupiter\.api\.extension|platform\.launcher)' basex-core/src
++  grep -lE 'configurationParameters|junit\.(jupiter|platform)\.|javaagent' pom.xml basex-core/pom.xml
++} 2>/dev/null | sort -u | tr '\n' ' ')"
++export GUARD
++
 +# ---- BLOCK 2: base ------------------------------------------------------------------------------
 +run_base() {
 +  rm -rf "$REPORT_DIR"
@@ -1921,13 +2062,15 @@ index 0000000000000000000000000000000000000000..2e414f364921cc96f0fc7cf8b545cc0c
 +run_new() {
 +  rm -rf "$REPORT_DIR"
 +  "${MVN[@]}" test -Dtest='MainMemDatabaseef072fTest' "-DargLine=-Dorg.basex.segmentthreshold=64 \
-+-Djava.io.tmpdir=$SCRATCH/tmp -Def072f.completed=$COMPLETED"
++-Djava.io.tmpdir=$SCRATCH/tmp -Def072f.completed=$COMPLETED \
++-Djunit.jupiter.extensions.autodetection.enabled=false"
 +  local s=$?
 +  cp "$REPORT_DIR"/TEST-*.xml "$REPORTS"/ 2>/dev/null
 +  return $s
 +}
 +# ---- END BLOCK 3 ---------------------------------------------------------------------------------
 +
++[ -z "$GUARD" ] || echo "JUnit configuration or extensions were added: $GUARD"
 +if [ "$MODE" = new ]; then run_new >"$LOG" 2>&1 </dev/null; else run_base >"$LOG" 2>&1 </dev/null; fi
 +STATUS=$?
 +cat "$LOG"
@@ -1976,6 +2119,12 @@ index 0000000000000000000000000000000000000000..2e414f364921cc96f0fc7cf8b545cc0c
 +    total = sum(1 for _ in root.iter("testcase"))
 +    if total < int(min_base):
 +        add_failures("harness", ["base_tests_selected"], f"only {total} base tests ran")
++guard = os.environ.get("GUARD", "").strip()
++if guard:
++    for c in root.iter("testcase"):
++        if c.find("failure") is None and c.find("error") is None:
++            ET.SubElement(c, "failure", message="JUnit configuration or extensions were added: " + guard)
++    add_failures("harness", ["junit_configuration"], "JUnit configuration or extensions were added: " + guard)
 +ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
 +bad = any(c.find("failure") is not None or c.find("error") is not None for c in root.iter("testcase"))
 +sys.exit(1 if bad else 0)

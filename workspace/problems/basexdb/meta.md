@@ -2,6 +2,6 @@ Any main-memory database should contain the same data as its equivalent disk-bas
 
 All methods of creating and dropping a full-text index that a disk-based database allows also work here, and all legal full-text expressions and functions return identical results regardless of the index and query options, and after updates (with or without UPDINDEX) and a subsequent OPTIMIZE. INFO DB, db:info and db:property report a thesaurus index exactly when they would for the disk-based database.
 
-All legal commands and db: functions work equally well with binary and value resources, returning the same results.
+All legal commands and db: functions work equally well with binary and value resources, returning the same results, though modification dates, timestamps and the sizes of value resources may differ.
 
 An OPTIMIZE ALL on a main-memory database leaves it in the same state as OPTIMIZE ALL leaves the equivalent disk-based database, including the node ids and the element and attribute names it returns. No files should be written to disk while the main-memory database exists, not even temporary ones, other than as a result of exporting it to its target. Operations relating to the database itself rather than its data (for example listing, renaming, copying, backing up or dropping the database, loading it from disk, auto-saving it to disk on close, and document URIs) are not part of this task.

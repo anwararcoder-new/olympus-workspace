@@ -1,6 +1,6 @@
 {
-  "date": "2026-12-09 14:43",
-  "fingerprint": "2204ae5f40274a21",
+  "date": "2026-12-10 00:19",
+  "fingerprint": "e3d8bf8cab85c027",
   "gates": [
     {
       "detail": "all upload files present",
@@ -8,9 +8,9 @@
       "status": "PASS"
     },
     {
-      "detail": "WARN file should end with exactly one newline",
+      "detail": "OK",
       "gate": "S2 description lint",
-      "status": "WARN"
+      "status": "PASS"
     },
     {
       "detail": "patches apply, compose both ways, trees match, no leaks",
@@ -18,9 +18,9 @@
       "status": "PASS"
     },
     {
-      "detail": "a RUN line executes tests (compile-only is fine)\nno `chmod -R a+rwX /app ...` (uid 1000 must write /app and tool caches)",
+      "detail": "no `chmod -R a+rwX /app ...` (uid 1000 must write /app and tool caches)",
       "gate": "S5 Dockerfile guidelines",
-      "status": "FAIL"
+      "status": "WARN"
     },
     {
       "detail": "",
@@ -44,23 +44,23 @@
     },
     {
       "detail": "identical per-test results in every run",
-      "gate": "D4 Flakiness (3 runs per cell, site does 6)",
+      "gate": "D4 Flakiness (6 runs per cell, site does 6)",
       "status": "PASS"
     },
     {
-      "detail": "not writable by uid 1000: /app/.git/objects/pack/pack-3094f44467889f3c02b7c559f97acf50a61b2d8d.pack /app/.git/objects/pack/pack-3094f44467889f3c02b7c559f97acf50a61b2d8d.idx /app/.git/objects/pack/pack-3094f44467889f3c02b7c559f97acf50a61b2d8d.rev",
+      "detail": "HEAD = pin, no history past the pin, /app writable by uid 1000",
       "gate": "D5 image hygiene (pin only, no future refs, uid 1000 writable)",
-      "status": "FAIL"
+      "status": "PASS"
     },
     {
-      "detail": "slowest cell 40s",
+      "detail": "slowest cell 39s",
       "gate": "D6 runtime",
       "status": "PASS"
     },
     {
-      "detail": "runs with --full",
+      "detail": "rebuilt from scratch, same results",
       "gate": "D7 rebuild-safe (no-cache rebuild)",
-      "status": "SKIP"
+      "status": "PASS"
     },
     {
       "detail": "requirements=9 matrix_rows=18 authored_ids=18",
@@ -68,11 +68,11 @@
       "status": "PASS"
     },
     {
-      "detail": "DQ: MISSING; SQ: MISSING; RH: MISSING; TQ: MISSING\nrun the olympus-local-review skill for these, then `local_check.py record`",
+      "detail": "SQ: STALE; RH: STALE; TQ: STALE\nrun the olympus-local-review skill for these, then `local_check.py record`",
       "gate": "M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)",
       "status": "FAIL"
     }
   ],
-  "mode": "standard",
-  "verdict": "NOT READY (3 failing)"
+  "mode": "full",
+  "verdict": "NOT READY (1 failing)"
 }
