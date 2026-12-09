@@ -1,3 +1,6 @@
 .secrets/
 __pycache__/
 *.part
+
+# Ignore all problem repository directories
+workspace/problems/*/repo/
