@@ -23,10 +23,10 @@ index 5a2bd96405263f75796f9a82e2809fb30cdef382..f90a973090c2ac4e5f3264c067de2dec
    @Test public final void alterBackup() {
 diff --git a/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b15cac30a96281d0cba780d6603cba19ccfc763
+index 0000000000000000000000000000000000000000..02aa3090a8d6cf941ac4984af20e933c6c4c9526
 --- /dev/null
 +++ b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
-@@ -0,0 +1,1763 @@
+@@ -0,0 +1,1780 @@
 +package org.basex.core;
 +
 +import static java.nio.file.StandardWatchEventKinds.*;
@@ -660,11 +660,15 @@ index 0000000000000000000000000000000000000000..2b15cac30a96281d0cba780d6603cba1
 +      // and of directories that are created, and whose entries are changed more than a second later
 +      final long stored = System.currentTimeMillis();
 +      r.query("('gone/a.bin', 'gone/b.bin', 'nest/sub/a.bin', 'from/a.bin', 'from/b.bin', " +
-+        "'to/c.bin', 'empty/sub/a.bin', 'empty/b.bin', 'dsrc/sub/a.bin', 'ksrc/sub/a.bin') ! " +
++        "'to/c.bin', 'empty/sub/a.bin', 'empty/b.bin', 'dsrc/sub/a.bin', 'ksrc/sub/a.bin', " +
++        "'deep/s1/s2/s3/a.bin', 'deep/b.bin', 'part/s1/s2/a.bin', 'part/s1/b.bin', " +
++        "'ddel/s1/s2/a.bin', 'ddel/b.bin', 'csrc/s1/s2/a.bin', 'csrc/b.bin', " +
++        "'qsrc/s1/s2/a.bin', 'qsrc/b.bin', 'solo/s1/s2/a.bin') ! " +
 +        "db:put-binary('" + NAME + "', xs:hexBinary('01'), .)");
 +      // a directory is created with the resources that are stored below it
 +      r.modified(stored, System.currentTimeMillis(), "nest", true);
 +      final String nest = r.date("nest"), ksrc = r.date("ksrc"), sub = r.date("ksrc/sub");
++      final String part = r.date("part");
 +      for(int i = 1; i <= 2; i++) {
 +        if(i == 2) Performance.sleep(1100);
 +        final long start = System.currentTimeMillis();
@@ -677,16 +681,29 @@ index 0000000000000000000000000000000000000000..2b15cac30a96281d0cba780d6603cba1
 +          r.query("db:delete('" + NAME + "', 'empty/sub/a.bin')");
 +          r.query("db:rename('" + NAME + "', 'dsrc', 'made')");
 +          r.cmd(new Rename("ksrc", "kept/moved"));
++          // deletions and moves that empty chains of directories, up to the root
++          r.query("db:delete('" + NAME + "', 'deep/s1/s2/s3/a.bin')");
++          r.query("db:delete('" + NAME + "', 'part/s1/s2/a.bin')");
++          r.query("db:delete('" + NAME + "', 'ddel/s1/s2')");
++          r.cmd(new Rename("csrc/s1/s2/a.bin", "to/csrc.bin"));
++          r.query("db:rename('" + NAME + "', 'qsrc/s1/s2/a.bin', 'to/qsrc.bin')");
++          r.query("db:delete('" + NAME + "', 'solo/s1/s2/a.bin')");
 +          r.cmd(new OptimizeAll());
 +        }
 +        final long end = System.currentTimeMillis();
 +        r.modified(start, end, "dates", i == 1);
 +        if(i == 2) {
 +          // a directory is modified when an entry is created, deleted, moved in or moved out
-+          final String[] changed = { "gone", "from", "to", "empty", "made", "kept" };
++          final String[] changed = { "gone", "from", "to", "empty", "made", "kept", "deep",
++            "part/s1", "ddel", "csrc", "qsrc" };
 +          for(final String dir : changed) r.modified(start, end, dir);
++          // emptied directories are removed, up to the root of the database
++          for(final String dir : new String[] { "", "deep", "part", "ddel", "csrc", "qsrc" }) {
++            r.query("sort(db:dir('" + NAME + "', '" + dir + "') ! string())");
++          }
 +          // a directory keeps its date when only its subdirectories change, or when it is moved
 +          r.kept("nest", nest);
++          r.kept("part", part);
 +          r.kept("kept/moved", ksrc);
 +          r.kept("kept/moved/sub", sub);
 +        }
@@ -1503,7 +1520,7 @@ index 0000000000000000000000000000000000000000..2b15cac30a96281d0cba780d6603cba1
 +     * {@link #modified(long, long, String, boolean)}.
 +     * @param start time before the changes
 +     * @param end time after the changes
-+     * @param dir name of a directory in the root directory of the database
++     * @param dir path to the directory
 +     */
 +    void modified(final long start, final long end, final String dir) {
 +      query("modification date of " + dir, dir(dir) + " ! " + span(start, end));

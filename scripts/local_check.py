@@ -194,7 +194,7 @@ def dockerfile_static(d):
         if re.match(r"(?i)(USER|ENTRYPOINT)\s", l):
             fails.append(f"remove `{l[:40]}` (the platform runs as uid 1000 itself)")
     runs = " ".join(l for l in lines if l.upper().startswith("RUN "))
-    if re.search(r"\b(go test|pytest|gradlew\S*\s+(\S+\s+)*test\b|mvn\S*\s+(\S+\s+)*test\b|npm (run )?test|ctest|cargo (nextest run|test)(?!.*--no-run))", runs):
+    if re.search(r"\b(go test|pytest|gradlew\S*\s+(\S+\s+)*test\b(?!-)|mvn\S*\s+(\S+\s+)*test\b(?!-)|npm (run )?test|ctest|cargo (nextest run|test)(?!.*--no-run))", runs):
         fails.append("a RUN line executes tests (compile-only is fine)")
     if "a+rwx" not in runs.lower():
         warns.append("no `chmod -R a+rwX /app ...` (uid 1000 must write /app and tool caches)")
@@ -450,7 +450,8 @@ def docker_gates(d, flaky, full, rebuild, pull):
              "echo REFS=$(git -c safe.directory='*' for-each-ref --format='%(refname)' 2>/dev/null | tr '\\n' ' '); "
              "echo EXTRA=$(git -c safe.directory='*' rev-list --all --not HEAD 2>/dev/null | wc -l); "
              "echo STASH=$(git -c safe.directory='*' stash list 2>/dev/null | wc -l); "
-             "echo UNWRITABLE=$(find /app -xdev ! -writable 2>/dev/null | head -5 | tr '\\n' ' '); "
+             "echo UNWRITABLE=$(find /app -xdev ! -writable ! \\( -path '*/.git/objects/*' -user 1000 \\) 2>/dev/null "
+             "| head -5 | tr '\\n' ' '); "  # git keeps its object files read-only; their owner still replaces them
              "echo DIRTY=$(git -c safe.directory='*' status --porcelain --untracked-files=no 2>/dev/null | head -5 | tr '\\n' ' ')")
     rc, out = sh(["docker", "run", "--rm", "--network", "none", "--user", "1000:1000", tag, "bash", "-c", probe])
     kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)

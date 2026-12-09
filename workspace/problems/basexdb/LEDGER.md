@@ -48,7 +48,7 @@ Causes per row were not re-measured locally after the rebuild.
 | binaryResources | R6 | disk twin: BINARY PUT/GET, db:put-binary/get-binary, RENAME, db:rename, DELETE, db:delete, db:exists, 300 KB binary, EXPORT, trailing slashes | main-memory binaries rejected | binaries truncated or copied wrongly; directory rename or delete leaving entries; trailing-slash paths handled differently |
 | rawResources | R6 | disk twin: ADD with PARSER raw, ADDRAW directory input, db:add of binary, value and raw file, raw directories added at existing paths | raw input rejected in main memory (NO_MAINMEM) | raw input or ADDRAW stored as documents or skipped; db:add of a binary or value refused |
 | valueResources | R6 | disk twin: db:put-value of sequences, maps, arrays, empty sequence; replace; db:get-value map; db:delete and DELETE of values and directories | values rejected in main memory (DB_MAINMEM_X) | empty values or replaced values lost; directory delete missing value resources |
-| resourceListings | R6 | disk twin: DIR, LIST, INFO DB counts, db:list, db:dir, db:list-details, db:exists, db:type, db:content-type, modification dates of resources and directories | binaries and values rejected in main memory | wrong sizes, types or content types in listings; directory dates not set on create, delete, move in/out; dates changed when only subdirectories change |
+| resourceListings | R6 | disk twin: DIR, LIST, INFO DB counts, db:list, db:dir, db:list-details, db:exists, db:type, db:content-type, modification dates of resources and directories | binaries and values rejected in main memory | wrong sizes, types or content types in listings; directory dates not set on create, delete, move in/out; dates changed when only subdirectories change; emptied chains (any depth, deletion or move source, RENAME or db:rename, up to the root) not pruned, not dated, or still listed |
 | resourceExport | R6, R9 | disk twin: EXPORT and db:export output files for documents and binaries | binaries rejected in main memory | export that skips main-memory binaries or writes them elsewhere |
 | samePath | R7 | disk twin: resources() after document, binary and value written to one path, replace on/off, rename onto the path, delete; full-text probe and OPTIMIZE with UPDINDEX off and on | binaries and values rejected in main memory | a path holding only one resource kind; documents not removed from the full-text index when a binary replaces them |
 | resourceErrors | R7 | disk twin: error codes and messages of get, put, add, rename and BINARY PUT on missing paths, directories, values, binaries, below a binary, duplicate updates | binaries and values rejected in main memory | generic parent-path errors instead of the disk error and message; renames onto existing paths accepted |
@@ -76,16 +76,23 @@ every result, report and error exactly like the same database on disk, without w
 ## Family sweeps (axis | siblings | mutant | survived? | step added)
 | axis | sibling | mutant | survived current tests? | action |
 |---|---|---|---|---|
+| ancestor level (deletion) | 2 and 3 emptied levels | A one level, B date first parent only, C two levels | yes (all) | 3-level deletion `deep/s1/s2/s3/a.bin` + `deep` dated |
+| kept grandparent | deletion empties 2 levels below `part/s1` | D date every ancestor | yes | `part/s1` dated, `part` kept |
+| end of a move (source) | RENAME cmd, db:rename, 2 levels | E RENAME no cleanup, F db:rename no cleanup | yes (both) | `csrc` (RENAME) and `qsrc` (db:rename) dated |
+| deletion of a directory | db:delete of `ddel/s1/s2` | G no cleanup after a directory delete | yes | `ddel` dated |
+| emptied dirs in listings, up to the root | `solo/s1/s2/a.bin`, every chain | H/I (with dates wrong), H2 all emptied dirs listed, I2 root-level emptied dirs listed | yes (all four) | `db:dir` of "", deep, part, ddel, csrc, qsrc after the changes |
 
 ## Local review (mock | date | findings | decision)
 | mock | date | finding | reproduced? | decision |
 |---|---|---|---|---|
+| TQ (listings + dates of resources) | 2026-12-09 | F1 resource dates across moves / OPTIMIZE ALL; F2 value-only directories (presence, date, pruning, kind precedence); F3 put into an existing dir, DELETE/RENAME cmd routes isolated, nested dir moves into an existing parent; F4 partial-segment paths in db:list/list-details/LIST/db:dir; F5 DIR with values and after changes; F6 value sizes masked; F7 db:add binary+value at one path. Non-blocking: F8 LIST width mask, F9 made vs kept route pin, F10 disk-only replace/trailing-slash details, F11 counts after changes | not yet | STOPPED: round 6 on this sentence, user decides whether to narrow |
 
 ## Local check rounds (round | fingerprint | failing gates/mocks | root cause | fix | result)
 
 ## Mutation gate
 | id | family (A wrong / B correct-different / U accepted gap) | mutation | expected | observed (test that died) |
 |---|---|---|---|---|
+| A_one_level..I2_root_only (11) | A | MemFiles.discard / children variants (2026-12-09 sweep above) | killed | all 11 killed by resourceListings only; reference passes 18/18; probe of 19 emptying cases: reference = disk on all 148 steps |
 
 ## Known gaps (family U, priced levers ready)
 
@@ -106,6 +113,21 @@ Stop-loss rules (set 2026-12-09):
 ## Runs
 | run | agent | verdict | seq | compacted | failed tests | family | fair? |
 |---|---|---|---|---|---|---|---|
+| rd70y0w4 (+ re-eval rd70fhb6) | Orion | PASS_LEGITIMATE (old tests) | 240,632 | no | replay on 2026-12-09 tests: thesaurusIndexState, propertiesAfterUpdates, resourceListings, optimizeAllRebuild, optimizeAllErrors, noFiles | R8 OPTIMIZE ALL not implemented (OptimizeAll.java untouched), R1 nodes property after updates | yes, stated |
+| rd716qww (+ rd724yj3) | Orion | FAIL_MISSED_REQUIREMENT | 377,442 | yes | + binaryResources (RENAME nd/), rawResources, resourceErrors (error message) | R8, R1, R6, R7 | yes |
+| rd76z4ny (+ rd74n4t6) | Orion | FAIL_MISSED_REQUIREMENT | 431,710 | yes | 9 (as rd716qww) | R8, R1, R6, R7 | yes |
+| rd7cdk5m (+ rd7ekg63) | Orion | FAIL_REGRESSION | 416,590 | yes | 7: R8 set + binaryResources, propertiesAfterUpdates (facets) | R8, R1, R6 | yes |
+| rd7d2243 | Orion | FAIL_REGRESSION | 422,749 | yes | 6: R8 set + propertiesAfterUpdates | R8, R1 | yes |
+| rd72gdfy (+ rd7bvsa1) | Vega | FAIL_MISSED_REQUIREMENT | 563,267 | no | 8: R8 set + rawResources, resourceErrors, directory dates | R8, R1, R6, R7 | yes |
+| rd79p6af (+ rd723n56) | Vega | FAIL_MISSED_REQUIREMENT | 621,892 | no | 8 (as above) | R8, R1, R6, R7 | yes |
+| rd73szk6 (+ rd77zajv) | Vega | FAIL_MISSED_REQUIREMENT | 636,729 | no | 8 (as above) | R8, R1, R6, R7 | yes |
+| rd79sjw1 (+ rd7dr0da) | Vega | FAIL_MISSED_REQUIREMENT | 866,425 | no | 8 incl. thesaurusIndexState from step 3 | R5, R8, R1, R6, R7 | yes |
+
+All 17 runs are stale. Replayed 2026-12-09 on the current tests (test files in run patches dropped, as the grader restored
+them). Every failure traced to a stated sentence with a diagnostic copy of the test (all differing steps, drop error
+not masking). Harness note: when OPTIMIZE ALL fails in main memory, the base command leaves the database pinned and
+`run()`'s DROP DB then fails with "Database 'Sandbox' is opened by another process"; that message hides the real step
+difference in the JUnit output (diagnosability / Trial QA risk, not changed).
 
 ## History (append-only: every upload fingerprint, what changed, what went stale)
 
@@ -116,3 +138,9 @@ Stop-loss rules (set 2026-12-09):
   test-owned, 62 solution-owned paths, no overlap. export_patches.sh on a clean tmpfs clone (the NTFS clone has
   core.filemode=false) reproduced test.patch (85021 bytes) and solution.patch (151711 bytes) byte for byte. site/sync.md:
   every file identical or same text. Upload fingerprint (fingerprint.py) 860e94874828a778. No content changed.
+- 2026-12-09 (round after TQ fail, local only, NOT uploaded): test.patch resourceListings + emptied-chain steps (6
+  chains: 3-level delete, kept grandparent, directory delete, RENAME and db:rename source ends, chain to the root; dates
+  and db:dir listings). solution.patch, meta.md, Dockerfile unchanged. Exported from a Linux clone (repo core.filemode
+  false); test.patch 85021 -> 86128 bytes. Local gates: D2/D3/D4 PASS. Kit fix: local_check.py S5 regex no longer
+  treats `test-compile` as running tests; D5 ignores git object files owned by uid 1000 (read-only by design).
+  TQ mock on the listings-and-dates sentence then found 7 more candidate axes: stopped for the user (round 6).

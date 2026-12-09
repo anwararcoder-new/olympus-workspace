@@ -1,0 +1,638 @@
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.fusesource.jansi.internal.JansiLoader in an unnamed module (file:/opt/apache-maven-3.9.9/lib/jansi-2.4.1.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/opt/apache-maven-3.9.9/lib/guava-33.2.1-jre.jar)
+WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+[INFO] Scanning for projects...
+[INFO] 
+[INFO] --------------------------< org.basex:basex >---------------------------
+[INFO] Building BaseX Core 13.2-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (enforce-maven) @ basex ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+[INFO] Rule 1: org.apache.maven.enforcer.rules.version.RequireJavaVersion passed
+[INFO] 
+[INFO] --- buildnumber:3.4.0:create (default) @ basex ---
+[INFO] maven is executed in offline mode, Updating project files from SCM: skipped.
+[INFO] ShortRevision tag detected. The value is '7'.
+[INFO] Storing buildNumber: 15d4e61 at timestamp: 1796820176954
+[WARNING] Cannot get the branch information from the git repository: 
+Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
+
+[INFO] ShortRevision tag detected. The value is '7'.
+[INFO] Storing scmBranch: UNKNOWN
+[INFO] 
+[INFO] --- resources:3.3.1:resources (default-resources) @ basex ---
+[INFO] Copying 293 resources from src/main/resources to target/classes
+[INFO] 
+[INFO] --- flatten:1.10.0:flatten (flatten) @ basex ---
+[INFO] Generating flattened POM of project org.basex:basex:jar:13.2-SNAPSHOT...
+[INFO] 
+[INFO] --- compiler:3.16.0:compile (default-compile) @ basex ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 2036 source files with javac [debug release 21] to target/classes
+[INFO] 
+[INFO] --- resources:3.3.1:testResources (default-testResources) @ basex ---
+[INFO] Copying 118 resources from src/test/resources to target/test-classes
+[INFO] 
+[INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ basex ---
+[INFO] Recompiling the module because of changed dependency.
+[INFO] Compiling 262 source files with javac [debug release 21] to target/test-classes
+[INFO] 
+[INFO] --- surefire:3.6.1:test (default-test) @ basex ---
+[INFO] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[INFO] 
+[INFO] -------------------------------------------------------
+[INFO]  T E S T S
+[INFO] -------------------------------------------------------
+[INFO] Running org.basex.core.MainMemDatabaseef072fTest
+/basex/.basex could not be written.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+Sandbox.xml: Updates are not written back.
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 8.745 s -- in org.basex.core.MainMemDatabaseef072fTest
+[INFO] 
+[INFO] Results:
+[INFO] 
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  23.228 s
+[INFO] Finished at: 2026-12-09T12:43:19Z
+[INFO] ------------------------------------------------------------------------

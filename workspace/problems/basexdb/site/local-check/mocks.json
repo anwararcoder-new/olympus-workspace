@@ -1,0 +1,8 @@
+{
+  "TQ": {
+    "date": "2026-12-09 14:44",
+    "inputs": "41a2e4baf437738a",
+    "note": "listings/dates sentence: 7 new candidate axes (F1 resource dates kept across moves/OPTIMIZE ALL, F2 value-only dirs, F3 put-into-existing/cmd routes/nested dir moves, F4 prefix paths, F5 DIR with values, F6 value sizes masked, F7 db:add binary+value same path); not yet reproduced; stopped for user decision (TQ round 6)",
+    "result": "fail"
+  }
+}

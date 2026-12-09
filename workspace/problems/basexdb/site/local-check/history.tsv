@@ -1,0 +1,2 @@
+date	mode	fingerprint	verdict	failing
+2026-12-09 14:43	standard	2204ae5f40274a21	NOT READY (3 failing)	S5 Dockerfile guidelines; D5 image hygiene (pin only, no future refs, uid 1000 writable); M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)
