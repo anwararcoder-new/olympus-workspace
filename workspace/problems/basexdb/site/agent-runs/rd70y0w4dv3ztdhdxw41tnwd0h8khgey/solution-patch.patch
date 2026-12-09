@@ -1,0 +1,3084 @@
+diff --git a/README.md b/README.md
+index f9632ef..76d19e4 100644
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,7 @@ BaseX is a light-weight, high-performance XML database and XQuery processor. It
+ 
+ * **XQuery 4.0**, including the Update and Full Text extensions, and a rich set of modules for files, HTTP, JSON, CSV, archives, cryptography and more
+ * **Indexes** for text, attribute, token and full-text queries, applied automatically by the optimizer
++* **In-memory databases** (`SET MAINMEM true`) support full-text search and XML, binary and XQuery value resources without temporary database files. Closing the database discards its contents.
+ * **Graphical user interface** with an XQuery editor and interactive data visualizations
+ * **Client/server architecture** with transactions and user management, and client bindings for many languages
+ * **Web applications** via REST, RESTXQ, WebDAV and WebSockets, and a browser-based admin interface (DBA)
+diff --git a/basex-core/src/main/java/org/basex/build/Builder.java b/basex-core/src/main/java/org/basex/build/Builder.java
+index 25e2b72..5ea48fb 100644
+--- a/basex-core/src/main/java/org/basex/build/Builder.java
++++ b/basex-core/src/main/java/org/basex/build/Builder.java
+@@ -58,7 +58,7 @@ public abstract class Builder extends Job implements XmlHandler {
+   private int level;
+ 
+   /** Optional path to binary resources. */
+-  private IOFile binariesDir;
++  private ResourcePath binariesDir;
+ 
+   /** Source locations of the parsed nodes (can be {@code null}). */
+   Locations locations;
+@@ -125,10 +125,10 @@ public abstract class Builder extends Job implements XmlHandler {
+   /**
+    * Sets the path to the binary database files. The path might differ from the actual database path
+    * if XML data is written to a temporary instance.
+-   * @param dbpath database path (can be {@code null})
++   * @param root root of the target binary resources
+    */
+-  public final void binariesDir(final IOFile dbpath) {
+-    if(dbpath != null) binariesDir = ResourceType.BINARY.dir(dbpath);
++  public final void binariesDir(final ResourcePath root) {
++    binariesDir = root;
+   }
+ 
+   /**
+@@ -213,10 +213,10 @@ public abstract class Builder extends Job implements XmlHandler {
+    * @throws IOException I/O exception
+    */
+   public final void binary(final String target, final IO data) throws IOException {
+-    if(binariesDir == null) throw new BaseXException(NO_MAINMEM);
+-    final IOFile file = new IOFile(binariesDir, target);
+-    if(!binariesDir.contains(file)) throw new BaseXException(PATH_INVALID_X, target);
+-    BinaryPut.put(data.inputSource(), file);
++    final String path = MetaData.normPath(target);
++    if(path == null || path.isEmpty()) throw new BaseXException(PATH_INVALID_X, target);
++    final ResourcePath root = binariesDir != null ? binariesDir : meta.root(ResourceType.BINARY);
++    BinaryPut.put(data.inputSource(), root.resolve(path));
+   }
+ 
+   // PROGRESS INFORMATION =========================================================================
+diff --git a/basex-core/src/main/java/org/basex/core/Context.java b/basex-core/src/main/java/org/basex/core/Context.java
+index baf0b07..7e4962c 100644
+--- a/basex-core/src/main/java/org/basex/core/Context.java
++++ b/basex-core/src/main/java/org/basex/core/Context.java
+@@ -1,5 +1,6 @@
+ package org.basex.core;
+ 
++import java.io.*;
+ import java.util.*;
+ 
+ import org.basex.core.jobs.*;
+@@ -10,6 +11,7 @@ import org.basex.io.random.*;
+ import org.basex.query.util.pkg.*;
+ import org.basex.query.value.seq.*;
+ import org.basex.server.*;
++import org.basex.util.list.*;
+ import org.basex.util.log.*;
+ import org.basex.util.options.*;
+ 
+@@ -247,6 +249,7 @@ public final class Context {
+    * @param dt data reference
+    */
+   public void openDB(final Data dt) {
++    datas.opened(dt);
+     data = dt;
+     set(null, new DBNodes(dt));
+   }
+@@ -286,6 +289,41 @@ public final class Context {
+     return datas.pinned(db) || TableDiskAccess.locked(db, this);
+   }
+ 
++  /**
++   * Checks for a named database in memory or on disk.
++   * @param name database name
++   * @return result of check
++   */
++  public boolean dbExists(final String name) {
++    return datas.memory(name) != null || soptions.dbExists(name);
++  }
++
++  /**
++   * Lists readable databases on disk and in memory.
++   * @param reader accessing user
++   * @return names
++   */
++  public StringList databases(final User reader) {
++    final StringList names = databases.list(reader, Perm.READ, null);
++    datas.addMemory(names, reader);
++    return names.sort(false);
++  }
++
++  /**
++   * Returns database metadata for a listing.
++   * @param name database name
++   * @param opts main options
++   * @return metadata
++   * @throws IOException I/O exception
++   */
++  public MetaData metaData(final String name, final MainOptions opts) throws IOException {
++    final MetaData memory = datas.memory(name);
++    if(memory != null) return memory;
++    final MetaData meta = new MetaData(name, opts, soptions);
++    meta.read();
++    return meta;
++  }
++
+   /**
+    * Returns the host and port of a client.
+    * @return address (can be {@code null})
+diff --git a/basex-core/src/main/java/org/basex/core/Datas.java b/basex-core/src/main/java/org/basex/core/Datas.java
+index da56ba4..a70ec2a 100644
+--- a/basex-core/src/main/java/org/basex/core/Datas.java
++++ b/basex-core/src/main/java/org/basex/core/Datas.java
+@@ -3,8 +3,10 @@ package org.basex.core;
+ import java.util.*;
+ import java.util.Map.Entry;
+ 
++import org.basex.core.users.*;
+ import org.basex.data.*;
+ import org.basex.io.*;
++import org.basex.util.list.*;
+ 
+ /**
+  * This class organizes currently opened databases.
+@@ -15,6 +17,39 @@ import org.basex.io.*;
+ public final class Datas {
+   /** Pinned databases (data instance, number of pins). */
+   private final IdentityHashMap<Data, Integer> list = new IdentityHashMap<>();
++  /** Query-created memory databases that have not been explicitly opened or dropped. */
++  private final Set<Data> unopened = Collections.newSetFromMap(new IdentityHashMap<>());
++
++  /**
++   * Makes a newly created memory database available without changing the context database.
++   * @param data database
++   */
++  public synchronized void publish(final Data data) {
++    unopened.add(data);
++    list.put(data, 0);
++  }
++
++  /**
++   * Transfers ownership to the opening context; the last close will discard the database.
++   * @param data database
++   */
++  synchronized void opened(final Data data) {
++    unopened.remove(data);
++  }
++
++  /**
++   * Discards an unopened memory database with no active readers.
++   * @param name database name
++   * @return whether a database was discarded
++   */
++  public synchronized boolean discard(final String name) {
++    final Entry<Data, Integer> entry = get(name);
++    if(entry == null || entry.getValue() != 0 || !unopened.remove(entry.getKey())) return false;
++    final Data data = entry.getKey();
++    list.remove(data);
++    data.close();
++    return true;
++  }
+ 
+   /**
+    * Pins and returns a database with the specified name.
+@@ -45,10 +80,10 @@ public final class Datas {
+   public synchronized void unpin(final Data data) {
+     // can be null (for main-memory data instances)
+     final Integer pins = list.get(data);
+-    if(pins == null) return;
++    if(pins == null || pins == 0) return;
+ 
+     final int p = pins;
+-    if(p == 1) {
++    if(p == 1 && !unopened.contains(data)) {
+       data.close();
+       list.remove(data);
+     } else {
+@@ -62,7 +97,7 @@ public final class Datas {
+    * @return result of check
+    */
+   synchronized boolean pinned(final String name) {
+-    return get(name) != null;
++    return pins(name) != 0;
+   }
+ 
+   /**
+@@ -85,12 +120,36 @@ public final class Datas {
+     return entry == null ? 0 : entry.getValue();
+   }
+ 
++  /**
++   * Adds readable main-memory databases to a listing of disk databases.
++   * @param names database names
++   * @param user accessing user
++   */
++  synchronized void addMemory(final StringList names, final User user) {
++    for(final Data data : list.keySet()) {
++      final String name = data.meta.name;
++      if(data.inMemory() && data.meta.database && user.has(Perm.READ, name) &&
++          !names.contains(name)) names.add(name);
++    }
++  }
++
++  /**
++   * Returns the metadata of a named in-memory database in use.
++   * @param name database name
++   * @return metadata, or {@code null}
++   */
++  synchronized MetaData memory(final String name) {
++    final Entry<Data, Integer> entry = get(name);
++    return entry != null && entry.getKey().inMemory() ? entry.getKey().meta : null;
++  }
++
+   /**
+    * Closes all data references.
+    */
+   synchronized void close() {
+     for(final Data data : list.keySet()) data.close();
+     list.clear();
++    unopened.clear();
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Add.java b/basex-core/src/main/java/org/basex/core/cmd/Add.java
+index 940e4d7..975a77b 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Add.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Add.java
+@@ -9,6 +9,7 @@ import org.basex.core.*;
+ import org.basex.core.parse.*;
+ import org.basex.core.users.*;
+ import org.basex.data.*;
++import org.basex.index.resource.*;
+ import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.up.*;
+@@ -108,10 +109,9 @@ public final class Add extends ACreate {
+       final Parser parser = new DirParser(source, options).target(target);
+ 
+       // main memory mode: never write to disk
+-      builder = options.get(MainOptions.MAINMEM) ? new MemBuilder(path, parser) :
+-        new SpillBuilder(name, parser, soptions);
+-
+-      if(!data.inMemory()) builder.binariesDir(soptions.dbPath(name));
++      builder = data.inMemory() || options.get(MainOptions.MAINMEM) ?
++        new MemBuilder(path, parser) : new SpillBuilder(name, parser, soptions);
++      builder.binariesDir(data.meta.root(ResourceType.BINARY));
+       try {
+         tmpData = pushJob(builder).build();
+       } finally {
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/BinaryGet.java b/basex-core/src/main/java/org/basex/core/cmd/BinaryGet.java
+index 65fbb40..d8ce2dc 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/BinaryGet.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/BinaryGet.java
+@@ -10,7 +10,6 @@ import org.basex.core.parse.Commands.*;
+ import org.basex.core.users.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.io.in.*;
+ 
+ /**
+@@ -34,12 +33,10 @@ public final class BinaryGet extends ACreate {
+     if(path == null) return error(PATH_INVALID_X, args[0]);
+ 
+     final Data data = context.data();
+-    if(data.inMemory()) return error(NO_MAINMEM);
++    final ResourcePath bin = data.resources.file(path, ResourceType.BINARY);
++    if(bin == null) return error(RES_NOT_FOUND_X, path);
+ 
+-    final IOFile bin = data.meta.file(path, ResourceType.BINARY);
+-    if(!bin.exists() || bin.isDir()) return error(RES_NOT_FOUND_X, path);
+-
+-    try(BufferInput bi = BufferInput.get(bin)) {
++    try(BufferInput bi = BufferInput.get(bin.io())) {
+       bi.transferTo(out);
+     } catch(final IOException ex) {
+       return error(ex.toString());
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/BinaryPut.java b/basex-core/src/main/java/org/basex/core/cmd/BinaryPut.java
+index d4fbe86..20a578c 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/BinaryPut.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/BinaryPut.java
+@@ -61,7 +61,6 @@ public final class BinaryPut extends ACreate {
+ 
+     // ensure that the name is not empty and contains no trailing dots
+     final Data data = context.data();
+-    if(data.inMemory()) return error(NO_MAINMEM);
+     if(path.isEmpty()) return error(PATH_INVALID_X, args[0]);
+ 
+     final String pth = path;
+@@ -76,7 +75,7 @@ public final class BinaryPut extends ACreate {
+    * @throws IOException I/O exception
+    */
+   private boolean put(final Data data, final String path) throws IOException {
+-    final IOFile bin = data.meta.file(path, ResourceType.BINARY);
++    final ResourcePath bin = data.meta.file(path, ResourceType.BINARY);
+     if(bin.isDir()) return error(PATH_IS_DIR_X, path);
+ 
+     final IntList docs = data.resources.docsAt(path);
+@@ -98,11 +97,11 @@ public final class BinaryPut extends ACreate {
+    * @param file target file
+    * @throws IOException I/O exception
+    */
+-  public static void put(final InputSource in, final IOFile file) throws IOException {
++  public static void put(final InputSource in, final ResourcePath file) throws IOException {
+     // replace directory with the same name
+-    if(file.isDir()) file.delete();
++    if(file.isDir()) file.delete(false);
+ 
+-    try(PrintOutput po = new PrintOutput(file)) {
++    try(PrintOutput po = PrintOutput.get(file.outputStream())) {
+       final Reader r = in.getCharacterStream();
+       final InputStream is = in.getByteStream();
+       final String id = in.getSystemId();
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Check.java b/basex-core/src/main/java/org/basex/core/cmd/Check.java
+index 124665f..1932c08 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Check.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Check.java
+@@ -45,6 +45,9 @@ public final class Check extends Command {
+     // execute command
+     try {
+       final boolean ok = pushJob(cmd).run(context);
++      if(ok && cmd instanceof CreateDB && context.data().inMemory()) {
++        context.data().meta.database = false;
++      }
+       final String msg = cmd.info().trim();
+       return ok ? info(msg) : error(msg);
+     } finally {
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/CreateDB.java b/basex-core/src/main/java/org/basex/core/cmd/CreateDB.java
+index 162c7f5..5236711 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/CreateDB.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/CreateDB.java
+@@ -74,6 +74,8 @@ public final class CreateDB extends ACreate {
+     try {
+       // close open database
+       Close.close(context);
++      if(context.pinned(name)) return error(DB_PINNED_X, name);
++      context.datas.discard(name);
+ 
+       final Data data;
+       if(options.get(MainOptions.MAINMEM)) {
+@@ -83,15 +85,14 @@ public final class CreateDB extends ACreate {
+         } finally {
+           popJob();
+         }
++        data.meta.database = true;
+         context.openDB(data);
+         context.datas.pin(data);
+       } else {
+-        if(context.pinned(name)) return error(DB_PINNED_X, name);
+         if(!DropDB.drop(name, soptions)) return error(DB_NOT_DROPPED_X, name);
+ 
+         // create disk-based instance
+         final DiskBuilder builder = new DiskBuilder(name, parser, soptions, options);
+-        builder.binariesDir(soptions.dbPath(name));
+         pushJob(builder);
+         try {
+           builder.build().close();
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/CreateIndex.java b/basex-core/src/main/java/org/basex/core/cmd/CreateIndex.java
+index 7385e7d..45b0b09 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/CreateIndex.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/CreateIndex.java
+@@ -76,7 +76,7 @@ public final class CreateIndex extends ACreate {
+     for(final IndexType type : IndexType.VALUE_INDEXES) {
+       if(data.meta.create(type)) create(type, data, cmd);
+     }
+-    if(data.meta.createthes && data instanceof final DiskData dd) dd.thesIndex(true);
++    if(data.meta.createthes) data.thesIndex(true);
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Delete.java b/basex-core/src/main/java/org/basex/core/cmd/Delete.java
+index babdb6e..a96c7e4 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Delete.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Delete.java
+@@ -5,7 +5,6 @@ import static org.basex.core.Text.*;
+ import org.basex.core.users.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.up.atomic.*;
+ import org.basex.util.list.*;
+ 
+@@ -53,12 +52,10 @@ public final class Delete extends ACreate {
+    * @return number of deleted files
+    */
+   static int binaries(final Data data, final String path, final ResourceType type) {
+-    final IOFile bin = data.meta.file(path, type);
+-    if(bin == null || !bin.exists()) return 0;
++    final ResourcePath bin = data.meta.file(path, type);
++    if(!bin.exists()) return 0;
+     final int size = bin.files();
+-    bin.delete();
+-    // discard directories that have been emptied
+-    bin.parent().deleteEmpty(data.meta.dir(type));
++    bin.delete(true);
+     return size;
+   }
+ }
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Dir.java b/basex-core/src/main/java/org/basex/core/cmd/Dir.java
+index ef81a83..cbc7d7e 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Dir.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Dir.java
+@@ -11,7 +11,6 @@ import org.basex.core.locks.*;
+ import org.basex.core.users.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.util.*;
+ import org.basex.util.list.*;
+ 
+@@ -58,14 +57,10 @@ public final class Dir extends Command {
+       if(set.add(name)) contents.add(entry(dir, name, data.size(pre, Data.DOC), ResourceType.XML));
+     }
+     // list file resources
+-    if(!data.inMemory()) {
+-      for(final ResourceType type : Resources.BINARIES) {
+-        final IOFile bin = data.meta.file(path, type);
+-        bin.children((fn, attrs) -> {
+-          final boolean dir = attrs.isDirectory();
+-          final String name = dir ? fn : type.dbPath(fn);
+-          if(set.add(name)) contents.add(entry(dir, name, attrs.size(), type));
+-        });
++    for(final ResourceType type : Resources.BINARIES) {
++      for(final ResourcePath.Entry entry : data.meta.file(path, type).children()) {
++        final String name = entry.dir() ? entry.name() : type.dbPath(entry.name());
++        if(set.add(name)) contents.add(entry(entry.dir(), name, entry.size(), type));
+       }
+     }
+     out.println(table.sort().finish());
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/DropDB.java b/basex-core/src/main/java/org/basex/core/cmd/DropDB.java
+index 702b44e..5722b70 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/DropDB.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/DropDB.java
+@@ -3,6 +3,7 @@ package org.basex.core.cmd;
+ import static org.basex.core.Text.*;
+ 
+ import java.io.*;
++import java.util.regex.*;
+ 
+ import org.basex.core.*;
+ import org.basex.core.parse.*;
+@@ -33,27 +34,29 @@ public final class DropDB extends ACreate {
+     final String pattern = args[0];
+     if(!Databases.validPattern(pattern)) return error(NAME_INVALID_X, pattern);
+ 
+-    // close an opened main-memory database, which has no representation on disk
+     final Data data = context.data();
+-    if(data != null && data.inMemory() && Databases.regex(pattern).matcher(data.meta.name).matches()
+-        && Close.close(context)) {
+-      return info(DB_DROPPED_X, data.meta.name);
++    final Pattern regex = Databases.regex(pattern);
++    final StringList names = context.databases(context.user());
++    if(data != null && data.inMemory() && !names.contains(data.meta.name)) names.add(data.meta.name);
++    final StringList dbs = new StringList();
++    for(final String name : names) {
++      if(context.user().has(Perm.ADMIN, name) && regex.matcher(name).matches()) {
++        dbs.add(name);
++      }
+     }
+-
+-    // retrieve all databases; return true if no database is found (no error)
+-    final StringList dbs = context.databases.list(context.user(), Perm.ADMIN, pattern);
+     if(dbs.isEmpty()) return info(NO_DB_DROPPED);
+ 
+     // loop through all databases
+     boolean ok = true;
+     for(final String db : dbs) {
++      final boolean memory = data != null && data.inMemory() && db.equals(data.meta.name);
+       // close database if it's currently opened
+       close(context, db);
+       // check if database is still pinned
+       if(context.pinned(db)) {
+         info(DB_PINNED_X, db);
+         ok = false;
+-      } else if(!drop(db, soptions)) {
++      } else if(!memory && !context.datas.discard(db) && !drop(db, soptions)) {
+         // dropping was not successful
+         info(DB_NOT_DROPPED_X, db);
+         ok = false;
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Export.java b/basex-core/src/main/java/org/basex/core/cmd/Export.java
+index 2b5cd3d..097b380 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Export.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Export.java
+@@ -87,15 +87,8 @@ public final class Export extends Command {
+ 
+     // collect resources to be exported
+     final IntList docs = data.resources.docs();
+-    final IOFile source;
+-    final StringList files;
+-    if(data.inMemory()) {
+-      source = null;
+-      files = new StringList();
+-    } else {
+-      source = data.meta.dir(ResourceType.BINARY);
+-      files = source.descendants();
+-    }
++    final ResourcePath source = data.meta.root(ResourceType.BINARY);
++    final StringList files = source.descendants().sort(Prop.CASE);
+     if(export != null) {
+       export.progPos = 0;
+       export.progSize = docs.size() + files.size();
+@@ -129,7 +122,9 @@ public final class Export extends Command {
+         export.checkStop();
+         export.progFile = io;
+       }
+-      new IOFile(source, file).copyTo(unique(target, io.path()));
++      try(InputStream in = source.resolve(file).io().inputStream()) {
++        unique(target, io.path()).write(in);
++      }
+       if(export != null) export.progPos++;
+     }
+   }
+@@ -168,11 +163,11 @@ public final class Export extends Command {
+   private static IOFile unique(final HashSet<String> exp, final String file) {
+     int c = 1;
+     String path = file;
+-    while(exp.contains(path)) {
+-      path = file.indexOf('.') == -1 ? file + '(' + ++c + ')' :
+-             file.replaceAll("(.*)\\.(.*)", "$1(" + ++c + ").$2");
++    final int dot = file.lastIndexOf('.');
++    final int split = dot > file.lastIndexOf('/') ? dot : file.length();
++    while(!exp.add(path)) {
++      path = file.substring(0, split) + '(' + ++c + ')' + file.substring(split);
+     }
+-    exp.add(path);
+     return new IOFile(path);
+   }
+ }
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/List.java b/basex-core/src/main/java/org/basex/core/cmd/List.java
+index 3833cb4..aed5bea 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/List.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/List.java
+@@ -9,7 +9,6 @@ import org.basex.core.locks.*;
+ import org.basex.core.users.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.util.*;
+ import org.basex.util.list.*;
+ 
+@@ -67,14 +66,13 @@ public final class List extends Command {
+ 
+     table.header.add(NAME).add(RESOURCES).add(SIZE).add(INPUT_PATH);
+ 
+-    for(final String name : context.databases.list(context.user(), Perm.READ, null)) {
++    for(final String name : context.databases(context.user())) {
+       String file;
+       long dbsize = 0;
+       int count = 0;
+ 
+       try {
+-        final MetaData meta = new MetaData(name, options, soptions);
+-        meta.read();
++        final MetaData meta = context.metaData(name, options);
+         final MetaData.DiskStats stats = meta.diskStats();
+         dbsize = stats.size();
+         file = meta.original;
+@@ -119,7 +117,7 @@ public final class List extends Command {
+         }
+         // list file resources
+         for(final ResourceType type : Resources.BINARIES) {
+-          final IOFile bin = data.meta.dir(type);
++          final ResourcePath bin = data.meta.root(type);
+           for(final String path : resources.paths(root, type)) {
+             add(table, path, type.filePath(bin, path).length(), type);
+           }
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Optimize.java b/basex-core/src/main/java/org/basex/core/cmd/Optimize.java
+index 5fa545f..59a4721 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Optimize.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Optimize.java
+@@ -178,9 +178,9 @@ public final class Optimize extends ACreate {
+       }
+     }
+     // create or drop thesaurus index, or recreate it if the full-text options have changed
+-    if(data instanceof final DiskData dd && (meta.createthes != meta.thesindex ||
+-        meta.thesindex && !dd.thesIndex().compatible(new FTOpt().assign(meta)))) {
+-      dd.thesIndex(meta.createthes);
++    if(meta.createthes != meta.thesindex ||
++        meta.thesindex && !data.thesIndex().compatible(new FTOpt().assign(meta))) {
++      data.thesIndex(meta.createthes);
+     }
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/core/cmd/Rename.java b/basex-core/src/main/java/org/basex/core/cmd/Rename.java
+index 23d1271..f440596 100644
+--- a/basex-core/src/main/java/org/basex/core/cmd/Rename.java
++++ b/basex-core/src/main/java/org/basex/core/cmd/Rename.java
+@@ -66,12 +66,11 @@ public final class Rename extends ACreate {
+ 
+       // rename file resources
+       for(final ResourceType type : Resources.BINARIES) {
+-        final IOFile src = data.meta.file(source, type);
+-        if(src != null && src.exists()) {
++        final ResourcePath src = data.meta.file(source, type);
++        if(src.exists()) {
+           try {
+-            src.moveTo(new IOFile(data.meta.dir(type), target), false);
+-            // discard directories that have been emptied
+-            src.parent().deleteEmpty(data.meta.dir(type));
++            src.moveTo(src.isDir() ? data.meta.root(type).resolve(target) :
++              data.meta.file(target, type), true);
+           } catch(final IOException ex) {
+             Util.debug(ex);
+             ok = !info(NAME_INVALID_X, target);
+diff --git a/basex-core/src/main/java/org/basex/data/Data.java b/basex-core/src/main/java/org/basex/data/Data.java
+index 43c204e..8b2f196 100644
+--- a/basex-core/src/main/java/org/basex/data/Data.java
++++ b/basex-core/src/main/java/org/basex/data/Data.java
+@@ -16,6 +16,7 @@ import org.basex.index.stats.*;
+ import org.basex.index.value.*;
+ import org.basex.io.*;
+ import org.basex.io.random.*;
++import org.basex.query.util.ft.thesaurus.*;
+ import org.basex.util.*;
+ import org.basex.util.list.*;
+ 
+@@ -171,6 +172,20 @@ public abstract class Data {
+    */
+   public abstract void dropIndex(IndexType type) throws BaseXException;
+ 
++  /**
++   * Returns the thesaurus index of a database with an index.
++   * @return thesaurus
++   * @throws IOException I/O exception
++   */
++  public abstract ThesSource thesIndex() throws IOException;
++
++  /**
++   * Creates or drops the thesaurus index.
++   * @param create create or drop index
++   * @throws IOException I/O exception
++   */
++  public abstract void thesIndex(boolean create) throws IOException;
++
+   /**
+    * Starts an update operation: writes a file to disk to indicate that an update is going on,
+    * and exclusively locks the table file.
+diff --git a/basex-core/src/main/java/org/basex/data/DiskData.java b/basex-core/src/main/java/org/basex/data/DiskData.java
+index 5e94b51..708d3d7 100644
+--- a/basex-core/src/main/java/org/basex/data/DiskData.java
++++ b/basex-core/src/main/java/org/basex/data/DiskData.java
+@@ -243,6 +243,7 @@ public final class DiskData extends Data {
+    * @return index
+    * @throws IOException I/O exception
+    */
++  @Override
+   public synchronized ThesIndex thesIndex() throws IOException {
+     if(thesIndex == null) thesIndex = new ThesIndex(this);
+     return thesIndex;
+@@ -253,6 +254,7 @@ public final class DiskData extends Data {
+    * @param create create or drop index
+    * @throws IOException I/O exception
+    */
++  @Override
+   public synchronized void thesIndex(final boolean create) throws IOException {
+     if(thesIndex != null) {
+       thesIndex.close();
+diff --git a/basex-core/src/main/java/org/basex/data/MemData.java b/basex-core/src/main/java/org/basex/data/MemData.java
+index d9eead9..b5179b5 100644
+--- a/basex-core/src/main/java/org/basex/data/MemData.java
++++ b/basex-core/src/main/java/org/basex/data/MemData.java
+@@ -1,17 +1,18 @@
+ package org.basex.data;
+ 
+-import static org.basex.core.Text.*;
+-
+ import java.io.*;
+ import java.lang.ref.Cleaner.*;
+ 
+ import org.basex.core.*;
+ import org.basex.index.*;
++import org.basex.index.ft.*;
+ import org.basex.index.name.*;
+ import org.basex.index.path.*;
+ import org.basex.index.value.*;
+ import org.basex.io.random.*;
++import org.basex.query.util.ft.thesaurus.*;
+ import org.basex.util.*;
++import org.basex.util.ft.*;
+ import org.basex.util.hash.*;
+ 
+ /**
+@@ -29,6 +30,10 @@ public final class MemData extends Data {
+   private TokenSet values;
+   /** Releases reserved memory when the instance is closed (can be {@code null}). */
+   private Cleanable release;
++  /** Stopwords saved when the full-text index was built. */
++  public StopWords stopwords;
++  /** Thesaurus index, if created. */
++  private Thesaurus thesIndex;
+ 
+   /**
+    * Constructor.
+@@ -85,7 +90,7 @@ public final class MemData extends Data {
+   public void createIndex(final IndexType type, final Command cmd) throws IOException {
+     final IndexBuilder ib = switch(type) {
+       case TEXT, ATTRIBUTE, TOKEN -> new MemValuesBuilder(this, type);
+-      case FULLTEXT               -> throw new BaseXException(NO_MAINMEM);
++      case FULLTEXT               -> new FTBuilder(this);
+       default                     -> throw Util.notExpected();
+     };
+     try {
+@@ -97,15 +102,21 @@ public final class MemData extends Data {
+   }
+ 
+   @Override
+-  public void dropIndex(final IndexType type) throws BaseXException {
+-    switch(type) {
+-      case TEXT, ATTRIBUTE, TOKEN -> { }
+-      case FULLTEXT -> throw new BaseXException(NO_MAINMEM);
+-      default -> throw Util.notExpected();
+-    }
++  public void dropIndex(final IndexType type) {
+     set(type, null);
+   }
+ 
++  @Override
++  public Thesaurus thesIndex() {
++    return thesIndex;
++  }
++
++  @Override
++  public void thesIndex(final boolean create) {
++    thesIndex = create ? new Thesaurus(this) : null;
++    meta().thesindex = create;
++  }
++
+   /**
+    * Assigns the specified index.
+    * @param type index to be opened
+diff --git a/basex-core/src/main/java/org/basex/data/MetaData.java b/basex-core/src/main/java/org/basex/data/MetaData.java
+index 716c778..78d3070 100644
+--- a/basex-core/src/main/java/org/basex/data/MetaData.java
++++ b/basex-core/src/main/java/org/basex/data/MetaData.java
+@@ -29,6 +29,8 @@ import org.basex.util.list.*;
+ public final class MetaData {
+   /** Database name. */
+   public String name;
++  /** Nodes are addressed by database paths, rather than their original input locations. */
++  public boolean database;
+ 
+   /** Path to initially imported resources. */
+   public String original = "";
+@@ -132,6 +134,8 @@ public final class MetaData {
+ 
+   /** Database directory. Set to {@code null} if database is in main memory. */
+   private final IOFile dir;
++  /** Resource roots of a main-memory database, allocated on demand. */
++  private EnumMap<ResourceType, ResourcePath> roots;
+   /** Flag for out-of-date indexes. */
+   private boolean oldindex;
+   /** Serialized XML parsing options (main-memory instances). */
+@@ -161,6 +165,7 @@ public final class MetaData {
+    */
+   public MetaData(final MetaData meta) {
+     name = meta.name;
++    database = meta.database;
+     dir = meta.dir;
+     original = meta.original;
+     inputsize = meta.inputsize;
+@@ -219,6 +224,7 @@ public final class MetaData {
+   private MetaData(final String name, final IOFile dir, final MainOptions options) {
+     this.name = name;
+     this.dir = dir;
++    database = dir != null;
+     createtext = options.get(MainOptions.TEXTINDEX);
+     createattr = options.get(MainOptions.ATTRINDEX);
+     createtoken = options.get(MainOptions.TOKENINDEX);
+@@ -329,7 +335,7 @@ public final class MetaData {
+    * @return number of resources
+    */
+   public int resources(final ResourceType type) {
+-    return dir != null ? dir(type).files() : 0;
++    return dir == null && roots == null ? 0 : root(type).files();
+   }
+ 
+   /**
+@@ -347,6 +353,9 @@ public final class MetaData {
+         else if(path.startsWith(values)) stats[1]++;
+         stats[2] += attrs.size();
+       });
++    } else if(roots != null) {
++      stats[0] = resources(ResourceType.BINARY);
++      stats[1] = resources(ResourceType.VALUE);
+     }
+     return new DiskStats((int) stats[0], (int) stats[1], stats[2]);
+   }
+@@ -364,7 +373,7 @@ public final class MetaData {
+    * @return database timestamp
+    */
+   public long dbTime() {
+-    return dir != null ? dir.timeStamp() : 0;
++    return dir != null ? dir.timeStamp() : time;
+   }
+ 
+   /**
+@@ -386,18 +395,26 @@ public final class MetaData {
+     return dir == null ? null : type.dir(dir);
+   }
+ 
++  /**
++   * Returns the root of a binary or value resource tree.
++   * @param type resource type
++   * @return root
++   */
++  public synchronized ResourcePath root(final ResourceType type) {
++    if(dir != null) return ResourcePath.root(dir(type));
++    if(roots == null) roots = new EnumMap<>(ResourceType.class);
++    return roots.computeIfAbsent(type, key -> ResourcePath.root(null));
++  }
++
+   /**
+    * Returns the resource with the specified path.
+    * @param path internal file path
+    * @param type resource type
+-   * @return path, or {@code null} if this is a main-memory database
++   * @return resource path
+    */
+-  public IOFile file(final String path, final ResourceType type) {
+-    if(dir != null) {
+-      final IOFile bin = dir(type), file = new IOFile(bin, path);
+-      return file.isDir() ? file : type.filePath(bin, path);
+-    }
+-    return null;
++  public ResourcePath file(final String path, final ResourceType type) {
++    final ResourcePath root = root(type), file = root.resolve(path);
++    return type == ResourceType.BINARY || file.isDir() ? file : type.filePath(root, path);
+   }
+ 
+   /**
+@@ -712,7 +729,9 @@ public final class MetaData {
+       tokenindex = false;
+     }
+     // only a segmented, or adoptable, full-text index survives updates
+-    if(!segments.containsKey(IndexType.FULLTEXT) && !ftadopt) ftindex = false;
++    if(dir == null ? !updindex : !segments.containsKey(IndexType.FULLTEXT) && !ftadopt) {
++      ftindex = false;
++    }
+     thesindex = false;
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/gui/dialog/DialogImport.java b/basex-core/src/main/java/org/basex/gui/dialog/DialogImport.java
+index 82d3d83..912077e 100644
+--- a/basex-core/src/main/java/org/basex/gui/dialog/DialogImport.java
++++ b/basex-core/src/main/java/org/basex/gui/dialog/DialogImport.java
+@@ -158,7 +158,7 @@ final class DialogImport extends BaseXBack {
+ 
+     final MainParser parser = MainParser.valueOf(parsers.getSelectedItem());
+     final boolean binary = parser == MainParser.RAW;
+-    addBinary.setEnabled(multi && !binary && !gui.context.options.get(MainOptions.MAINMEM));
++    addBinary.setEnabled(multi && !binary);
+     skipCorrupt.setEnabled(!binary);
+ 
+     if(comp == parsers) {
+diff --git a/basex-core/src/main/java/org/basex/gui/dialog/DialogProps.java b/basex-core/src/main/java/org/basex/gui/dialog/DialogProps.java
+index 2591d0f..17f104f 100644
+--- a/basex-core/src/main/java/org/basex/gui/dialog/DialogProps.java
++++ b/basex-core/src/main/java/org/basex/gui/dialog/DialogProps.java
+@@ -250,7 +250,6 @@ public final class DialogProps extends BaseXDialog {
+     for(final BaseXButton button : buttons) {
+       if(button != null) button.setEnabled(idle);
+     }
+-    buttons[IndexType.FULLTEXT.ordinal()].setEnabled(idle && !data.inMemory());
+     optimize.setEnabled(idle && !data.meta.uptodate);
+     optimizeAll.setEnabled(idle && !data.inMemory());
+   }
+diff --git a/basex-core/src/main/java/org/basex/index/IndexBuffer.java b/basex-core/src/main/java/org/basex/index/IndexBuffer.java
+index ae27629..78e3e45 100644
+--- a/basex-core/src/main/java/org/basex/index/IndexBuffer.java
++++ b/basex-core/src/main/java/org/basex/index/IndexBuffer.java
+@@ -23,7 +23,7 @@ import org.basex.util.list.*;
+ public class IndexBuffer {
+   /** Data reference. */
+   private final Data data;
+-  /** Log file. */
++  /** Log file ({@code null} if kept entirely in memory). */
+   private final IOFile file;
+   /** References per key length (the last entry for longer keys): key, [id, pos, generation]*. */
+   private final TokenObjectMap<IntList>[] keys;
+@@ -41,7 +41,7 @@ public class IndexBuffer {
+   /**
+    * Constructor.
+    * @param data data reference
+-   * @param file log file
++   * @param file log file ({@code null} for a purely in-memory buffer)
+    * @param committed committed length of the log ({@code -1} if unknown)
+    * @param refs number of references in the committed log
+    * @throws IOException I/O exception
+@@ -52,6 +52,10 @@ public class IndexBuffer {
+     this.data = data;
+     this.file = file;
+     keys = new TokenObjectMap[data.meta.maxlen + 2];
++    if(file == null) {
++      loaded = true;
++      return;
++    }
+     final long fl = file.length();
+     if(committed >= 0 && fl >= committed) {
+       // records written after the last commit are discarded, the log is replayed on demand
+@@ -79,6 +83,7 @@ public class IndexBuffer {
+     final int ts = toks.size();
+     if(loaded) index(id, toks, poss);
+     else appended += ts;
++    if(file == null) return;
+     if(log == null) log = new DataOutput(BufferOutput.get(file.outputStream(true)));
+     length += log.writeNum(id) + log.writeNum(ts);
+     for(int t = 0; t < ts; t++) {
+@@ -223,7 +228,7 @@ public class IndexBuffer {
+    * @return result of check
+    */
+   public final boolean isEmpty() {
+-    return length == 0;
++    return file == null ? generations.isEmpty() : length == 0;
+   }
+ 
+   /**
+@@ -324,7 +329,7 @@ public class IndexBuffer {
+       // live: current generation of the unit, and the node still exists
+       final int id = list.get(l);
+       if(list.get(l + 2) != generations.get(id)) continue;
+-      final int pre = data.pre(id);
++      final int pre = data.meta.updindex ? data.pre(id) : id;
+       if(pre == -1) continue;
+       if(nodes != null) {
+         nodes.add(pres ? pre : id);
+@@ -367,7 +372,7 @@ public class IndexBuffer {
+     length = 0;
+     loaded = true;
+     close();
+-    file.delete();
++    if(file != null) file.delete();
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/index/SegmentedIndex.java b/basex-core/src/main/java/org/basex/index/SegmentedIndex.java
+index 5d34940..26f532c 100644
+--- a/basex-core/src/main/java/org/basex/index/SegmentedIndex.java
++++ b/basex-core/src/main/java/org/basex/index/SegmentedIndex.java
+@@ -113,7 +113,7 @@ public abstract class SegmentedIndex extends ValueIndex {
+ 
+   /**
+    * Returns the number of references or nodes after which a segment is written.
+-   * @return threshold
++   * @return threshold, or {@code 0} to keep all references in the buffer
+    */
+   protected abstract int threshold();
+ 
+@@ -205,7 +205,7 @@ public abstract class SegmentedIndex extends ValueIndex {
+           // root of an inserted subtree: index all units
+           final int size = data.size(pre, data.kind(pre));
+           end = pre + size;
+-          if(size > threshold) {
++          if(threshold > 0 && size > threshold) {
+             subtree(pre, end);
+           } else {
+             for(int p = pre; p < end; p++) {
+@@ -215,7 +215,7 @@ public abstract class SegmentedIndex extends ValueIndex {
+         } else if(data.kind(pre) == kind) {
+           existing(id, pre);
+         }
+-        if(buffer.appended() >= threshold) writeBuffer();
++        if(threshold > 0 && buffer.appended() >= threshold) writeBuffer();
+       }
+       touched = new IntSet();
+     }
+diff --git a/basex-core/src/main/java/org/basex/index/ft/FTBuffer.java b/basex-core/src/main/java/org/basex/index/ft/FTBuffer.java
+index 62540f2..6ad5c9b 100644
+--- a/basex-core/src/main/java/org/basex/index/ft/FTBuffer.java
++++ b/basex-core/src/main/java/org/basex/index/ft/FTBuffer.java
+@@ -28,7 +28,7 @@ final class FTBuffer extends IndexBuffer implements FTSource {
+    * @throws IOException I/O exception
+    */
+   FTBuffer(final Data data, final long committed, final int refs) throws IOException {
+-    super(data, data.meta.dbFile(FTIndex.LOG), committed, refs);
++    super(data, data.inMemory() ? null : data.meta.dbFile(FTIndex.LOG), committed, refs);
+   }
+ 
+   @Override
+diff --git a/basex-core/src/main/java/org/basex/index/ft/FTBuilder.java b/basex-core/src/main/java/org/basex/index/ft/FTBuilder.java
+index 9359c25..f0e7273 100644
+--- a/basex-core/src/main/java/org/basex/index/ft/FTBuilder.java
++++ b/basex-core/src/main/java/org/basex/index/ft/FTBuilder.java
+@@ -44,7 +44,6 @@ public final class FTBuilder extends IndexBuilder {
+    */
+   FTBuilder(final Data data, final FTLexer lexer) {
+     super(data, IndexType.FULLTEXT);
+-    tree = new FTIndexTrees(data.meta.maxlen);
+     this.lexer = lexer;
+     ids = data.meta.updindex;
+   }
+@@ -97,6 +96,17 @@ public final class FTBuilder extends IndexBuilder {
+     Util.debugln(detailedInfo());
+     includeNames.check();
+ 
++    if(data.inMemory()) {
++      final FTIndex index = new FTIndex(data, lexer);
++      for(pre = 0; pre < size; pre++) {
++        if((pre & 0x0FFF) == 0) check();
++        if(includeNames.unit(pre)) index.indexUnit(pre);
++      }
++      index.built();
++      finishIndex();
++      return index;
++    }
++
+     try {
+       // an updatable index is segmented and holds node IDs; if all IDs equal their PRE values,
+       // the unsegmented layout is written, which older versions can read (see FTIndex#adopt)
+@@ -127,6 +137,7 @@ public final class FTBuilder extends IndexBuilder {
+    * @throws IOException I/O exception
+    */
+   void build(final int first, final int last, final String prefix) throws IOException {
++    tree = new FTIndexTrees(data.meta.maxlen);
+     for(pre = first; pre < last; pre++) {
+       if((pre & 0x0FFF) == 0) check();
+       if(includeNames.unit(pre)) index(ids ? data.id(pre) : pre, data.atom(pre));
+diff --git a/basex-core/src/main/java/org/basex/index/ft/FTIndex.java b/basex-core/src/main/java/org/basex/index/ft/FTIndex.java
+index c60e70f..3177944 100644
+--- a/basex-core/src/main/java/org/basex/index/ft/FTIndex.java
++++ b/basex-core/src/main/java/org/basex/index/ft/FTIndex.java
+@@ -20,8 +20,9 @@ import org.basex.util.hash.*;
+ import org.basex.util.list.*;
+ 
+ /**
+- * <p>This class provides access to a fuzzy full-text index structure
+- * stored on disk. Each token has an entry in sizes, saving its length and a
++ * <p>This class provides access to a fuzzy full-text index. In main memory all postings are
++ * held in an {@link FTBuffer} without a log or disk segments. On disk, each token has an entry
++ * in sizes, saving its length and a
+  * pointer on ftdata, where to find the token and its ftdata.
+  * The three database index files start with the prefix
+  * {@link DataText#DATAFTX} and have the following format:</p>
+@@ -75,6 +76,35 @@ public final class FTIndex extends SegmentedIndex {
+ 
+   /** Lexer (created on demand). */
+   private FTLexer lexer;
++  /** Number of references after the last compaction of an in-memory index. */
++  private int compacted;
++
++  /**
++   * Creates a main-memory index. Its only source is a buffer without a backing log.
++   * @param data data reference
++   * @param lexer index lexer
++   * @throws IOException I/O exception
++   */
++  FTIndex(final Data data, final FTLexer lexer) throws IOException {
++    super(data, IndexType.FULLTEXT);
++    buffer = new FTBuffer(data, -1, 0);
++    this.lexer = lexer;
++    lastid = data.lastid;
++  }
++
++  /**
++   * Adds a unit to the main-memory index.
++   * @param pre PRE value
++   * @throws IOException I/O exception
++   */
++  void indexUnit(final int pre) throws IOException {
++    put(data.meta.updindex ? data.id(pre) : pre, pre);
++  }
++
++  /** Records the size of the freshly built main-memory index. */
++  void built() {
++    compacted = buffer.appended();
++  }
+ 
+   /**
+    * Constructor, initializing the index structure.
+@@ -278,11 +308,15 @@ public final class FTIndex extends SegmentedIndex {
+   @Override
+   public synchronized byte[] info(final MainOptions options) {
+     final TokenBuilder tb = new TokenBuilder();
+-    long l = 0;
+-    for(final FTSource source : sources()) l += source.length();
+     tb.add(LI_NAMES).add(data.meta.ftinclude).add(NL);
+-    tb.add(LI_SIZE).add(Performance.formatHuman(l)).add(NL);
+-    if(buffer != null) segmentInfo(tb);
++    if(data.inMemory()) {
++      tb.add(LI_STRUCTURE).add(HASH).add(NL);
++    } else {
++      long length = 0;
++      for(final FTSource source : sources()) length += source.length();
++      tb.add(LI_SIZE).add(Performance.formatHuman(length)).add(NL);
++      if(buffer != null) segmentInfo(tb);
++    }
+     stats(tb, options, new IndexEntries(EMPTY, IndexType.FULLTEXT));
+     return tb.finish();
+   }
+@@ -290,7 +324,7 @@ public final class FTIndex extends SegmentedIndex {
+   @Override
+   public boolean drop() {
+     data.meta.ftadopt = false;
+-    return super.drop() && data.meta.drop(DATAFTX + ".*");
++    return super.drop() && (data.inMemory() || data.meta.drop(DATAFTX + ".*"));
+   }
+ 
+   @Override
+@@ -395,6 +429,10 @@ public final class FTIndex extends SegmentedIndex {
+   public synchronized void optimize() {
+     if(buffer == null) return;
+     try {
++      if(data.inMemory()) {
++        compact();
++        return;
++      }
+       finish();
+       writeBuffer();
+       // the unnumbered index is clean, nothing to do
+@@ -427,7 +465,7 @@ public final class FTIndex extends SegmentedIndex {
+ 
+   @Override
+   public synchronized void flush(final boolean close) {
+-    if(buffer != null) {
++    if(buffer != null && !data.inMemory()) {
+       buffer.flush();
+       updateMeta();
+     }
+@@ -496,6 +534,11 @@ public final class FTIndex extends SegmentedIndex {
+ 
+   @Override
+   protected void finish() throws IOException {
++    if(data.inMemory()) {
++      index();
++      if(buffer.appended() > Math.max(threshold, 2L * compacted)) compact();
++      return;
++    }
+     // units were changed, or PRE values shifted: the index is no longer valid for older versions
+     if(adoptable() && (!touched.isEmpty() || !data.idmap.isIdentity())) {
+       // small database whose node IDs still equal their PRE values: keep the old layout
+@@ -505,10 +548,23 @@ public final class FTIndex extends SegmentedIndex {
+     index();
+   }
+ 
++  /** Rebuilds a main-memory buffer without superseded or deleted references. */
++  private void compact() throws IOException {
++    buffer.reset();
++    final int nodes = data.nodes();
++    for(int pre = 0; pre < nodes; pre++) {
++      if(names.unit(pre)) indexUnit(pre);
++    }
++    touched = new IntSet();
++    lastid = data.lastid;
++    built();
++  }
++
+   @Override
+   protected void existing(final int id, final int pre) throws IOException {
+     // a large mixed-content unit is indexed in a segment of its own
+-    if(data.meta.ftmixed && names.unit(pre) && data.size(pre, Data.ELEM) > threshold) {
++    if(!data.inMemory() && data.meta.ftmixed && names.unit(pre) &&
++        data.size(pre, Data.ELEM) > threshold) {
+       segment(pre, pre + 1, id);
+     } else {
+       super.existing(id, pre);
+@@ -563,7 +619,7 @@ public final class FTIndex extends SegmentedIndex {
+ 
+   @Override
+   protected int threshold() {
+-    return threshold;
++    return data.inMemory() ? 0 : threshold;
+   }
+ 
+   @Override
+diff --git a/basex-core/src/main/java/org/basex/index/resource/Binaries.java b/basex-core/src/main/java/org/basex/index/resource/Binaries.java
+index 4958ef7..640e092 100644
+--- a/basex-core/src/main/java/org/basex/index/resource/Binaries.java
++++ b/basex-core/src/main/java/org/basex/index/resource/Binaries.java
+@@ -3,7 +3,6 @@ package org.basex.index.resource;
+ import static org.basex.util.Token.*;
+ 
+ import org.basex.data.*;
+-import org.basex.io.*;
+ import org.basex.util.*;
+ import org.basex.util.hash.*;
+ import org.basex.util.list.*;
+@@ -28,8 +27,8 @@ final class Binaries {
+   static StringList paths(final Data data, final String path, final ResourceType type) {
+     final StringList paths = new StringList();
+     String norm = MetaData.normPath(path);
+-    if(norm != null && !data.inMemory()) {
+-      final IOFile bin = data.meta.dir(type), root = new IOFile(bin, norm);
++    if(norm != null) {
++      final ResourcePath bin = data.meta.root(type), root = bin.resolve(norm);
+       if(root.isDir()) {
+         if(!(norm.isEmpty() || norm.endsWith("/"))) norm += '/';
+         for(final String relative : root.descendants()) {
+@@ -53,15 +52,9 @@ final class Binaries {
+       final TokenObjectMap<ResourceType> map) {
+ 
+     for(final ResourceType type : Resources.BINARIES) {
+-      final IOFile bin = data.meta.file(path, type);
+-      if(bin != null) {
+-        final boolean value = type == ResourceType.VALUE;
+-        bin.children((fn, attrs) -> {
+-          if(dir == attrs.isDirectory()) {
+-            map.put(token(value && !dir ? type.dbPath(fn) : fn), type);
+-          }
+-        });
+-      }
++      data.meta.file(path, type).children((name, directory, date, size) -> {
++        if(dir == directory) map.put(token(dir ? name : type.dbPath(name)), type);
++      });
+     }
+   }
+ 
+@@ -73,7 +66,6 @@ final class Binaries {
+    * @return result of check
+    */
+   static boolean isDir(final Data data, final String path, final ResourceType type) {
+-    final IOFile bin = data.meta.file(path, type);
+-    return bin != null && bin.isDir();
++    return data.meta.file(path, type).isDir();
+   }
+ }
+diff --git a/basex-core/src/main/java/org/basex/index/resource/DiskResource.java b/basex-core/src/main/java/org/basex/index/resource/DiskResource.java
+new file mode 100644
+index 0000000..012a966
+--- /dev/null
++++ b/basex-core/src/main/java/org/basex/index/resource/DiskResource.java
+@@ -0,0 +1,111 @@
++package org.basex.index.resource;
++
++import java.io.*;
++import java.nio.file.*;
++
++import org.basex.io.*;
++import org.basex.io.out.*;
++import org.basex.util.list.*;
++
++/** Disk-backed resource path. */
++record DiskResource(IOFile root, IOFile file) implements ResourcePath {
++  @Override
++  public ResourcePath resolve(final String path) {
++    return new DiskResource(root, new IOFile(file, path));
++  }
++
++  @Override
++  public IO io() { return file; }
++
++  @Override
++  public boolean exists() { return file.exists(); }
++
++  @Override
++  public boolean isDir() { return file.isDir(); }
++
++  @Override
++  public long length() { return file.length(); }
++
++  @Override
++  public long timeStamp() { return file.timeStamp(); }
++
++  @Override
++  public int files() { return file.files(); }
++
++  @Override
++  public StringList descendants() { return file.descendants(); }
++
++  @Override
++  public void children(final Visitor visitor) {
++    file.children((name, attrs) -> visitor.visit(name, attrs.isDirectory(),
++        attrs.lastModifiedTime().toMillis(), attrs.size()));
++  }
++
++  @Override
++  public OutputStream outputStream() throws IOException {
++    try {
++      return new BufferOutput(file);
++    } catch(final IOException ex) {
++      throw failure(ex);
++    }
++  }
++
++  @Override
++  public void write(final InputStream input) throws IOException {
++    try {
++      file.write(input);
++    } catch(final IOException ex) {
++      throw failure(ex);
++    }
++  }
++
++  @Override
++  public void delete(final boolean prune) {
++    file.delete();
++    if(prune) prune();
++  }
++
++  @Override
++  public void moveTo(final ResourcePath target, final boolean prune) throws IOException {
++    if(target instanceof final DiskResource disk) {
++      try {
++        file.moveTo(disk.file, false);
++      } catch(final IOException ex) {
++        throw disk.failure(ex);
++      }
++    } else {
++      if(target.exists()) throw new FileAlreadyExistsException(target.toString());
++      try(InputStream in = file.inputStream()) {
++        target.write(in);
++      }
++      file.delete();
++    }
++    if(prune) prune();
++  }
++
++  /** Deletes empty directories below the resource root. */
++  private void prune() {
++    if(!file.file().equals(root.file())) file.parent().deleteEmpty(root);
++  }
++
++  /**
++   * Reports a non-directory ancestor by its database path, not a system-specific file name.
++   * @param ex I/O exception
++   * @return exception
++   */
++  private IOException failure(final IOException ex) {
++    for(IOFile parent = file.parent(); parent != null && root.contains(parent);
++        parent = parent.parent()) {
++      if(parent.exists() && !parent.isDir()) {
++        return new FileAlreadyExistsException(new DiskResource(root, parent).toString());
++      }
++    }
++    return ex;
++  }
++
++  @Override
++  public String toString() {
++    return root.file().toPath().relativize(file.file().toPath()).toString()
++        .replace(File.separatorChar, '/');
++  }
++}
+diff --git a/basex-core/src/main/java/org/basex/index/resource/MemResource.java b/basex-core/src/main/java/org/basex/index/resource/MemResource.java
+new file mode 100644
+index 0000000..98bd5ce
+--- /dev/null
++++ b/basex-core/src/main/java/org/basex/index/resource/MemResource.java
+@@ -0,0 +1,236 @@
++package org.basex.index.resource;
++
++import java.io.*;
++import java.nio.file.*;
++import java.util.*;
++
++import javax.xml.transform.stream.*;
++
++import org.basex.io.*;
++import org.basex.util.*;
++import org.basex.util.list.*;
++import org.xml.sax.*;
++
++/** A location in a database-local tree of directories and byte strings. */
++final class MemResource extends IO implements ResourcePath {
++  /** Tree containing this path. */
++  private final Tree tree;
++  /** In-memory resource tree. Paths remain valid across updates; entries need not. */
++  private static final class Tree {
++    /** Root entry (absent until the first write). */
++    Node root;
++  }
++
++  /** Directory or file. */
++  private static final class Node {
++    /** Modification time. */
++    long time = System.currentTimeMillis();
++    /** Directory contents, or {@code null} for a file. */
++    final Map<String, Node> children;
++    /** File contents. */
++    byte[] bytes;
++
++    Node(final boolean dir) {
++      children = !dir ? null : Prop.CASE ? new LinkedHashMap<>() :
++        new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
++    }
++  }
++
++  /** Creates an independent resource root. */
++  MemResource() { this(new Tree(), ""); }
++
++  private MemResource(final Tree tree, final String path) {
++    super(path, false);
++    this.tree = tree;
++  }
++
++  @Override
++  public MemResource resolve(final String relative) {
++    final String child = Strings.endsWith(relative, '/') ?
++      relative.substring(0, relative.length() - 1) : relative;
++    return child.isEmpty() ? this : new MemResource(tree, pth.isEmpty() ? child :
++      pth + '/' + child);
++  }
++
++  /** @return the entry at this path, or {@code null} */
++  private Node node() {
++    Node node = tree.root;
++    if(!pth.isEmpty()) {
++      for(final String part : Strings.split(pth, '/')) {
++        if(node == null || node.children == null) return null;
++        node = node.children.get(part);
++      }
++    }
++    return node;
++  }
++
++  /** @return parent path */
++  private MemResource parent() {
++    final int slash = pth.lastIndexOf('/');
++    return new MemResource(tree, slash < 0 ? "" : pth.substring(0, slash));
++  }
++
++  @Override
++  public IO io() { return this; }
++
++  @Override
++  public byte[] read() throws IOException { return bytes().clone(); }
++
++  @Override
++  public InputStream inputStream() throws IOException {
++    return new ByteArrayInputStream(bytes());
++  }
++
++  @Override
++  public InputSource inputSource() { return new InputSource(stream()); }
++
++  @Override
++  public StreamSource streamSource() { return new StreamSource(stream()); }
++
++  private InputStream stream() {
++    try {
++      return inputStream();
++    } catch(final IOException ex) {
++      throw new UncheckedIOException(ex);
++    }
++  }
++
++  private byte[] bytes() throws IOException {
++    final Node node = node();
++    if(node == null || node.bytes == null) throw new FileNotFoundException(pth);
++    return node.bytes;
++  }
++
++  @Override
++  public boolean exists() { return node() != null; }
++
++  @Override
++  public boolean isDir() {
++    final Node node = node();
++    return node != null && node.children != null;
++  }
++
++  @Override
++  public long length() {
++    final Node node = node();
++    return node != null && node.bytes != null ? node.bytes.length : 0;
++  }
++
++  @Override
++  public long timeStamp() {
++    final Node node = node();
++    return node != null ? node.time : 0;
++  }
++
++  @Override
++  public int files() { return isDir() ? descendants().size() : exists() ? 1 : 0; }
++
++  @Override
++  public StringList descendants() {
++    final StringList paths = new StringList();
++    descendants(node(), "", paths);
++    return paths;
++  }
++
++  private static void descendants(final Node node, final String prefix, final StringList paths) {
++    if(node != null && node.children != null) {
++      node.children.forEach((name, child) -> {
++        final String relative = prefix + name;
++        if(child.children == null) paths.add(relative);
++        else descendants(child, relative + '/', paths);
++      });
++    }
++  }
++
++  @Override
++  public void children(final Visitor visitor) {
++    final Node node = node();
++    if(node != null && node.children != null) {
++      node.children.forEach((name, child) -> visitor.visit(name, child.children != null,
++          child.time, child.bytes == null ? 0 : child.bytes.length));
++    }
++  }
++
++  /**
++   * Creates missing directories.
++   * @return directory at this path
++   * @throws IOException if a non-directory is encountered
++   */
++  private Node mkdir() throws IOException {
++    if(tree.root == null) tree.root = new Node(true);
++    Node node = tree.root;
++    if(!pth.isEmpty()) {
++      int end = -1;
++      for(final String part : Strings.split(pth, '/')) {
++        end += part.length() + 1;
++        Node child = node.children.get(part);
++        if(child == null) {
++          child = new Node(true);
++          node.children.put(part, child);
++          node.time = child.time;
++        } else if(child.children == null) {
++          throw new FileAlreadyExistsException(pth.substring(0, end));
++        }
++        node = child;
++      }
++    }
++    return node;
++  }
++
++  @Override
++  public OutputStream outputStream() throws IOException {
++    if(pth.isEmpty() || isDir()) throw new FileAlreadyExistsException(pth);
++    final Node parent = parent().mkdir(), file = new Node(false);
++    parent.children.put(name(), file);
++    parent.time = file.time;
++    file.bytes = Token.EMPTY;
++    return new ByteArrayOutputStream() {
++      @Override
++      public void close() {
++        file.bytes = toByteArray();
++        file.time = System.currentTimeMillis();
++      }
++    };
++  }
++
++  @Override
++  public void delete(final boolean prune) {
++    if(pth.isEmpty()) {
++      tree.root = null;
++    } else {
++      final MemResource parent = parent();
++      final Node node = parent.node();
++      if(node != null && node.children != null) {
++        if(node.children.remove(name()) != null) node.time = System.currentTimeMillis();
++        if(prune && node.children.isEmpty() && !parent.pth.isEmpty()) parent.delete(true);
++      }
++    }
++  }
++
++  @Override
++  public void moveTo(final ResourcePath target, final boolean prune) throws IOException {
++    if(equals(target)) return;
++    if(target.exists()) throw new FileAlreadyExistsException(target.toString());
++    if(target instanceof final MemResource mem) {
++      if(tree == mem.tree && (pth.isEmpty() || mem.pth.regionMatches(!Prop.CASE, 0,
++          pth + '/', 0, pth.length() + 1))) throw new IOException(mem.pth);
++      final Node parent = mem.parent().mkdir();
++      parent.children.put(mem.name(), node());
++      parent.time = System.currentTimeMillis();
++    } else {
++      try(OutputStream out = target.outputStream()) {
++        out.write(node().bytes);
++      }
++    }
++    delete(prune);
++  }
++
++  @Override
++  public boolean equals(final Object obj) {
++    return this == obj || obj instanceof final MemResource mem &&
++      mem.tree == tree && pth.equals(mem.pth);
++  }
++
++  @Override
++  public int hashCode() { return Objects.hash(tree, pth); }
++}
+diff --git a/basex-core/src/main/java/org/basex/index/resource/ResourcePath.java b/basex-core/src/main/java/org/basex/index/resource/ResourcePath.java
+new file mode 100644
+index 0000000..3625b40
+--- /dev/null
++++ b/basex-core/src/main/java/org/basex/index/resource/ResourcePath.java
+@@ -0,0 +1,111 @@
++package org.basex.index.resource;
++
++import java.io.*;
++import java.util.*;
++
++import org.basex.io.*;
++import org.basex.util.*;
++import org.basex.util.list.*;
++
++/** A path in a database's binary or value resource tree. */
++public interface ResourcePath {
++  /**
++   * Creates a resource root.
++   * @param dir directory, or {@code null} for a new in-memory tree
++   * @return root
++   */
++  static ResourcePath root(final IOFile dir) {
++    return dir != null ? new DiskResource(dir, dir) : new MemResource();
++  }
++
++  /**
++   * Resolves a relative storage path.
++   * @param path path
++   * @return resource path
++   */
++  ResourcePath resolve(String path);
++
++  /** @return whether this path exists */
++  boolean exists();
++
++  /** @return whether this path is a directory */
++  boolean isDir();
++
++  /** @return readable contents of an existing file */
++  IO io();
++
++  /** @return modification time in milliseconds */
++  long timeStamp();
++
++  /** @return file size in bytes */
++  long length();
++
++  /** @return number of files at or below this path */
++  int files();
++
++  /** @return relative paths of descendant files */
++  StringList descendants();
++
++  /**
++   * Visits the immediate children of this path.
++   * @param visitor visitor
++   */
++  void children(Visitor visitor);
++
++  /** @return child entries in storage-name order, independent of filesystem traversal order */
++  default List<Entry> children() {
++    final List<Entry> entries = new ArrayList<>();
++    children((name, dir, date, size) -> entries.add(new Entry(name, dir, date, size)));
++    entries.sort(Comparator.comparing(Entry::name, Prop.CASE ? Comparator.naturalOrder() :
++      String.CASE_INSENSITIVE_ORDER));
++    return entries;
++  }
++
++  /** A child entry in a resource directory. */
++  record Entry(String name, boolean dir, long date, long size) { }
++
++  /**
++   * Opens a file for writing, creating missing directories.
++   * @return output stream
++   * @throws IOException I/O exception
++   */
++  OutputStream outputStream() throws IOException;
++
++  /**
++   * Replaces the contents of this file from an open input stream.
++   * @param input input stream
++   * @throws IOException I/O exception
++   */
++  default void write(final InputStream input) throws IOException {
++    try(OutputStream out = outputStream()) {
++      input.transferTo(out);
++    }
++  }
++
++  /**
++   * Deletes this path and its descendants.
++   * @param prune also delete emptied ancestors below the resource root
++   */
++  void delete(boolean prune);
++
++  /**
++   * Moves this path without replacing an existing target.
++   * @param target target path
++   * @param prune delete emptied ancestors of the source
++   * @throws IOException I/O exception
++   */
++  void moveTo(ResourcePath target, boolean prune) throws IOException;
++
++  /** Visitor for resource directory entries. */
++  @FunctionalInterface
++  interface Visitor {
++    /**
++     * Visits an entry.
++     * @param name storage name
++     * @param dir directory flag
++     * @param date modification time
++     * @param size size in bytes
++     */
++    void visit(String name, boolean dir, long date, long size);
++  }
++}
+diff --git a/basex-core/src/main/java/org/basex/index/resource/ResourceType.java b/basex-core/src/main/java/org/basex/index/resource/ResourceType.java
+index 0ba64d1..2ec2240 100644
+--- a/basex-core/src/main/java/org/basex/index/resource/ResourceType.java
++++ b/basex-core/src/main/java/org/basex/index/resource/ResourceType.java
+@@ -56,8 +56,8 @@ public enum ResourceType {
+     }
+ 
+     @Override
+-    public IOFile filePath(final IOFile root, final String path) {
+-      return new IOFile(root, path + IO.BASEXSUFFIX);
++    public ResourcePath filePath(final ResourcePath root, final String path) {
++      return root.resolve(path + IO.BASEXSUFFIX);
+     }
+   };
+ 
+@@ -83,8 +83,8 @@ public enum ResourceType {
+    * @param path original file path
+    * @return path
+    */
+-  public IOFile filePath(final IOFile root, final String path) {
+-    return new IOFile(root, path);
++  public ResourcePath filePath(final ResourcePath root, final String path) {
++    return root.resolve(path);
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/index/resource/Resources.java b/basex-core/src/main/java/org/basex/index/resource/Resources.java
+index 9f62a0c..6c7a74c 100644
+--- a/basex-core/src/main/java/org/basex/index/resource/Resources.java
++++ b/basex-core/src/main/java/org/basex/index/resource/Resources.java
+@@ -3,7 +3,6 @@ package org.basex.index.resource;
+ import java.io.*;
+ 
+ import org.basex.data.*;
+-import org.basex.io.*;
+ import org.basex.io.in.DataInput;
+ import org.basex.io.out.DataOutput;
+ import org.basex.util.hash.*;
+@@ -138,9 +137,9 @@ public final class Resources {
+    * @param type resource type
+    * @return file, or {@code null} if no file exists at the specified path
+    */
+-  public IOFile file(final String path, final ResourceType type) {
+-    final IOFile file = data.meta.file(path, type);
+-    return file != null && file.exists() && !file.isDir() ? file : null;
++  public ResourcePath file(final String path, final ResourceType type) {
++    final ResourcePath file = data.meta.file(path, type);
++    return file.exists() && !file.isDir() ? file : null;
+   }
+ 
+   /**
+@@ -162,11 +161,8 @@ public final class Resources {
+    * @param type resource type
+    */
+   public void delete(final String path, final ResourceType type) {
+-    final IOFile file = file(path, type);
+-    if(file != null) {
+-      file.delete();
+-      file.parent().deleteEmpty(data.meta.dir(type));
+-    }
++    final ResourcePath file = file(path, type);
++    if(file != null) file.delete(true);
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/index/thes/ThesIndex.java b/basex-core/src/main/java/org/basex/index/thes/ThesIndex.java
+index cb4a4ad..718d5e8 100644
+--- a/basex-core/src/main/java/org/basex/index/thes/ThesIndex.java
++++ b/basex-core/src/main/java/org/basex/index/thes/ThesIndex.java
+@@ -13,7 +13,6 @@ import org.basex.io.in.DataInput;
+ import org.basex.io.out.DataOutput;
+ import org.basex.io.random.*;
+ import org.basex.query.util.ft.thesaurus.*;
+-import org.basex.query.value.seq.*;
+ import org.basex.util.*;
+ import org.basex.util.ft.*;
+ import org.basex.util.hash.*;
+@@ -86,8 +85,7 @@ public final class ThesIndex implements ThesSource, Closeable {
+    */
+   public static void create(final Data data) throws IOException {
+     final MetaData meta = data.meta;
+-    final Thesaurus thesaurus = new Thesaurus(new FTOpt().assign(meta),
+-      DBNodeSeq.get(data.resources.docs(), data, true, true));
++    final Thesaurus thesaurus = new Thesaurus(data);
+ 
+     // labels are sorted by their normalized keys
+     final byte[][] keys = thesaurus.keys();
+@@ -145,6 +143,7 @@ public final class ThesIndex implements ThesSource, Closeable {
+    * Indicates if the index has the current format.
+    * @return result of check
+    */
++  @Override
+   public boolean current() {
+     return current;
+   }
+@@ -154,6 +153,7 @@ public final class ThesIndex implements ThesSource, Closeable {
+    * @param opt full-text options
+    * @return result of check
+    */
++  @Override
+   public boolean compatible(final FTOpt opt) {
+     return current && opt.cs == (casesens ? FTCase.SENSITIVE : FTCase.INSENSITIVE) &&
+         opt.is(DC) == diacritics && opt.is(ST) == stemming && opt.sd == null &&
+diff --git a/basex-core/src/main/java/org/basex/io/IO.java b/basex-core/src/main/java/org/basex/io/IO.java
+index 5c95594..951b24e 100644
+--- a/basex-core/src/main/java/org/basex/io/IO.java
++++ b/basex-core/src/main/java/org/basex/io/IO.java
+@@ -121,7 +121,7 @@ public abstract class IO {
+    * @param path path
+    * @param single assign empty string as filename if path points to a directory
+    */
+-  IO(final String path, final boolean single) {
++  protected IO(final String path, final boolean single) {
+     pth = path;
+     // last path segment, ignoring a trailing slash
+     final int l = path.length(), e = path.endsWith("/") ? l - 1 : l;
+diff --git a/basex-core/src/main/java/org/basex/io/out/SpillOutput.java b/basex-core/src/main/java/org/basex/io/out/SpillOutput.java
+index 358575b..5a1d439 100644
+--- a/basex-core/src/main/java/org/basex/io/out/SpillOutput.java
++++ b/basex-core/src/main/java/org/basex/io/out/SpillOutput.java
+@@ -53,7 +53,7 @@ public final class SpillOutput extends OutputStream {
+    */
+   public SpillOutput(final TempFiles temp, final int threshold) {
+     this.temp = temp;
+-    this.threshold = threshold;
++    this.threshold = temp != null && !temp.spill() ? -1 : threshold;
+   }
+ 
+   /**
+@@ -92,14 +92,14 @@ public final class SpillOutput extends OutputStream {
+ 
+   @Override
+   public void write(final int b) throws IOException {
+-    if(file == null && array.size() >= threshold) spill();
++    if(threshold >= 0 && file == null && array.size() >= threshold) spill();
+     if(file != null) file.write(b);
+     else array.write(b);
+   }
+ 
+   @Override
+   public void write(final byte[] b, final int off, final int len) throws IOException {
+-    if(file == null && array.size() + len > threshold) spill();
++    if(threshold >= 0 && file == null && array.size() + len > threshold) spill();
+     if(file != null) file.write(b, off, len);
+     else array.write(b, off, len);
+   }
+diff --git a/basex-core/src/main/java/org/basex/query/QueryInput.java b/basex-core/src/main/java/org/basex/query/QueryInput.java
+index 026f77f..fd1f252 100644
+--- a/basex-core/src/main/java/org/basex/query/QueryInput.java
++++ b/basex-core/src/main/java/org/basex/query/QueryInput.java
+@@ -72,11 +72,11 @@ public final class QueryInput {
+ 
+   /**
+    * Indicates if the input points to an existing database.
+-   * @param soptions static options
++   * @param context database context
+    * @return result of check
+    */
+-  public boolean dbExists(final StaticOptions soptions) {
+-    if(exists == null) exists = dbName != null && soptions.dbExists(dbName);
++  public boolean dbExists(final Context context) {
++    if(exists == null) exists = dbName != null && context.dbExists(dbName);
+     return exists;
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/query/QueryParser.java b/basex-core/src/main/java/org/basex/query/QueryParser.java
+index 708c616..9075e16 100644
+--- a/basex-core/src/main/java/org/basex/query/QueryParser.java
++++ b/basex-core/src/main/java/org/basex/query/QueryParser.java
+@@ -4962,8 +4962,8 @@ public class QueryParser extends InputParser {
+     // optional: resolve URI reference
+     final String location = string(stringLiteral());
+     // favor database with the same name; files require ADMIN permission
+-    final String db = Databases.validName(location) &&
+-        qc.context.soptions.dbExists(location) ? location : null;
++    final String db = Databases.validName(location) && qc.context.dbExists(location) ?
++        location : null;
+     if(db == null) checkExternal(location, info());
+     final IO fl = qc.resources.thesaurus(location, sc, info());
+     final byte[] rel = wsConsumeWs(RELATIONSHIP) ? stringLiteral() : EMPTY;
+diff --git a/basex-core/src/main/java/org/basex/query/QueryResources.java b/basex-core/src/main/java/org/basex/query/QueryResources.java
+index e4e661c..0fa99de 100644
+--- a/basex-core/src/main/java/org/basex/query/QueryResources.java
++++ b/basex-core/src/main/java/org/basex/query/QueryResources.java
+@@ -15,6 +15,7 @@ import org.basex.data.*;
+ import org.basex.index.resource.*;
+ import org.basex.io.*;
+ import org.basex.query.func.fn.*;
++import org.basex.query.util.*;
+ import org.basex.query.util.list.*;
+ import org.basex.query.util.pkg.*;
+ import org.basex.query.util.regex.*;
+@@ -141,7 +142,8 @@ public final class QueryResources {
+     QueryResource value = external.get(resource);
+     if(value == null) {
+       try {
+-        value = resource.getDeclaredConstructor().newInstance();
++        value = resource == TempFiles.class ? new TempFiles(this::spill) :
++          resource.getDeclaredConstructor().newInstance();
+         external.put(resource, value);
+       } catch(final Throwable ex) {
+         throw Util.notExpected(ex);
+@@ -150,6 +152,15 @@ public final class QueryResources {
+     return (R) value;
+   }
+ 
++  /** @return whether binary inputs and results may be buffered on disk */
++  private synchronized boolean spill() {
++    if(root.options().get(MainOptions.MAINMEM)) return false;
++    for(final Data data : datas) {
++      if(data.inMemory() && data.meta.database) return false;
++    }
++    return true;
++  }
++
+   /**
+    * Adds an input stream reference.
+    * @param input input stream
+@@ -265,7 +276,7 @@ public final class QueryResources {
+     final String form = options.get(CollectionOptions.FORM);
+     final boolean db = withdb && (form == null || form.equals(CollectionOptions.DATABASE));
+     if(form != null && !switch(form) {
+-      case CollectionOptions.DATABASE -> withdb && qi.dbExists(context.soptions);
++      case CollectionOptions.DATABASE -> withdb && qi.dbExists(context);
+       case CollectionOptions.DIRECTORY -> qi.io(info) instanceof final IOFile dir && dir.isDir();
+       case CollectionOptions.ARCHIVE -> qi.io(info) instanceof final IO io && io.isArchive();
+       default -> false;
+@@ -345,7 +356,7 @@ public final class QueryResources {
+       }
+ 
+       // check currently opened collections (required for tests)
+-      if(!qi.dbExists(context.soptions) && qi.io(info) instanceof final IO io) {
++      if(!qi.dbExists(context) && qi.io(info) instanceof final IO io) {
+         final String path = io.path();
+         final int cs = colls.size();
+         for(int c = 0; c < cs; c++) {
+@@ -595,7 +606,7 @@ public final class QueryResources {
+       if(withdb || mainmem) {
+         // compare input path (skipped for existing databases, which take precedence)
+         final String original = data.meta.original;
+-        if(!original.isEmpty() && !(withdb && qi.dbExists(context.soptions)) &&
++        if(!original.isEmpty() && !(withdb && qi.dbExists(context)) &&
+             qi.io(info) instanceof final IO io && original(data).eq(io) &&
+             key.equals(data.meta.docOpts)) {
+           checkTrusted(io, qi.original, qc, info);
+@@ -604,7 +615,7 @@ public final class QueryResources {
+           return data;
+         }
+         // compare database name; favor existing database instances
+-        if(IO.equals(data.meta.name, name) && (!mainmem || !qi.dbExists(context.soptions))) {
++        if(IO.equals(data.meta.name, name) && (data.meta.database || !qi.dbExists(context))) {
+           checkRead(data, qc, info);
+           docOpts.checkDbAccess(info);
+           return data;
+diff --git a/basex-core/src/main/java/org/basex/query/expr/ft/ThesAccessor.java b/basex-core/src/main/java/org/basex/query/expr/ft/ThesAccessor.java
+index 5df0918..7100093 100644
+--- a/basex-core/src/main/java/org/basex/query/expr/ft/ThesAccessor.java
++++ b/basex-core/src/main/java/org/basex/query/expr/ft/ThesAccessor.java
+@@ -8,7 +8,6 @@ import java.util.*;
+ import java.util.function.*;
+ 
+ import org.basex.data.*;
+-import org.basex.index.thes.*;
+ import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.util.*;
+@@ -141,12 +140,10 @@ public final class ThesAccessor {
+   private synchronized Source source(final FTOpt opt, final QueryContext qc) throws QueryException {
+     // database that may contain a thesaurus index
+     final Data thesData = db != null ? qc.resources.database(db, qc, false, info) : null;
+-    DiskData data = null;
+-    if(thesData instanceof final DiskData dd) {
+-      data = dd;
+-    } else if(node instanceof final DBNode dbnode && node.kind() == Kind.DOCUMENT &&
+-        dbnode.data() instanceof final DiskData dd && dd.resources.docs().size() == 1) {
+-      data = dd;
++    Data data = thesData;
++    if(data == null && node instanceof final DBNode dbnode && node.kind() == Kind.DOCUMENT) {
++      final Data database = dbnode.data();
++      if(database.meta.database && database.resources.docs().size() == 1) data = database;
+     }
+ 
+     // options for normalizing terms: unassigned options are adopted from the database
+@@ -165,7 +162,7 @@ public final class ThesAccessor {
+       try {
+         final String name = db != null ? db : data != null ? data.meta.name :
+           file != null ? file.path() : "node";
+-        final ThesIndex index = data != null && data.meta.thesindex ? data.thesIndex() : null;
++        final ThesSource index = data != null && data.meta.thesindex ? data.thesIndex() : null;
+         if(index != null && index.compatible(norm)) {
+           source = new Source(norm, index);
+           qc.evalInfo("Thesaurus \"" + name + "\": index");
+diff --git a/basex-core/src/main/java/org/basex/query/func/StandardFunc.java b/basex-core/src/main/java/org/basex/query/func/StandardFunc.java
+index 939c87b..3d5566a 100644
+--- a/basex-core/src/main/java/org/basex/query/func/StandardFunc.java
++++ b/basex-core/src/main/java/org/basex/query/func/StandardFunc.java
+@@ -501,7 +501,7 @@ public abstract class StandardFunc extends Arr {
+     if(item instanceof final DBNode node) {
+       // fragments are unnamed; named main-memory instances are databases if MAINMEM is enabled
+       final Data data = node.data();
+-      if(!data.inMemory() || !data.meta.name.isEmpty() &&
++      if(data.meta.database || !data.meta.name.isEmpty() &&
+           qc.options().get(MainOptions.MAINMEM)) return node;
+     }
+     throw DB_NODE_X.get(info, item);
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbContentType.java b/basex-core/src/main/java/org/basex/query/func/db/DbContentType.java
+index a0cba71..26d1e50 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbContentType.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbContentType.java
+@@ -5,7 +5,6 @@ import static org.basex.util.Token.*;
+ 
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.value.item.*;
+ 
+@@ -29,8 +28,7 @@ public final class DbContentType extends DbAccessFn {
+       type = ResourceType.XML;
+     } else {
+       for(final ResourceType tp : Resources.BINARIES) {
+-        final IOFile bin = data.meta.file(path, tp);
+-        if(bin != null && bin.exists() && !bin.isDir()) {
++        if(data.resources.file(path, tp) != null) {
+           type = tp;
+           pt = path;
+           break;
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbDelete.java b/basex-core/src/main/java/org/basex/query/func/db/DbDelete.java
+index 51f8205..4723ce8 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbDelete.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbDelete.java
+@@ -2,7 +2,6 @@ package org.basex.query.func.db;
+ 
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.up.*;
+ import org.basex.query.up.primitives.db.*;
+@@ -29,8 +28,7 @@ public final class DbDelete extends DbAccessFn {
+     }
+     // delete file resources
+     for(final ResourceType type : Resources.BINARIES) {
+-      final IOFile bin = data.meta.file(path, type);
+-      if(bin != null) updates.add(new DBDelete(data, bin, type, info), qc);
++      updates.add(new DBDelete(data, data.meta.file(path, type), info), qc);
+     }
+     return Empty.VALUE;
+   }
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbDir.java b/basex-core/src/main/java/org/basex/query/func/db/DbDir.java
+index cb5e79e..15bac15 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbDir.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbDir.java
+@@ -7,7 +7,6 @@ import java.util.*;
+ 
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.iter.*;
+ import org.basex.query.value.*;
+@@ -47,15 +46,10 @@ public final class DbDir extends DbList {
+       if(set.add(nm)) vb.add(elem(dir, nm, ts, data.size(pre, Data.DOC), ResourceType.XML));
+     }
+     // list file resources
+-    if(!data.inMemory()) {
+-      for(final ResourceType type : Resources.BINARIES) {
+-        final IOFile bin = data.meta.file(path, type);
+-        bin.children((fn, attrs) -> {
+-          final boolean dir = attrs.isDirectory();
+-          final String nm = dir ? fn : type.dbPath(fn);
+-          if(set.add(nm)) vb.add(elem(dir, nm, attrs.lastModifiedTime().toMillis(), attrs.size(),
+-              type));
+-        });
++    for(final ResourceType type : Resources.BINARIES) {
++      for(final ResourcePath.Entry entry : data.meta.file(path, type).children()) {
++        final String nm = entry.dir() ? entry.name() : type.dbPath(entry.name());
++        if(set.add(nm)) vb.add(elem(entry.dir(), nm, entry.date(), entry.size(), type));
+       }
+     }
+     return vb.value(this).iter();
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbDrop.java b/basex-core/src/main/java/org/basex/query/func/db/DbDrop.java
+index a61f2f3..7307f73 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbDrop.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbDrop.java
+@@ -19,7 +19,7 @@ public final class DbDrop extends DbAccessFn {
+     final String name = toName(arg(0), qc);
+ 
+     checkCreate(name, qc);
+-    if(!qc.context.soptions.dbExists(name)) throw DB_GET1_X.get(info, name);
++    if(!qc.context.dbExists(name)) throw DB_GET1_X.get(info, name);
+ 
+     qc.updates().add(new DBDrop(name, qc, info), qc);
+     return Empty.VALUE;
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbExists.java b/basex-core/src/main/java/org/basex/query/func/db/DbExists.java
+index cb118d6..8c1e841 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbExists.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbExists.java
+@@ -3,12 +3,9 @@ package org.basex.query.func.db;
+ import static org.basex.query.QueryError.*;
+ 
+ import org.basex.data.*;
+-import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.expr.*;
+ import org.basex.query.value.item.*;
+-import org.basex.util.*;
+ 
+ /**
+  * Function implementation.
+@@ -29,11 +26,7 @@ public final class DbExists extends DbAccessFn {
+       final String path = toDbPathOrNull(arg(1), qc);
+       if(path == null) return true;
+ 
+-      final Checks<ResourceType> exists = type -> {
+-        final IOFile bin = data.meta.file(path, type);
+-        return bin != null && bin.exists() && !bin.isDir();
+-      };
+-      return data.resources.doc(path) != -1 || Checks.any(Resources.BINARIES, exists);
++      return data.resources.doc(path) != -1 || data.resources.files(path) != 0;
+     } catch(final QueryException ex) {
+       if(ex.error() == DB_GET2_X) return false;
+       throw ex;
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbGetBinary.java b/basex-core/src/main/java/org/basex/query/func/db/DbGetBinary.java
+index 1dca8aa..fae0ffb 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbGetBinary.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbGetBinary.java
+@@ -23,7 +23,7 @@ public final class DbGetBinary extends DbGetValue {
+   }
+ 
+   @Override
+-  Value resource(final IOFile path, final QueryContext qc) {
++  Value resource(final IO path, final QueryContext qc) {
+     return new B64IOLazy(path, IOERR_X);
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbGetValue.java b/basex-core/src/main/java/org/basex/query/func/db/DbGetValue.java
+index a81fb42..595b1ef 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbGetValue.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbGetValue.java
+@@ -37,19 +37,17 @@ public class DbGetValue extends DbAccessFn {
+   final Value value(final ResourceType type, final QueryContext qc) throws QueryException {
+     final Data data = toData(qc);
+     final String path = toDbPathOrNull(arg(1), qc);
+-    if(data.inMemory()) throw DB_MAINMEM_X.get(info, data.meta.name);
+-
+     try {
+       if(path != null) {
+-        final IOFile bin = data.meta.file(path, type);
+-        if(!bin.exists() || bin.isDir()) throw WHICHRES_X.get(info, path);
+-        return resource(bin, qc);
++        final ResourcePath bin = data.resources.file(path, type);
++        if(bin == null) throw WHICHRES_X.get(info, path);
++        return resource(bin.io(), qc);
+       }
+ 
+       final MapBuilder mb = new MapBuilder();
+-      final IOFile bin = data.meta.dir(type);
++      final ResourcePath bin = data.meta.root(type);
+       for(final String pth : data.resources.paths("", type)) {
+-        mb.put(pth, resource(type.filePath(bin, pth), qc));
++        mb.put(pth, resource(type.filePath(bin, pth).io(), qc));
+       }
+       return mb.map();
+     } catch(final IOException ex) {
+@@ -65,7 +63,7 @@ public class DbGetValue extends DbAccessFn {
+    * @throws IOException I/O exception
+    * @throws QueryException query exception
+    */
+-  Value resource(final IOFile path, final QueryContext qc) throws IOException, QueryException {
++  Value resource(final IO path, final QueryContext qc) throws IOException, QueryException {
+     try(DataInput in = new DataInput(path)) {
+       return Stores.read(in, qc, info);
+     }
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbList.java b/basex-core/src/main/java/org/basex/query/func/db/DbList.java
+index 3ab770e..e7942c0 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbList.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbList.java
+@@ -42,8 +42,7 @@ public class DbList extends DbAccessFn {
+    * @return names of databases
+    */
+   final StringList databases(final QueryContext qc) {
+-    return perm(qc).has(Perm.READ) ? qc.context.databases.list(qc.user, Perm.READ, null) :
+-      new StringList();
++    return perm(qc).has(Perm.READ) ? qc.context.databases(qc.user) : new StringList();
+   }
+ 
+   /**
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbListDetails.java b/basex-core/src/main/java/org/basex/query/func/db/DbListDetails.java
+index 6c15635..e15198a 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbListDetails.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbListDetails.java
+@@ -7,7 +7,6 @@ import java.io.*;
+ import org.basex.core.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.iter.*;
+ import org.basex.query.value.node.*;
+@@ -30,9 +29,8 @@ public final class DbListDetails extends DbList {
+       public FNode get(final long i) {
+         final String name = dbs.get((int) i);
+         final FBuilder database = FElem.build(Q_DATABASE);
+-        final MetaData meta = new MetaData(name, qc.options(), ctx.soptions);
+         try {
+-          meta.read();
++          final MetaData meta = ctx.metaData(name, qc.options());
+           final MetaData.DiskStats stats = meta.diskStats();
+           database.attr(Q_RESOURCES, meta.ndocs + stats.binaries() + stats.values());
+           database.attr(Q_MODIFIED_DATE, DateTime.format(meta.dbTime()));
+@@ -73,7 +71,7 @@ public final class DbListDetails extends DbList {
+         } else {
+           type = i >= bs ? ResourceType.VALUE : ResourceType.BINARY;
+           pt = type == ResourceType.VALUE ? values.get((int) i - bs) : binaries.get((int) i - ds);
+-          final IOFile bin = type.filePath(data.meta.dir(type), pt);
++          final ResourcePath bin = type.filePath(data.meta.root(type), pt);
+           mdate = bin.timeStamp();
+           sz = bin.length();
+         }
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbNew.java b/basex-core/src/main/java/org/basex/query/func/db/DbNew.java
+index 16e5a7e..510a97b 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbNew.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbNew.java
+@@ -102,8 +102,8 @@ abstract class DbNew extends DbAccessFn {
+         // adopt name from document node
+         name = string(node.kind() == Kind.DOCUMENT ? node.documentURI() : node.baseURI());
+         final Data data = node.data();
+-        // adopt path if node is part of disk database. otherwise, only adopt file name
+-        final int i = data == null || data.inMemory() ? name.lastIndexOf('/') : name.indexOf('/');
++        // adopt the path of database nodes, and the file name of external documents
++        final int i = data != null && data.meta.database ? name.indexOf('/') : name.lastIndexOf('/');
+         if(i != -1) name = name.substring(i + 1);
+         if(name.isEmpty()) throw DB_PATH_X.get(info, name);
+       }
+@@ -221,8 +221,8 @@ abstract class DbNew extends DbAccessFn {
+       final QueryContext qc) throws QueryException {
+     for(final ResourceType type : Resources.BINARIES) {
+       if(type == keep) continue;
+-      final IOFile file = data.resources.file(path, type);
+-      if(file != null) qc.updates().add(new DBDelete(data, file, type, info), qc);
++      final ResourcePath file = data.resources.file(path, type);
++      if(file != null) qc.updates().add(new DBDelete(data, file, info), qc);
+     }
+   }
+ 
+@@ -238,7 +238,6 @@ abstract class DbNew extends DbAccessFn {
+    */
+   final void putFile(final Data data, final String path, final ResourceType type,
+       final Update up, final DbOptions options, final QueryContext qc) throws QueryException {
+-    if(data.inMemory()) throw DB_MAINMEM_X.get(info, data.meta.name);
+     if(path.isEmpty() || Strings.endsWith(path, '/')) throw DB_PATH_X.get(info, path);
+     final IntList docs = data.resources.docsAt(path);
+     if(!put(docs, data.resources.files(path), options)) return;
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbRename.java b/basex-core/src/main/java/org/basex/query/func/db/DbRename.java
+index bd79e1c..090ce6c 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbRename.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbRename.java
+@@ -41,11 +41,12 @@ public final class DbRename extends DbAccessFn {
+       }
+       // rename file resources
+       for(final ResourceType type : Resources.BINARIES) {
+-        final IOFile src = data.meta.file(source, type);
+-        if(src != null && src.exists()) {
+-          final IOFile trg = new IOFile(data.meta.dir(type), target);
++        final ResourcePath src = data.meta.file(source, type);
++        if(src.exists()) {
++          final ResourcePath trg = src.isDir() ? data.meta.root(type).resolve(target) :
++            data.meta.file(target, type);
+           rename(data, src, trg, qc);
+-          updates.add(new DBDelete(data, src, type, info), qc);
++          updates.add(new DBDelete(data, src, info), qc);
+         }
+       }
+     }
+@@ -60,18 +61,20 @@ public final class DbRename extends DbAccessFn {
+    * @param qc query context
+    * @throws QueryException query exception
+    */
+-  private void rename(final Data data, final IOFile src, final IOFile trg, final QueryContext qc)
+-      throws QueryException {
++  private void rename(final Data data, final ResourcePath src, final ResourcePath trg,
++      final QueryContext qc) throws QueryException {
+ 
+     if(src.isDir()) {
+       // dir → file? error
+       if(trg.exists() && !trg.isDir()) throw DB_PATH_X.get(info, src);
+       // rename children
+-      for(final IOFile f : src.children()) rename(data, f, new IOFile(trg, f.name()), qc);
++      for(final ResourcePath.Entry entry : src.children()) {
++        rename(data, src.resolve(entry.name()), trg.resolve(entry.name()), qc);
++      }
+     } else if(src.exists()) {
+       // file → dir? error
+       if(trg.isDir()) throw DB_PATH_X.get(info, src);
+-      qc.updates().add(new DBRename(data, src.path(), trg.path(), info), qc);
++      qc.updates().add(new DBRename(data, src, trg, info), qc);
+     }
+   }
+ }
+diff --git a/basex-core/src/main/java/org/basex/query/func/db/DbType.java b/basex-core/src/main/java/org/basex/query/func/db/DbType.java
+index a88b9d9..5e9d5fd 100644
+--- a/basex-core/src/main/java/org/basex/query/func/db/DbType.java
++++ b/basex-core/src/main/java/org/basex/query/func/db/DbType.java
+@@ -4,7 +4,6 @@ import static org.basex.query.QueryError.*;
+ 
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.*;
+ import org.basex.query.value.item.*;
+ 
+@@ -25,8 +24,7 @@ public final class DbType extends DbAccessFn {
+       type = ResourceType.XML;
+     } else {
+       for(final ResourceType tp : Resources.BINARIES) {
+-        final IOFile bin = data.meta.file(path, tp);
+-        if(bin != null && bin.exists() && !bin.isDir()) {
++        if(data.resources.file(path, tp) != null) {
+           type = tp;
+           break;
+         }
+diff --git a/basex-core/src/main/java/org/basex/query/func/fn/Docs.java b/basex-core/src/main/java/org/basex/query/func/fn/Docs.java
+index 6865400..b6a6790 100644
+--- a/basex-core/src/main/java/org/basex/query/func/fn/Docs.java
++++ b/basex-core/src/main/java/org/basex/query/func/fn/Docs.java
+@@ -63,7 +63,7 @@ public abstract class Docs extends DynamicFn {
+       if(item.isEmpty()) return value(cc.qc);
+       // target is a database or not a remote URL
+       queryInput = queryInput(toToken(item, arg(0)));
+-      if(queryInput == null || sc().withdb && queryInput.dbExists(cc.qc.context.soptions)) {
++      if(queryInput == null || sc().withdb && queryInput.dbExists(cc.qc.context)) {
+         return value(cc.qc);
+       }
+       try {
+diff --git a/basex-core/src/main/java/org/basex/query/up/DataUpdates.java b/basex-core/src/main/java/org/basex/query/up/DataUpdates.java
+index 60ee7da..5ee7101 100644
+--- a/basex-core/src/main/java/org/basex/query/up/DataUpdates.java
++++ b/basex-core/src/main/java/org/basex/query/up/DataUpdates.java
+@@ -247,7 +247,7 @@ final class DataUpdates {
+      * - data is a main-memory instance, retrieved via fn:doc, fn:collection or opened in context
+      */
+     final String original = data.meta.original;
+-    if(!(original.isEmpty() || Strings.startsWith(original, '~')) && data.inMemory() &&
++    if(!(original.isEmpty() || Strings.startsWith(original, '~')) && !data.meta.database &&
+         (data.meta.docOpts != null || data == qc.context.data())) {
+       if(writeback) {
+         try {
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/DBNew.java b/basex-core/src/main/java/org/basex/query/up/primitives/DBNew.java
+index 2974c0e..9f82160 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/DBNew.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/DBNew.java
+@@ -121,8 +121,7 @@ public final class DBNew {
+    */
+   private Data build(final String name, final Data target) throws IOException {
+     final boolean create = target == null;
+-    // binary and value resources, and raw files of new databases, require an on-disk instance
+-    boolean disk = false;
++    boolean stageFiles = false;
+     final List<Parser> parsers = new ArrayList<>();
+     final int is = inputs.size();
+     for(int i = 0; i < is; i++) {
+@@ -131,7 +130,7 @@ public final class DBNew {
+       final boolean xml = input.type == ResourceType.XML;
+       if(xml) parsers.add(input.node != null ? new NodeParser(input, mopts) :
+         new DirParser(input.io, mopts).target(input.path));
+-      disk |= !xml || create && (mopts.get(MainOptions.PARSER) == MainParser.RAW ||
++      stageFiles |= !xml || create && (mopts.get(MainOptions.PARSER) == MainParser.RAW ||
+           mopts.get(MainOptions.ADDRAW) == Boolean.TRUE);
+     }
+ 
+@@ -139,12 +138,13 @@ public final class DBNew {
+     final Parser parser = parsers.isEmpty() ? Parser.emptyParser(mopts) :
+       parsers.size() == 1 ? parsers.getFirst() : new MultiParser(parsers);
+     final StaticOptions sopts = qc.context.soptions;
++    final boolean memory = mopts.get(MainOptions.MAINMEM) || !create && target.inMemory();
++    final boolean disk = !memory && stageFiles;
+     final String dbName = disk ? sopts.createTempDb(name) : name;
+     // main memory mode: never write to disk
+     final Builder builder = disk ? new DiskBuilder(dbName, parser, sopts, mopts) :
+-      mopts.get(MainOptions.MAINMEM) ? new MemBuilder(name, parser) :
+-      new SpillBuilder(name, parser, sopts);
+-    if(create || !target.inMemory()) builder.binariesDir(sopts.dbPath(dbName));
++      memory ? new MemBuilder(name, parser) : new SpillBuilder(name, parser, sopts);
++    if(!create && !stageFiles) builder.binariesDir(target.meta.root(ResourceType.BINARY));
+     try {
+       return qc.pushJob(builder).build();
+     } finally {
+@@ -172,7 +172,7 @@ public final class DBNew {
+    */
+   private void writeFileResource(final Data d, final NewInput input)
+       throws IOException, QueryException {
+-    final IOFile file = d.meta.file(input.path, input.type);
++    final ResourcePath file = d.meta.file(input.path, input.type);
+     if(file.exists()) throw DB_CONFLICT5_X.get(info, input.path);
+     if(input.type == ResourceType.BINARY) {
+       try(InputStream is = input.value instanceof final Bin bin ? bin.input(info) :
+@@ -180,7 +180,7 @@ public final class DBNew {
+         file.write(is);
+       }
+     } else {
+-      try(DataOutput out = new DataOutput(file)) {
++      try(DataOutput out = new DataOutput(file.outputStream())) {
+         Stores.write(out, input.value, info);
+       }
+     }
+@@ -202,18 +202,14 @@ public final class DBNew {
+     target.insert(target.nodes(), -1, new DataClip(source));
+     // move file resources
+     for(final ResourceType type : Resources.BINARIES) {
+-      final IOFile srcDir = source.meta.dir(type), trgDir = target.meta.dir(type);
+-      if(srcDir != null && srcDir.exists()) {
+-        trgDir.md();
+-        for(final String path : srcDir.descendants()) {
+-          final IOFile srcFile = new IOFile(srcDir, path), trgFile = new IOFile(trgDir, path);
+-          // existing targets may be directories, which cannot be replaced by a move
+-          if(trgFile.exists()) {
+-            if(!replace) throw DB_CONFLICT5_X.get(info, path);
+-            trgFile.delete();
+-          }
+-          srcFile.moveTo(trgFile, false);
++      final ResourcePath srcDir = source.meta.root(type), trgDir = target.meta.root(type);
++      for(final String path : srcDir.descendants().sort(Prop.CASE)) {
++        final ResourcePath srcFile = srcDir.resolve(path), trgFile = trgDir.resolve(path);
++        if(trgFile.exists()) {
++          if(!replace) throw DB_CONFLICT5_X.get(info, path);
++          trgFile.delete(false);
+         }
++        srcFile.moveTo(trgFile, false);
+       }
+     }
+   }
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBAdd.java b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBAdd.java
+index 0e98190..cd0fa55 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBAdd.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBAdd.java
+@@ -56,9 +56,6 @@ public final class DBAdd extends DBUpdate {
+     final MainOptions mopts = dbopts.mainOptions();
+     newDocs = new DBNew(qc, mopts, info, inputs);
+     for(final NewInput input : inputs) {
+-      if(input.type != ResourceType.XML && data.inMemory()) {
+-        throw DB_MAINMEM_X.get(info, data.meta.name);
+-      }
+       paths(input.type).add(pathKey(input));
+     }
+   }
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBDelete.java b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBDelete.java
+index 30ac9d9..01e543b 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBDelete.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBDelete.java
+@@ -4,7 +4,6 @@ import java.util.*;
+ 
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.query.func.*;
+ import org.basex.query.up.primitives.*;
+ import org.basex.util.*;
+@@ -16,8 +15,8 @@ import org.basex.util.*;
+  * @author Christian Gruen
+  */
+ public final class DBDelete extends DBUpdate {
+-  /** Paths to binaries to be deleted, and their resource types. */
+-  private final HashMap<IOFile, ResourceType> paths = new HashMap<>();
++  /** Paths to resources to be deleted. */
++  private final HashSet<ResourcePath> paths = new HashSet<>();
+   /** Number of keys. */
+   private int size;
+ 
+@@ -25,27 +24,22 @@ public final class DBDelete extends DBUpdate {
+    * Constructor.
+    * @param data data
+    * @param path path to binaries
+-   * @param type resource type
+    * @param info input info (can be {@code null})
+    */
+-  public DBDelete(final Data data, final IOFile path, final ResourceType type,
+-      final InputInfo info) {
++  public DBDelete(final Data data, final ResourcePath path, final InputInfo info) {
+     super(UpdateType.DBDELETE, data, info);
+     size = path.files();
+-    paths.put(path, type);
++    paths.add(path);
+   }
+ 
+   @Override
+   public void apply() {
+-    paths.forEach((path, tp) -> {
+-      path.delete();
+-      path.parent().deleteEmpty(data.meta.dir(tp));
+-    });
++    paths.forEach(path -> path.delete(true));
+   }
+ 
+   @Override
+   public void merge(final Update update) {
+-    paths.putAll(((DBDelete) update).paths);
++    paths.addAll(((DBDelete) update).paths);
+     size += update.size();
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPut.java b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPut.java
+index 58c9ecf..381c10f 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPut.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPut.java
+@@ -8,7 +8,6 @@ import java.io.*;
+ import org.basex.core.*;
+ import org.basex.data.*;
+ import org.basex.index.resource.*;
+-import org.basex.io.*;
+ import org.basex.io.out.DataOutput;
+ import org.basex.query.*;
+ import org.basex.query.func.*;
+@@ -42,9 +41,9 @@ public final class DBPut extends DBUpdate {
+   @Override
+   public void apply() throws QueryException {
+     for(final byte[] path : paths) {
+-      final IOFile bin = data.meta.file(string(path), ResourceType.VALUE);
++      final ResourcePath bin = data.meta.file(string(path), ResourceType.VALUE);
+       if(bin.isDir()) throw DB_PATH_DIR_X.get(info, path);
+-      try(DataOutput out = new DataOutput(bin)) {
++      try(DataOutput out = new DataOutput(bin.outputStream())) {
+         Stores.write(out, paths.get(path), info);
+       } catch(final IOException ex) {
+         throw UPDBPUT_X.get(info, path).cause(ex);
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPutBinary.java b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPutBinary.java
+index 9acf04f..3ffb07a 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPutBinary.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBPutBinary.java
+@@ -41,7 +41,7 @@ public final class DBPutBinary extends DBUpdate {
+   @Override
+   public void apply() throws QueryException {
+     for(final byte[] path : paths) {
+-      final IOFile bin = data.meta.file(string(path), ResourceType.BINARY);
++      final ResourcePath bin = data.meta.file(string(path), ResourceType.BINARY);
+       if(bin.isDir()) throw DB_PATH_DIR_X.get(info, path);
+       final Object source = paths.get(path);
+       try(InputStream is = source instanceof final Bin b ? b.input(info) :
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBRename.java b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBRename.java
+index f56b7e7..f8862f4 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/db/DBRename.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/db/DBRename.java
+@@ -7,7 +7,7 @@ import java.util.*;
+ import java.util.Map.Entry;
+ 
+ import org.basex.data.*;
+-import org.basex.io.*;
++import org.basex.index.resource.*;
+ import org.basex.query.*;
+ import org.basex.query.func.*;
+ import org.basex.query.up.primitives.*;
+@@ -21,7 +21,7 @@ import org.basex.util.*;
+  */
+ public final class DBRename extends DBUpdate {
+   /** Source and target paths. */
+-  private final HashMap<String, String> map = new HashMap<>();
++  private final HashMap<ResourcePath, ResourcePath> map = new LinkedHashMap<>();
+ 
+   /**
+    * Constructor.
+@@ -30,17 +30,18 @@ public final class DBRename extends DBUpdate {
+    * @param trg target path
+    * @param info input info (can be {@code null})
+    */
+-  public DBRename(final Data data, final String src, final String trg, final InputInfo info) {
++  public DBRename(final Data data, final ResourcePath src, final ResourcePath trg,
++      final InputInfo info) {
+     super(UpdateType.DBRENAME, data, info);
+     map.put(src, trg);
+   }
+ 
+   @Override
+   public void apply() throws QueryException {
+-    for(final Entry<String, String> entry : map.entrySet()) {
+-      final IOFile src = new IOFile(entry.getKey()), trg = new IOFile(entry.getValue());
++    for(final Entry<ResourcePath, ResourcePath> entry : map.entrySet()) {
++      final ResourcePath src = entry.getKey(), trg = entry.getValue();
+       if(src.exists()) {
+-        trg.delete();
++        trg.delete(false);
+         try {
+           src.moveTo(trg, false);
+         } catch(final IOException ex) {
+@@ -52,10 +53,10 @@ public final class DBRename extends DBUpdate {
+ 
+   @Override
+   public void merge(final Update update) throws QueryException {
+-    for(final Entry<String, String> e : ((DBRename) update).map.entrySet()) {
+-      final String src = e.getKey();
++    for(final Entry<ResourcePath, ResourcePath> entry : ((DBRename) update).map.entrySet()) {
++      final ResourcePath src = entry.getKey();
+       if(map.containsKey(src)) throw UPPATHREN_X.get(info, src);
+-      map.put(src, e.getValue());
++      map.put(src, entry.getValue());
+     }
+   }
+ 
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/name/DBCreate.java b/basex-core/src/main/java/org/basex/query/up/primitives/name/DBCreate.java
+index 304780c..eb3bdcf 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/name/DBCreate.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/name/DBCreate.java
+@@ -44,6 +44,7 @@ public final class DBCreate extends NameUpdate {
+     super(UpdateType.DBCREATE, name, qc, info);
+     final DBOptions dbopts = new DBOptions(qopts, qc, info);
+     options = dbopts.indexingOptions(null);
++    options.set(MainOptions.MAINMEM, qc.options().get(MainOptions.MAINMEM));
+     newDocs = new DBNew(qc, options, info, inputs);
+   }
+ 
+@@ -59,6 +60,7 @@ public final class DBCreate extends NameUpdate {
+     try {
+       // close existing database instance; raise error if it is still pinned or locked
+       close();
++      ctx.datas.discard(name);
+ 
+       if(clip != null && !clip.data.inMemory()) {
+         // temporary database on disk: build index structures before the existing one is replaced
+@@ -94,6 +96,11 @@ public final class DBCreate extends NameUpdate {
+           }
+         }
+       }
++      if(data.inMemory()) {
++        data.meta.database = true;
++        ctx.datas.publish(data);
++        data = null;
++      }
+     } catch(final IOException ex) {
+       throw UPDBERROR_X.get(info, ex);
+     } finally {
+diff --git a/basex-core/src/main/java/org/basex/query/up/primitives/name/DBDrop.java b/basex-core/src/main/java/org/basex/query/up/primitives/name/DBDrop.java
+index 3b1b03b..82f52b7 100644
+--- a/basex-core/src/main/java/org/basex/query/up/primitives/name/DBDrop.java
++++ b/basex-core/src/main/java/org/basex/query/up/primitives/name/DBDrop.java
+@@ -28,6 +28,7 @@ public final class DBDrop extends NameUpdate {
+   @Override
+   public void apply() throws QueryException {
+     close();
++    if(qc.context.datas.discard(name)) return;
+     // check if database files can be safely removed
+     if(!DropDB.drop(name, qc.context.soptions)) throw UPDBERROR_X_X.get(info, name, operation());
+   }
+diff --git a/basex-core/src/main/java/org/basex/query/util/TempFiles.java b/basex-core/src/main/java/org/basex/query/util/TempFiles.java
+index 5db5ba0..3bd011f 100644
+--- a/basex-core/src/main/java/org/basex/query/util/TempFiles.java
++++ b/basex-core/src/main/java/org/basex/query/util/TempFiles.java
+@@ -1,6 +1,7 @@
+ package org.basex.query.util;
+ 
+ import java.util.*;
++import java.util.function.*;
+ 
+ import org.basex.io.*;
+ import org.basex.query.*;
+@@ -18,6 +19,20 @@ import org.basex.query.*;
+ public final class TempFiles implements QueryResource {
+   /** List of temporary files. */
+   private final List<IOFile> files = new ArrayList<>();
++  /** Whether query buffers may be moved to disk. */
++  private final BooleanSupplier spill;
++
++  /** Creates a registry that permits disk buffering. */
++  public TempFiles() { this(() -> true); }
++
++  /**
++   * Creates a registry with a query-specific buffering policy.
++   * @param spill whether buffers may be moved to disk
++   */
++  public TempFiles(final BooleanSupplier spill) { this.spill = spill; }
++
++  /** @return whether buffers may be moved to disk */
++  public boolean spill() { return spill.getAsBoolean(); }
+ 
+   /**
+    * Adds a temporary file to be deleted on close.
+diff --git a/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/ThesSource.java b/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/ThesSource.java
+index c466288..4455667 100644
+--- a/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/ThesSource.java
++++ b/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/ThesSource.java
+@@ -1,5 +1,7 @@
+ package org.basex.query.util.ft.thesaurus;
+ 
++import org.basex.util.ft.*;
++
+ /**
+  * Thesaurus source: concepts with labels and relationships.
+  *
+@@ -7,6 +9,16 @@ package org.basex.query.util.ft.thesaurus;
+  * @author Christian Gruen
+  */
+ public interface ThesSource {
++  /** @return whether the index has the current format */
++  default boolean current() { return true; }
++
++  /**
++   * Indicates whether the source can be used with the specified normalization options.
++   * @param opt options
++   * @return result of check
++   */
++  boolean compatible(FTOpt opt);
++
+   /**
+    * Returns the id of a label.
+    * @param key normalized label
+diff --git a/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/Thesaurus.java b/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/Thesaurus.java
+index 19992e0..4c29775 100644
+--- a/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/Thesaurus.java
++++ b/basex-core/src/main/java/org/basex/query/util/ft/thesaurus/Thesaurus.java
+@@ -4,9 +4,11 @@ import static org.basex.util.Token.*;
+ 
+ import java.util.*;
+ 
++import org.basex.data.*;
+ import org.basex.query.value.*;
+ import org.basex.query.value.item.*;
+ import org.basex.query.value.node.*;
++import org.basex.query.value.seq.*;
+ import org.basex.query.value.type.*;
+ import org.basex.util.*;
+ import org.basex.util.ft.*;
+@@ -41,6 +43,16 @@ public final class Thesaurus implements ThesSource {
+   private final int[][] conceptLabels;
+   /** Relationships of the concepts: offsets and pairs of ids. */
+   private final int[][] conceptRelations;
++  /** Normalization options. */
++  private final FTOpt options;
++
++  /**
++   * Creates a thesaurus from all documents in a database.
++   * @param data database
++   */
++  public Thesaurus(final Data data) {
++    this(new FTOpt().assign(data.meta), DBNodeSeq.get(data.resources.docs(), data, true, true));
++  }
+ 
+   /**
+    * Constructor.
+@@ -48,6 +60,7 @@ public final class Thesaurus implements ThesSource {
+    * @param roots nodes containing thesauri
+    */
+   public Thesaurus(final FTOpt opt, final Value roots) {
++    options = opt;
+     final ThesBuilder builder = new ThesBuilder(new FTLexer(opt));
+     final EntryReader entries = new EntryReader(builder);
+     final SkosReader skos = new SkosReader(builder, opt.ln);
+@@ -70,6 +83,11 @@ public final class Thesaurus implements ThesSource {
+     labelConcepts = csr(lc);
+   }
+ 
++  @Override
++  public boolean compatible(final FTOpt opt) {
++    return options.equals(opt);
++  }
++
+   /**
+    * Normalizes a term.
+    * @param term term
+diff --git a/basex-core/src/main/java/org/basex/query/value/node/DBNode.java b/basex-core/src/main/java/org/basex/query/value/node/DBNode.java
+index 9f02512..98df541 100644
+--- a/basex-core/src/main/java/org/basex/query/value/node/DBNode.java
++++ b/basex-core/src/main/java/org/basex/query/value/node/DBNode.java
+@@ -190,7 +190,7 @@ public class DBNode extends XNode {
+   public final byte[] baseURI() {
+     if(kind() == Kind.DOCUMENT) {
+       final String base = Token.string(data.text(pre, true)), name = data.meta.name;
+-      if(data.inMemory()) {
++      if(!data.meta.database) {
+         final String path = data.meta.original;
+         if(!path.isEmpty()) {
+           // file paths are converted to URIs, other absolute URIs (e.g. from fn:parse-xml) are kept
+diff --git a/basex-core/src/main/java/org/basex/util/ft/StopWords.java b/basex-core/src/main/java/org/basex/util/ft/StopWords.java
+index ed49d8d..292af0e 100644
+--- a/basex-core/src/main/java/org/basex/util/ft/StopWords.java
++++ b/basex-core/src/main/java/org/basex/util/ft/StopWords.java
+@@ -42,8 +42,12 @@ public final class StopWords {
+    */
+   private StopWords(final Data data, final String file) throws IOException {
+     if(!file.isEmpty()) read(IO.get(file), false);
+-    try(DataOutput out = new DataOutput(data.meta.dbFile(DATASWL))) {
+-      set.write(out);
++    if(data instanceof final MemData mem) {
++      mem.stopwords = this;
++    } else {
++      try(DataOutput out = new DataOutput(data.meta.dbFile(DATASWL))) {
++        set.write(out);
++      }
+     }
+     data.meta.swsource = file;
+     data.meta.dirty = true;
+@@ -100,8 +104,8 @@ public final class StopWords {
+    * @return result of check
+    */
+   private static boolean stored(final Data data, final String path) {
+-    return data != null && !data.inMemory() && path.equals(data.meta.swsource) &&
+-        data.meta.dbFile(DATASWL).exists();
++    return data != null && path.equals(data.meta.swsource) && (data instanceof final MemData mem ?
++      mem.stopwords != null : data.meta.dbFile(DATASWL).exists());
+   }
+ 
+   /**
+@@ -114,17 +118,19 @@ public final class StopWords {
+     final String path = data.meta.stopwords;
+     if(path.isEmpty()) return sw;
+ 
+-    final IOFile file = data.meta.dbFile(DATASWL);
+-    try {
+-      if(data.inMemory()) {
+-        sw.read(IO.get(path), false);
+-      } else if(file.exists()) {
++    if(data instanceof final MemData mem) {
++      if(mem.stopwords != null) {
++        for(final byte[] word : mem.stopwords.set) sw.add(word);
++      }
++    } else {
++      final IOFile file = data.meta.dbFile(DATASWL);
++      if(file.exists()) {
+         try(DataInput in = new DataInput(file)) {
+           sw.set.read(in);
++        } catch(final IOException ex) {
++          Util.debug(ex);
+         }
+       }
+-    } catch(final IOException ex) {
+-      Util.debug(ex);
+     }
+     return sw;
+   }
+diff --git a/basex-core/src/test/java/org/basex/core/CommandTest.java b/basex-core/src/test/java/org/basex/core/CommandTest.java
+index 5a2bd96..feefbda 100644
+--- a/basex-core/src/test/java/org/basex/core/CommandTest.java
++++ b/basex-core/src/test/java/org/basex/core/CommandTest.java
+@@ -82,9 +82,8 @@ public class CommandTest extends SandboxTest {
+     ok(new Set(MainOptions.MAINMEM, true));
+     ok(new Set(MainOptions.PARSER, MainOptions.MainParser.RAW));
+     ok(new CreateDB(NAME));
+-    final IOException ex = assertThrows(IOException.class,
+-        () -> session.execute(new Add(FN, FILE)));
+-    assertEquals(Text.NO_MAINMEM, ex.getMessage());
++    ok(new Add(FN, FILE));
++    ok(new BinaryGet(FN));
+     ok(new Set(MainOptions.PARSER, MainOptions.MainParser.XML));
+     ok(new Set(MainOptions.MAINMEM, false));
+   }
+diff --git a/basex-core/src/test/java/org/basex/data/MainMemParityTest.java b/basex-core/src/test/java/org/basex/data/MainMemParityTest.java
+new file mode 100644
+index 0000000..d2f50f4
+--- /dev/null
++++ b/basex-core/src/test/java/org/basex/data/MainMemParityTest.java
+@@ -0,0 +1,211 @@
++package org.basex.data;
++
++import static org.basex.query.QueryError.*;
++import static org.junit.jupiter.api.Assertions.*;
++
++import java.io.*;
++import java.nio.file.*;
++import java.util.ArrayList;
++import java.util.concurrent.*;
++
++import org.basex.*;
++import org.basex.core.*;
++import org.basex.core.cmd.*;
++import org.basex.core.parse.Commands.*;
++import org.basex.io.*;
++import org.basex.io.out.*;
++import org.basex.query.*;
++import org.basex.query.util.*;
++import org.junit.jupiter.api.*;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.*;
++import org.junit.jupiter.params.provider.*;
++
++/** Exercises the same database operations with both storage backends. */
++public final class MainMemParityTest extends SandboxTest {
++  /** Database argument. */
++  private static final String DB = "'" + NAME + "'";
++  /** Full-text input. */
++  private static final String XML = "<doc><p>Cafés and <b>café</b> menus</p>" +
++      "<p>hot menus menus</p><q>cold menus</q></doc>";
++
++  /** Reset the shared test context. */
++  @AfterEach public void cleanUp() {
++    execute(new DropDB(NAME));
++    set(MainOptions.MAINMEM, false);
++    set(MainOptions.FTINDEX, false);
++    set(MainOptions.UPDINDEX, true);
++    set(MainOptions.FTMIXED, false);
++    set(MainOptions.FTINCLUDE, "");
++    set(MainOptions.STOPWORDS, "");
++    set(MainOptions.STEMMING, false);
++    set(MainOptions.CASESENS, false);
++    set(MainOptions.THESINDEX, false);
++    set(MainOptions.WRITEBACK, false);
++  }
++
++  /** Database and node references to a thesaurus adopt the same options as its index. */
++  @ParameterizedTest @ValueSource(booleans = { false, true })
++  public void thesaurus(final boolean memory) {
++    set(MainOptions.MAINMEM, memory);
++    set(MainOptions.CASESENS, true);
++    set(MainOptions.THESINDEX, true);
++    execute(new CreateDB(NAME, "<thesaurus><entry><term>Happy</term><synonym><term>Lucky</term>" +
++        "<relationship>RT</relationship></synonym></entry></thesaurus>"));
++    for(final boolean indexed : new boolean[] { true, false }) {
++      query("db:optimize(" + DB + ", false(), { 'thesindex': " + indexed + "() })");
++      query("db:property(" + DB + ", 'thesindex')", indexed);
++      query("ft:thesaurus(db:get(" + DB + "), 'Happy')", "Lucky");
++      query("ft:thesaurus(db:get(" + DB + "), 'happy')", "");
++      query("'Lucky' contains text 'Happy' using thesaurus at " + DB, true);
++    }
++  }
++
++  /** Mixed units, ID shifts, default stopwords and query options. */
++  @ParameterizedTest @ValueSource(booleans = { false, true })
++  public void fullText(final boolean incremental) {
++    final ArrayList<String> expected = new ArrayList<>();
++    final IOFile words = new IOFile(sandbox(), "stopwords.txt");
++    for(final boolean memory : new boolean[] { false, true }) {
++      write(words, "AND");
++      set(MainOptions.MAINMEM, memory);
++      set(MainOptions.UPDINDEX, incremental);
++      set(MainOptions.FTINDEX, true);
++      set(MainOptions.FTMIXED, true);
++      set(MainOptions.FTINCLUDE, "p");
++      set(MainOptions.STEMMING, true);
++      set(MainOptions.STOPWORDS, words.path());
++      execute(new CreateDB(NAME, XML));
++      assertTrue(words.delete());
++
++      final ArrayList<String> actual = new ArrayList<>();
++      fullTextResults(actual);
++      query("replace value of node //b with 'spicy menus', rename node //q as 'p', " +
++          "insert node <p>more cafés</p> as first into /doc");
++      query("db:property(" + DB + ", 'ftindex')", incremental);
++      if(incremental) fullTextResults(actual);
++      else error("ft:tokens(" + DB + ")", DB_NOINDEX_X_X);
++      execute(new Optimize());
++      fullTextResults(actual);
++      query("delete node //p[2]");
++      execute(new Optimize());
++      fullTextResults(actual);
++      query("db:optimize(" + DB + ", false(), { 'ftindex': false() })");
++      error("ft:search(" + DB + ", 'cafe')", DB_NOINDEX_X_X);
++      query("db:optimize(" + DB + ", false(), { 'ftindex': true(), 'ftmixed': false() })");
++      fullTextResults(actual);
++      execute(new DropIndex(CmdIndex.FULLTEXT));
++      set(MainOptions.STOPWORDS, "");
++      execute(new CreateIndex(CmdIndex.FULLTEXT));
++      fullTextResults(actual);
++      if(memory) assertEquals(expected, actual);
++      else expected.addAll(actual);
++      execute(new DropDB(NAME));
++    }
++  }
++
++  /** Collects results (including positions and counts) for comparison. */
++  private static void fullTextResults(final ArrayList<String> results) {
++    for(final String expression : new String[] {
++        "ft:tokens(" + DB + ")",
++        "ft:tokens(" + DB + ", 'me')",
++        "ft:tokens(" + DB + ", 'manu', { 'fuzzy': true(), 'errors': 1 })",
++        "ft:search(" + DB + ", 'menus') ! string()",
++        "ft:search(" + DB + ", 'caf.*', { 'wildcards': true() }) ! string()",
++        "ft:search(" + DB + ", 'manu', { 'fuzzy': true(), 'errors': 1 }) ! string()",
++        "ft:mark(ft:search(" + DB + ", 'menus'))",
++        "//p[. contains text 'cafe and cafe' phrase using stemming using stop words default]",
++        "//p[. contains text 'menus' occurs at least 2 times]" }) {
++      results.add(query(expression));
++    }
++  }
++
++  /** Typed resources, same-path lookups, replacements, moves and errors. */
++  @ParameterizedTest @ValueSource(booleans = { false, true })
++  public void resources(final boolean memory) {
++    set(MainOptions.MAINMEM, memory);
++    execute(new CreateDB(NAME));
++    query("db:add(" + DB + ", (<page/>, xs:hexBinary('4142'), [1, 2]), " +
++        "('dir/same', 'dir/same', 'dir/same'))");
++    query("db:list(" + DB + ")", "dir/same\ndir/same\ndir/same");
++    query("db:list-details()[. = " + DB + "]/@resources/data()", 3);
++    query("db:type(" + DB + ", 'dir/same')", "xml");
++    query("db:dir(" + DB + ", 'dir')/@type/string()", "xml");
++    query("db:content-type(" + DB + ", 'dir/same')", "application/xml");
++    query("db:get-value(" + DB + ")?('dir/same')?2", 2);
++    query("string(db:get-binary(" + DB + ")?('dir/same'))", "QUI=");
++    error("db:add(" + DB + ", 3, 'dir/same')", DB_CONFLICT5_X);
++    query("db:put-binary(" + DB + ", xs:hexBinary('43'), 'dir/same', { 'replace': false() })");
++    assertEquals("AB", execute(new BinaryGet("dir/same")));
++    query("db:put-binary(" + DB + ", db:get-binary(" + DB + ", 'dir/same'), 'dir/same')");
++    query("db:type(" + DB + ", 'dir/same')", "binary");
++    assertEquals("AB", execute(new BinaryGet("dir/same")));
++    query("db:put-binary(" + DB + ", xs:hexBinary('43'), 'dir/same'), " +
++        "db:put-binary(" + DB + ", db:get-binary(" + DB + ", 'dir/same'), 'copy')");
++    assertEquals("C", execute(new BinaryGet("copy")));
++    query("db:delete(" + DB + ", 'copy')");
++    error("db:get-value(" + DB + ", 'dir/same')", WHICHRES_X);
++    error("db:put-binary(" + DB + ", xs:hexBinary(''), 'dir')", DB_PATH_DIR_X);
++    error("db:put-binary(" + DB + ", xs:hexBinary(''), 'dir/same/child')", UPDBPUT_X);
++    query("db:put-value(" + DB + ", (1, <value/>, { 'ok': true() }), 'dir/same')");
++    query("db:rename(" + DB + ", 'dir/same', 'one/value')");
++    query("db:get-value(" + DB + ", 'one/value')[3]?ok", true);
++    execute(new Rename("one", "two"));
++    query("db:exists(" + DB + ", 'one/value')", false);
++    query("db:property(" + DB + ", 'values')", 1);
++    query("db:property(" + DB + ", 'binaries')", 0);
++    assertTrue(execute(new List(NAME)).contains("two/value"));
++    assertTrue(execute(new Dir("two")).contains("value"));
++    execute(new Put("two/value", "<doc/>"));
++    query("db:type(" + DB + ", 'two/value')", "xml");
++    query("db:property(" + DB + ", 'values')", 0);
++    execute(new Delete("two"));
++    query("db:list(" + DB + ")", "");
++  }
++
++  /**
++   * The database directory must not even be used to stage temporary databases.
++   * @throws Exception exception
++   */
++  @Test public void noSpill() throws Exception {
++    final Path root = context.soptions.dbPath().file().toPath();
++    Files.createDirectories(root);
++    final IOFile raw = new IOFile(sandbox(), "raw.txt");
++    write(raw, "raw data");
++    final IOFile source = new IOFile(sandbox(), "source.xml");
++    write(source, XML);
++    final IOFile export = new IOFile(sandbox(), "export.dir");
++    try(WatchService watch = root.getFileSystem().newWatchService()) {
++      root.register(watch, StandardWatchEventKinds.ENTRY_CREATE);
++      set(MainOptions.MAINMEM, true);
++      set(MainOptions.UPDINDEX, true);
++      set(MainOptions.FTINDEX, true);
++      set(MainOptions.WRITEBACK, true);
++      execute(new CreateDB(NAME, source.path()));
++      try(QueryProcessor qp = new QueryProcessor(".", context);
++          SpillOutput out = new SpillOutput(qp.qc.resources.index(TempFiles.class), 1)) {
++        out.write(new byte[128]);
++        assertInstanceOf(IOContent.class, out.finish());
++      }
++      query("db:add(" + DB + ", (xs:hexBinary('61'), <doc/>, 1), ('a', 'a', 'a'))");
++      query("db:add(" + DB + ", '" + raw.path() + "', 'nested/raw', { 'parser': 'raw' })");
++      execute(new Optimize());
++      execute(new Export(export.path()));
++      assertEquals("<doc/>", new IOFile(export, "a").readString());
++      assertEquals("a", new IOFile(export, "a(2)").readString());
++      assertEquals("raw data", new IOFile(export, "nested/raw").readString());
++      assertEquals(XML, source.readString());
++      execute(new Close());
++      query("db:create(" + DB + ", (<a>term</a>, xs:hexBinary('41'), [1]), ('doc', 'bin', 'val'), " +
++          "{ 'ftindex': true() })");
++      query("ft:search(" + DB + ", 'term')/string()", "term");
++      query("db:get-binary(" + DB + ", 'bin')", "A");
++      query("db:get-value(" + DB + ", 'val')?1", 1);
++      execute(new Open(NAME));
++      execute(new Close());
++      query("db:exists(" + DB + ")", false);
++      final WatchKey events = watch.poll(100, TimeUnit.MILLISECONDS);
++      assertNull(events, () -> "Database files created: " + events.pollEvents());
++    }
++  }
++}
+diff --git a/basex-core/src/test/java/org/basex/query/func/DbModuleTest.java b/basex-core/src/test/java/org/basex/query/func/DbModuleTest.java
+index 9170175..b4dc992 100644
+--- a/basex-core/src/test/java/org/basex/query/func/DbModuleTest.java
++++ b/basex-core/src/test/java/org/basex/query/func/DbModuleTest.java
+@@ -75,9 +75,12 @@ public final class DbModuleTest extends SandboxTest {
+     execute(new DropDB(NAME));
+     set(MainOptions.MAINMEM, true);
+     execute(new CreateDB(NAME, XML));
+-    error(func.args(NAME, " xs:base64Binary('AQID')", "b.bin"), DB_MAINMEM_X);
+-    error(func.args(NAME, 123, "v"), DB_MAINMEM_X);
+-    error(func.args(NAME, XML, "r.xml", " { 'parser': 'raw' }"), UPDBERROR_X);
++    query(func.args(NAME, " xs:base64Binary('AQID')", "b.bin"));
++    query(func.args(NAME, 123, "v"));
++    query(func.args(NAME, XML, "r.xml", " { 'parser': 'raw' }"));
++    query("string(" + _DB_GET_BINARY.args(NAME, "b.bin") + ")", "AQID");
++    query(_DB_GET_VALUE.args(NAME, "v"), 123);
++    query(_DB_TYPE.args(NAME, "r.xml"), "binary");
+     assertFalse(context.soptions.dbPath(NAME).exists());
+   }
+ 

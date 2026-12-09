@@ -1,0 +1,3024 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 81d117d..923f941 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -6,6 +6,13 @@ All notable changes to SirixDB are documented in this file.
+ 
+ ### Added
+ 
++- **Dropping old revisions** — `Database.dropRevisionsBefore(String, int)` drops every revision of a
++  resource before the given one and gives their disk space back. The remaining revisions keep their
++  content, node keys and hashes; `ResourceSession.getOldestRevisionNumber()` and
++  `getFirstRevisionNumber()` report where the resource and its histories now start. It applies to Json
++  and Xml resources stored with FILE_CHANNEL or MEMORY_MAPPED, and refuses resources with indexes other
++  than path, CAS and name or with temporal aggregates. The files involved and the recoverable swap are
++  described in [Dropped revisions](docs/DISK_FORMAT.md#dropped-revisions).
+ - **Encoded sorted projection chunks** — sorted views pack byte-addressable numeric columns
+   and prefix rows into encoded chunks. The [sorted-view format](docs/DISK_FORMAT.md#encoded-sorted-views)
+   defines their inline or referenced placement. Edits split or merge local ranges; directory
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java b/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
+index 68ea065..d7adf16 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
+@@ -70,6 +70,17 @@ final class DatabaseHandle<T extends ResourceSession<? extends NodeReadOnlyTrx,
+     return this;
+   }
+ 
++  @Override
++  public Database<T> dropRevisionsBefore(final String resourceName, final int revision) {
++    database();
++    final String canonicalName = owner.localDatabase.canonicalResourceName(resourceName);
++    if (DerivedIndexMaintainer.isDerivedResourceName(canonicalName)) {
++      throw new SirixUsageException("Derived resources are internal: " + canonicalName);
++    }
++    database().dropRevisionsBefore(canonicalName, revision);
++    return this;
++  }
++
+   @Override
+   public void close() {
+     synchronized (this) {
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java b/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
+index be86c97..dd3fd17 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
+@@ -3,6 +3,7 @@ package io.sirix.access;
+ import io.sirix.utils.ToStringHelper;
+ import io.sirix.index.aggregate.DerivedIndexMaintainer;
+ import io.sirix.api.json.JsonResourceSession;
++import io.sirix.index.IndexDef;
+ import io.sirix.index.IndexType;
+ import io.sirix.settings.VersioningType;
+ import com.google.crypto.tink.InsecureSecretKeyAccess;
+@@ -11,6 +12,7 @@ import com.google.crypto.tink.TinkJsonProtoKeysetFormat;
+ import com.google.crypto.tink.streamingaead.PredefinedStreamingAeadParameters;
+ import io.sirix.access.trx.node.AbstractResourceSession;
+ import io.sirix.access.trx.node.AfterCommitState;
++import io.sirix.access.trx.node.IndexController;
+ import io.sirix.api.Database;
+ import io.sirix.api.NodeCursor;
+ import io.sirix.api.NodeReadOnlyTrx;
+@@ -40,8 +42,10 @@ import java.nio.file.Path;
+ import java.security.GeneralSecurityException;
+ import java.time.Instant;
+ import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.concurrent.atomic.AtomicLong;
+ import java.util.stream.Stream;
+ import java.util.concurrent.atomic.AtomicReference;
+@@ -103,6 +107,13 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+    */
+   private final BufferManager bufferManager;
+ 
++  /**
++   * Resources whose revisions are being dropped. Their storage is rewritten outside the database
++   * monitor, so other resources stay usable meanwhile; these resources cannot be opened or removed
++   * until the drop finishes. Guarded by the database monitor.
++   */
++  private final Set<Path> resourcesBeingDropped = new HashSet<>();
++
+   /**
+    * Constructor.
+    *
+@@ -150,6 +161,7 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+       throw new SirixUsageException("Resource could not be opened (since it was not created?) at location",
+           resourcePath.toString());
+     }
++    checkNotBeingDropped(resourcePath, canonicalName);
+ 
+     if (resourceStore.hasOpenResourceSession(resourcePath)) {
+       return resourceStore.getOpenResourceSession(resourcePath);
+@@ -164,6 +176,7 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     biMapForcePut(resourceConfig.getID(), resourceConfig.getResource().getFileName().toString());
+ 
+     ProjectionSortedRunSpill.removeOrphanedRuns(resourceConfig);
++    RevisionRetention.recover(resourcePath, resourceConfig.getDatabaseId(), resourceConfig.getID(), bufferManager);
+ 
+     // Use the global BufferManager for this resource session.
+     // Cache keys include (databaseId, resourceId) to prevent collisions.
+@@ -426,6 +439,7 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     final Path resourceFile =
+         dbConfig.getDatabaseFile().resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile()).resolve(canonicalName);
+ 
++    checkNotBeingDropped(resourceFile, canonicalName);
+     // Check that no running resource sessions are opened.
+     if (this.resourceSessions.containsAnyEntry(resourceFile)) {
+       throw new IllegalStateException("Open resource sessions found, must be closed first: " + resourceSessions);
+@@ -497,6 +511,162 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     return this;
+   }
+ 
++  /**
++   * {@inheritDoc}
++   *
++   * <p>
++   * Finding the resource, opening its storage and swapping the rewritten files in hold the database
++   * monitor. The checks of the revision, the storage and the index catalogues and the rewrite of the
++   * retained revisions run without it, so the other resources of the database stay usable. Meanwhile
++   * the resource is marked as being dropped: it cannot be opened, removed or dropped from again, and
++   * closing the database waits for the drop.
++   * </p>
++   */
++  @Override
++  public Database<T> dropRevisionsBefore(final String resourceName, final int revision) {
++    requireNonNull(resourceName);
++    if (revision < 1) {
++      throw new IllegalArgumentException("The oldest revision to keep must be at least 1, but is " + revision + ".");
++    }
++    final String canonicalName;
++    final T shared;
++    final Path resourceFile;
++    final RevisionRetention retention;
++    synchronized (this) {
++      assertNotClosed();
++      canonicalName = canonicalResourceName(resourceName);
++      if (DerivedIndexMaintainer.isDerivedResourceName(canonicalName)) {
++        throw new SirixUsageException("Derived resources are internal: " + canonicalName);
++      }
++      resourceFile =
++          dbConfig.getDatabaseFile().resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile()).resolve(canonicalName);
++      if (!Files.exists(resourceFile) || ResourceConfiguration.ResourcePaths.compareStructure(resourceFile) != 0) {
++        throw new SirixUsageException("Resource could not be found at location", resourceFile.toString());
++      }
++      checkNotBeingDropped(resourceFile, canonicalName);
++      if (resourceSessions.containsAnyEntry(resourceFile)) {
++        throw new IllegalStateException(
++            "Open resource sessions found for resource " + canonicalName + ", they must be closed first.");
++      }
++
++      // The database-owned session: it is not a user of the resource and is closed before the storage
++      // files are replaced.
++      shared = beginResourceSession(canonicalName);
++      resourceSessions.removeObject(shared.getResourcePath(), shared);
++      retention = new RevisionRetention(resourceFile);
++      resourcesBeingDropped.add(resourceFile);
++    }
++
++    boolean written = false;
++    try {
++      if (!dropApplies(shared, canonicalName, resourceFile, retention, revision)) {
++        return this;
++      }
++      retention.writeRetainedRevisions((AbstractResourceSession<?, ?>) shared, revision);
++      written = true;
++    } finally {
++      synchronized (this) {
++        try {
++          if (written) {
++            final ResourceConfiguration resourceConfig = shared.getResourceConfig();
++            shared.close();
++            retention.install(resourceConfig.getDatabaseId(), resourceConfig.getID(), revision, bufferManager);
++          } else {
++            releaseDatabaseOwnedSession(shared, resourceFile);
++          }
++        } finally {
++          resourcesBeingDropped.remove(resourceFile);
++          notifyAll();
++        }
++      }
++    }
++    return this;
++  }
++
++  /**
++   * Check whether dropping the revisions before {@code revision} applies to the resource, refusing
++   * the call for an out-of-range revision, a running write transaction or a resource the feature does
++   * not support. Runs without the database monitor while the resource is marked as being dropped.
++   *
++   * @return {@code false} if every revision before {@code revision} was already dropped
++   */
++  private boolean dropApplies(final T shared, final String canonicalName, final Path resourceFile,
++      final RevisionRetention retention, final int revision) {
++    // An out-of-range revision is refused the same way for every resource, supported or not.
++    final int mostRecentRevision = shared.getMostRecentRevisionNumber();
++    if (revision > mostRecentRevision) {
++      throw new IllegalArgumentException("The oldest revision to keep must not be bigger than the most recent revision "
++          + mostRecentRevision + ", but is " + revision + ".");
++    }
++    final StorageType storageType = shared.getResourceConfig().getStorageType();
++    if (storageType != StorageType.FILE_CHANNEL && storageType != StorageType.MEMORY_MAPPED) {
++      throw new UnsupportedOperationException("Revisions cannot be dropped from resource " + canonicalName
++          + ", it uses the " + storageType + " storage type; only FILE_CHANNEL and MEMORY_MAPPED are supported.");
++    }
++    if (Files.exists(resourceFile.resolveSibling(canonicalName + DerivedIndexMaintainer.SUFFIX))) {
++      throw new UnsupportedOperationException(
++          "Revisions cannot be dropped from resource " + canonicalName + ", it maintains temporal aggregates.");
++    }
++    if (shared.hasRunningNodeWriteTrx()) {
++      throw new IllegalStateException("A write transaction is running on resource " + canonicalName + ".");
++    }
++    if (revision <= shared.getOldestRevisionNumber()) {
++      return false;
++    }
++    // An index dropped in a later commit is still part of the revisions before it, so check the
++    // catalogue of every retained revision, not only the most recent one.
++    for (final int catalogueRevision : retention.catalogueRevisions(revision, mostRecentRevision)) {
++      final IndexController<?, ?> indexController = shared.getRtxIndexController(catalogueRevision);
++      for (final IndexDef indexDef : indexController.getIndexes().getIndexDefs()) {
++        final IndexType type = indexDef.getType();
++        if (type != IndexType.PATH && type != IndexType.CAS && type != IndexType.NAME) {
++          throw new UnsupportedOperationException(
++              "Revisions cannot be dropped from resource " + canonicalName + ", revision " + catalogueRevision
++                  + " has a " + type + " index; only path, CAS and name indexes are supported.");
++        }
++      }
++    }
++    return true;
++  }
++
++  /**
++   * Close the database-owned session a drop of revisions opened. Opening it starts maintaining
++   * temporal aggregates its catalogue declares; that stops first, as removeResource does. Must hold
++   * the database monitor.
++   */
++  private void releaseDatabaseOwnedSession(final T shared, final Path resourceFile) {
++    if (derivedMaintainer != null && ((AbstractResourceSession<?, ?>) shared).getDerivedResource() != null) {
++      derivedMaintainer.remove(resourceFile);
++    }
++    shared.close();
++  }
++
++  /**
++   * Wait until no drop of revisions rewrites a resource of this database, so closing does not release
++   * the storage a drop still reads. Must hold the database monitor; an interrupt is kept for the
++   * caller.
++   */
++  private void awaitRunningDrops() {
++    boolean interrupted = false;
++    while (!resourcesBeingDropped.isEmpty()) {
++      try {
++        wait();
++      } catch (final InterruptedException e) {
++        interrupted = true;
++      }
++    }
++    if (interrupted) {
++      Thread.currentThread().interrupt();
++    }
++  }
++
++  /** Refuse a resource whose revisions are being dropped. Must hold the database monitor. */
++  private void checkNotBeingDropped(final Path resourceFile, final String canonicalName) {
++    if (resourcesBeingDropped.contains(resourceFile)) {
++      throw new IllegalStateException("Revisions of resource " + canonicalName + " are being dropped.");
++    }
++  }
++
+   @Override
+   public synchronized String getResourceName(final long id) {
+     assertNotClosed();
+@@ -587,6 +757,10 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     if (isClosed) {
+       return;
+     }
++    awaitRunningDrops();
++    if (isClosed) {
++      return;
++    }
+ 
+     logger.trace("Close local database instance.");
+ 
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/RevisionRetention.java b/bundles/sirix-core/src/main/java/io/sirix/access/RevisionRetention.java
+new file mode 100644
+index 0000000..fbaac71
+--- /dev/null
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/RevisionRetention.java
+@@ -0,0 +1,566 @@
++package io.sirix.access;
++
++import io.sirix.access.trx.node.AbstractResourceSession;
++import io.sirix.access.trx.page.RevisionCompactor;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.cache.BufferManager;
++import io.sirix.diff.JsonDiffSidecar;
++import io.sirix.exception.SirixIOException;
++import io.sirix.io.IOStorage;
++import io.sirix.io.RevisionRecordDurability;
++import io.sirix.io.StorageType;
++import io.sirix.io.SuperblockValidator;
++import io.sirix.io.Writer;
++import io.sirix.service.json.BasicJsonDiff;
++import io.sirix.utils.OS;
++import io.sirix.utils.SirixFiles;
++import it.unimi.dsi.fastutil.ints.IntRBTreeSet;
++import it.unimi.dsi.fastutil.ints.IntSortedSet;
++import org.jspecify.annotations.Nullable;
++
++import java.io.EOFException;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.channels.FileChannel;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.AtomicMoveNotSupportedException;
++import java.nio.file.DirectoryStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Drops the oldest revisions of one resource by rewriting the revisions it keeps into new storage
++ * files and swapping them in.
++ *
++ * <p>
++ * The new files are written into a work directory inside the resource directory while the resource
++ * is still readable. They hold exactly the pages the retained revisions reach (see
++ * {@link RevisionCompactor}). The revisions file keeps one record per revision number: the record
++ * of every dropped revision is a copy of the record of the oldest retained revision, so no revision
++ * number points into pages that are gone. Afterwards the storage files are replaced, the index
++ * catalogues and change files of dropped revisions are removed, the oldest retained revision is
++ * recorded in {@link AbstractResourceSession#OLDEST_REVISION_FILE} (resource sessions read it from
++ * there), and every process-wide cache keyed by the resource's storage is invalidated.
++ * </p>
++ *
++ * <p>
++ * The swap is recoverable. Once the new files and the directory entries naming them are on disk, an
++ * install marker holding the oldest retained revision is written atomically into the work directory
++ * and the work directory is forced; that is the commit point. The files are then moved into place
++ * and the leftovers of dropped revisions removed, the affected directories are forced, and the work
++ * directory, marker included, goes last. If this is interrupted, {@link #recover} finishes the
++ * committed swap the next time a session of the resource is opened, or discards a work directory
++ * that never got a marker, in which case the original files were never touched.
++ * </p>
++ *
++ * <p>
++ * The caller keeps every other session of the resource from opening while it runs, holds the
++ * database monitor for {@link #install}, and guarantees that no resource session of the resource is
++ * open while the files are swapped. {@link #writeRetainedRevisions} only reads through the session
++ * it is given and writes into the work directory, so it may run without the monitor.
++ * </p>
++ */
++final class RevisionRetention {
++
++  /** Name of the work directory inside the resource directory. */
++  static final String WORK_DIRECTORY = ".revision-retention";
++
++  /** Name of the install marker in the work directory; it holds the oldest retained revision. */
++  private static final String INSTALL_MARKER = "install";
++
++  /** Name the install marker is written under before it is atomically renamed into place. */
++  private static final String INSTALL_MARKER_PENDING = "install.pending";
++
++  private static final Pattern INDEX_CATALOGUE = Pattern.compile("(\\d+)\\.xml");
++
++  private static final Pattern CHANGE_FILE = Pattern.compile("diffFromRev(\\d+)toRev(\\d+)\\.json.*");
++
++  private final Path resource;
++
++  private final Path work;
++
++  /**
++   * Constructor.
++   *
++   * @param resource the resource directory
++   */
++  RevisionRetention(final Path resource) {
++    this.resource = requireNonNull(resource);
++    this.work = resource.resolve(WORK_DIRECTORY);
++  }
++
++  /**
++   * Write the revisions {@code oldestRetainedRevision} up to the most recent revision of the
++   * session's resource into new storage files in the work directory. On failure the work directory is
++   * removed and the resource is left untouched.
++   *
++   * @param session an open resource session of the resource
++   * @param oldestRetainedRevision the oldest revision to keep
++   */
++  void writeRetainedRevisions(final AbstractResourceSession<?, ?> session, final int oldestRetainedRevision) {
++    final int mostRecentRevision = session.getMostRecentRevisionNumber();
++    try {
++      removeWorkDirectory();
++      Files.createDirectories(work.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()));
++      stageChangesOfOldestRetained(session, oldestRetainedRevision);
++
++      final ResourceConfiguration targetConfig = ResourceConfiguration.deserialize(resource);
++      targetConfig.resourcePath = work;
++
++      final IOStorage storage = StorageType.getStorage(targetConfig);
++      try (final Writer writer = storage.createWriter();
++          final RevisionCompactor compactor =
++              new RevisionCompactor(session, oldestRetainedRevision, writer, targetConfig)) {
++        compactor.compact();
++      } finally {
++        storage.close();
++        forgetStorage(work);
++      }
++
++      completeStorageFiles(oldestRetainedRevision, mostRecentRevision);
++    } catch (final IOException e) {
++      throw withWorkDirectoryRemoved(new SirixIOException(e));
++    } catch (final RuntimeException e) {
++      throw withWorkDirectoryRemoved(e);
++    } catch (final Error e) {
++      throw withWorkDirectoryRemoved(e);
++    }
++  }
++
++  /**
++   * Remove the work directory after a failed rewrite. A failure to remove it is attached to the
++   * rewrite's failure; a stale work directory is removed by the next attempt.
++   *
++   * @param failure the failure of the rewrite
++   * @return {@code failure}
++   */
++  private <T extends Throwable> T withWorkDirectoryRemoved(final T failure) {
++    try {
++      removeWorkDirectory();
++    } catch (final RuntimeException cleanupFailure) {
++      failure.addSuppressed(cleanupFailure);
++    }
++    return failure;
++  }
++
++  /**
++   * The update operations of a JSON revision are read from its change file, which describes the step
++   * from the revision before it, or recomputed from that previous revision when the file is missing
++   * (bulk inserts write none) or unreadable. The oldest retained revision's predecessor is about to
++   * be dropped, so if its change file is missing or unreadable, write one now, while the predecessor
++   * still exists, into the work directory; {@link #finishInstall} moves it into place after the
++   * commit point.
++   */
++  private void stageChangesOfOldestRetained(final AbstractResourceSession<?, ?> session,
++      final int oldestRetainedRevision) throws IOException {
++    if (!(session instanceof final JsonResourceSession jsonSession) || oldestRetainedRevision < 1) {
++      return;
++    }
++    final ResourceConfiguration config = session.getResourceConfig();
++    final Path changesPath = ResourceConfiguration.ResourcePaths.UPDATE_OPERATIONS.getPath();
++    final String changeFileName =
++        "diffFromRev" + (oldestRetainedRevision - 1) + "toRev" + oldestRetainedRevision + ".json";
++    try {
++      JsonDiffSidecar.read(resource.resolve(changesPath).resolve(changeFileName), config.getName(),
++          oldestRetainedRevision - 1, oldestRetainedRevision, config.areDeweyIDsStored);
++      return;
++    } catch (final IOException | RuntimeException missingOrUnreadable) {
++      // Written below from the two revisions, exactly as a read would recompute it.
++    }
++    final String databaseName = resource.getParent().getParent().getFileName().toString();
++    final String sidecar = new BasicJsonDiff(databaseName).generateSidecar(jsonSession, oldestRetainedRevision - 1,
++        oldestRetainedRevision);
++    final Path stagedChanges = work.resolve(changesPath);
++    Files.createDirectories(stagedChanges);
++    final Path stagedChangeFile = stagedChanges.resolve(changeFileName);
++    Files.writeString(stagedChangeFile, sidecar, StandardCharsets.UTF_8);
++    forceFile(stagedChangeFile);
++  }
++
++  /** Move the change files staged in the work directory into the resource's change-file directory. */
++  private void installStagedChanges() throws IOException {
++    final Path changesPath = ResourceConfiguration.ResourcePaths.UPDATE_OPERATIONS.getPath();
++    final Path stagedChanges = work.resolve(changesPath);
++    if (!Files.isDirectory(stagedChanges)) {
++      return;
++    }
++    final Path changes = resource.resolve(changesPath);
++    Files.createDirectories(changes);
++    try (final DirectoryStream<Path> files = Files.newDirectoryStream(stagedChanges)) {
++      for (final Path file : files) {
++        move(file, changes.resolve(file.getFileName().toString()));
++      }
++    }
++  }
++
++  /**
++   * Fill the revision records of the dropped revisions and trim both files to the bytes the retained
++   * revisions need (writers preallocate ahead of the data they write).
++   */
++  private void completeStorageFiles(final int oldestRetainedRevision, final int mostRecentRevision) throws IOException {
++    final Path dataDirectory = work.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final long revisionRootOffset;
++    try (final FileChannel revisions = FileChannel.open(dataDirectory.resolve(IOStorage.REVISIONS_FILENAME),
++        StandardOpenOption.READ, StandardOpenOption.WRITE)) {
++      final ByteBuffer record =
++          ByteBuffer.allocate(IOStorage.REVISIONS_FILE_RECORD_SIZE).order(ByteOrder.LITTLE_ENDIAN);
++      readFully(revisions, record, IOStorage.revisionsFileOffset(oldestRetainedRevision));
++      for (int revision = 0; revision < oldestRetainedRevision; revision++) {
++        record.rewind();
++        writeFully(revisions, record, IOStorage.revisionsFileOffset(revision));
++      }
++
++      record.clear();
++      readFully(revisions, record, IOStorage.revisionsFileOffset(mostRecentRevision));
++      revisionRootOffset = record.getLong(0);
++
++      final long revisionsEnd = IOStorage.revisionsFileOffset(mostRecentRevision + 1);
++      if (revisions.size() > revisionsEnd) {
++        revisions.truncate(revisionsEnd);
++      }
++      revisions.force(true);
++    }
++
++    try (final FileChannel data = FileChannel.open(dataDirectory.resolve(IOStorage.FILENAME), StandardOpenOption.READ,
++        StandardOpenOption.WRITE)) {
++      final ByteBuffer length = ByteBuffer.allocate(IOStorage.OTHER_BEACON).order(ByteOrder.LITTLE_ENDIAN);
++      readFully(data, length, revisionRootOffset);
++      final int revisionRootLength = length.getInt(0);
++      if (revisionRootLength <= 0) {
++        throw new SirixIOException("Invalid length " + revisionRootLength + " of the most recent revision root page");
++      }
++      final long dataEnd = revisionRootOffset + IOStorage.OTHER_BEACON + revisionRootLength;
++      if (data.size() > dataEnd) {
++        data.truncate(dataEnd);
++      }
++      data.force(true);
++    }
++  }
++
++  /**
++   * Replace the storage files of the resource with the ones written by
++   * {@link #writeRetainedRevisions(AbstractResourceSession, int)}, then drop the index catalogues and
++   * change files of the dropped revisions. Every resource session of the resource must be closed.
++   *
++   * @param databaseId the database ID
++   * @param resourceId the resource ID
++   * @param oldestRetainedRevision the oldest retained revision
++   * @param bufferManager the global buffer manager, or {@code null}
++   */
++  void install(final long databaseId, final long resourceId, final int oldestRetainedRevision,
++      final @Nullable BufferManager bufferManager) {
++    try {
++      commit(oldestRetainedRevision);
++    } catch (final IOException e) {
++      throw new SirixIOException(e);
++    }
++    finishInstall(databaseId, resourceId, oldestRetainedRevision, bufferManager);
++  }
++
++  /**
++   * Finish a drop of revisions that was interrupted, or discard one that never reached its commit
++   * point. Called before a session of the resource opens its storage; does nothing if the resource
++   * has no work directory.
++   *
++   * @param resource the resource directory
++   * @param databaseId the database ID
++   * @param resourceId the resource ID
++   * @param bufferManager the global buffer manager, or {@code null}
++   */
++  static void recover(final Path resource, final long databaseId, final long resourceId,
++      final @Nullable BufferManager bufferManager) {
++    final Path work = resource.resolve(WORK_DIRECTORY);
++    if (!Files.isDirectory(work)) {
++      return;
++    }
++    final RevisionRetention retention = new RevisionRetention(resource);
++    final Path marker = work.resolve(INSTALL_MARKER);
++    if (!Files.exists(marker)) {
++      retention.removeWorkDirectory();
++      return;
++    }
++    final int oldestRetainedRevision;
++    try {
++      oldestRetainedRevision = Integer.parseInt(Files.readString(marker).trim());
++    } catch (final IOException | NumberFormatException e) {
++      throw new SirixIOException("Unreadable install marker " + marker + " of an interrupted drop of revisions", e);
++    }
++    retention.finishInstall(databaseId, resourceId, oldestRetainedRevision, bufferManager);
++  }
++
++  /**
++   * Write the install marker durably and atomically: from here on the drop is finished, never undone.
++   */
++  private void commit(final int oldestRetainedRevision) throws IOException {
++    // The files the marker vouches for must be reachable after a crash, not only their contents.
++    forceDirectory(work.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()));
++    forceDirectory(work.resolve(ResourceConfiguration.ResourcePaths.UPDATE_OPERATIONS.getPath()));
++    forceDirectory(work);
++    forceDirectory(resource);
++    final Path pending = work.resolve(INSTALL_MARKER_PENDING);
++    try (final FileChannel channel = FileChannel.open(pending, StandardOpenOption.CREATE,
++        StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
++      writeFully(channel, ByteBuffer.wrap(Integer.toString(oldestRetainedRevision).getBytes(StandardCharsets.US_ASCII)),
++          0);
++      channel.force(true);
++    }
++    move(pending, work.resolve(INSTALL_MARKER));
++    forceDirectory(work);
++  }
++
++  /**
++   * Move the new storage files into place and remove what dropped revisions left behind. Every step
++   * can run again after an interruption: a file already moved is skipped, and the work directory with
++   * the marker is removed last.
++   */
++  private void finishInstall(final long databaseId, final long resourceId, final int oldestRetainedRevision,
++      final @Nullable BufferManager bufferManager) {
++    final Path dataDirectory = resource.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final Path workDataDirectory = work.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    invalidateCaches(databaseId, resourceId, bufferManager);
++    try {
++      // The revisions file goes first: until the data file follows, its records point into pages a
++      // reader cannot find, and a reader of the old data file never consults it on its own.
++      moveIfPresent(workDataDirectory.resolve(IOStorage.REVISIONS_FILENAME),
++          dataDirectory.resolve(IOStorage.REVISIONS_FILENAME));
++      moveIfPresent(workDataDirectory.resolve(IOStorage.FILENAME), dataDirectory.resolve(IOStorage.FILENAME));
++      installStagedChanges();
++      retainIndexCatalogues(oldestRetainedRevision);
++      removeChangeFiles(oldestRetainedRevision);
++      writeOldestRevision(oldestRetainedRevision);
++      // Removing the marker ends recovery, so every rename and removal above must be on disk first.
++      forceDirectory(resource);
++      forceDirectory(dataDirectory);
++      forceDirectory(resource.resolve(ResourceConfiguration.ResourcePaths.UPDATE_OPERATIONS.getPath()));
++      forceDirectory(resource.resolve(ResourceConfiguration.ResourcePaths.INDEXES.getPath()));
++      removeWorkDirectory();
++      forceDirectory(resource);
++    } catch (final IOException e) {
++      throw new SirixIOException(e);
++    } finally {
++      invalidateCaches(databaseId, resourceId, bufferManager);
++    }
++  }
++
++  /**
++   * The revisions whose index catalogue is in effect somewhere in {@code [oldestRetainedRevision,
++   * mostRecentRevision]}: the oldest retained revision itself and every later revision that wrote its
++   * own catalogue file. Every retained revision's indexes are the indexes of one of these.
++   *
++   * @param oldestRetainedRevision the oldest revision to keep
++   * @param mostRecentRevision the most recent revision
++   * @return the revisions, ascending
++   */
++  int[] catalogueRevisions(final int oldestRetainedRevision, final int mostRecentRevision) {
++    final Path indexes = resource.resolve(ResourceConfiguration.ResourcePaths.INDEXES.getPath());
++    final IntSortedSet revisions = new IntRBTreeSet();
++    revisions.add(oldestRetainedRevision);
++    if (Files.isDirectory(indexes)) {
++      try (final DirectoryStream<Path> files = Files.newDirectoryStream(indexes)) {
++        for (final Path file : files) {
++          final long revision = revisionOf(INDEX_CATALOGUE.matcher(file.getFileName().toString()));
++          if (revision > oldestRetainedRevision && revision <= mostRecentRevision) {
++            revisions.add((int) revision);
++          }
++        }
++      } catch (final IOException e) {
++        throw new SirixIOException(e);
++      }
++    }
++    return revisions.toIntArray();
++  }
++
++  /**
++   * The catalogue of a revision is the newest {@code <revision>.xml} at or below it. Make the oldest
++   * retained revision's catalogue its own file, then delete the files of dropped revisions.
++   */
++  private void retainIndexCatalogues(final int oldestRetainedRevision) throws IOException {
++    final Path indexes = resource.resolve(ResourceConfiguration.ResourcePaths.INDEXES.getPath());
++    if (!Files.isDirectory(indexes)) {
++      return;
++    }
++    final Path oldestCatalogue = indexes.resolve(oldestRetainedRevision + ".xml");
++    if (!Files.exists(oldestCatalogue)) {
++      Path newestDropped = null;
++      long newestDroppedRevision = -1;
++      try (final DirectoryStream<Path> files = Files.newDirectoryStream(indexes)) {
++        for (final Path file : files) {
++          final long revision = revisionOf(INDEX_CATALOGUE.matcher(file.getFileName().toString()));
++          if (revision >= 0 && revision < oldestRetainedRevision && revision > newestDroppedRevision) {
++            newestDroppedRevision = revision;
++            newestDropped = file;
++          }
++        }
++      }
++      if (newestDropped != null) {
++        move(newestDropped, oldestCatalogue);
++      }
++    }
++    try (final DirectoryStream<Path> files = Files.newDirectoryStream(indexes)) {
++      for (final Path file : files) {
++        final long revision = revisionOf(INDEX_CATALOGUE.matcher(file.getFileName().toString()));
++        if (revision >= 0 && revision < oldestRetainedRevision) {
++          Files.deleteIfExists(file);
++        }
++      }
++    }
++  }
++
++  /**
++   * Delete the change files of dropped revisions. The file leading into the oldest retained revision
++   * stays: it holds that revision's own update operations.
++   */
++  private void removeChangeFiles(final int oldestRetainedRevision) throws IOException {
++    final Path changes = resource.resolve(ResourceConfiguration.ResourcePaths.UPDATE_OPERATIONS.getPath());
++    if (!Files.isDirectory(changes)) {
++      return;
++    }
++    try (final DirectoryStream<Path> files = Files.newDirectoryStream(changes)) {
++      for (final Path file : files) {
++        final long toRevision = revisionOf(CHANGE_FILE.matcher(file.getFileName().toString()), 2);
++        if (toRevision >= 0 && toRevision < oldestRetainedRevision) {
++          Files.deleteIfExists(file);
++        }
++      }
++    }
++  }
++
++  private static long revisionOf(final Matcher matcher) {
++    return revisionOf(matcher, 1);
++  }
++
++  private static long revisionOf(final Matcher matcher, final int group) {
++    if (!matcher.matches()) {
++      return -1;
++    }
++    try {
++      return Long.parseLong(matcher.group(group));
++    } catch (final NumberFormatException e) {
++      return -1;
++    }
++  }
++
++  private void invalidateCaches(final long databaseId, final long resourceId,
++      final @Nullable BufferManager bufferManager) {
++    if (bufferManager != null) {
++      bufferManager.clearCachesForResource(databaseId, resourceId);
++    }
++    AbstractResourceSession.invalidateRevisionInfoCache(databaseId, resourceId);
++    SuperblockValidator.invalidateUnder(resource);
++    forgetStorage(resource);
++    forgetStorage(work);
++  }
++
++  /** Forget the process-wide revision metadata kept for the storage files below a resource path. */
++  private static void forgetStorage(final Path resourcePath) {
++    final Path dataDirectory = resourcePath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final Path dataFile = dataDirectory.resolve(IOStorage.FILENAME);
++    final var cache = StorageType.CACHE_REPOSITORY.remove(dataFile);
++    if (cache != null) {
++      cache.synchronous().invalidateAll();
++    }
++    StorageType.REVISION_INDEX_REPOSITORY.remove(dataFile);
++    RevisionRecordDurability.invalidateFor(dataDirectory.resolve(IOStorage.REVISIONS_FILENAME));
++  }
++
++  /**
++   * Record the oldest retained revision in {@link AbstractResourceSession#OLDEST_REVISION_FILE},
++   * which resource sessions read it from. Written durably under a temporary name in the work
++   * directory and atomically renamed into the resource directory, so a reader finds the old value or
++   * the new one.
++   */
++  private void writeOldestRevision(final int oldestRetainedRevision) throws IOException {
++    final Path pending = work.resolve(AbstractResourceSession.OLDEST_REVISION_FILE + ".pending");
++    try (final FileChannel channel = FileChannel.open(pending, StandardOpenOption.CREATE,
++        StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
++      writeFully(channel, ByteBuffer.wrap(Integer.toString(oldestRetainedRevision).getBytes(StandardCharsets.US_ASCII)),
++          0);
++      channel.force(true);
++    }
++    move(pending, resource.resolve(AbstractResourceSession.OLDEST_REVISION_FILE));
++  }
++
++  private void removeWorkDirectory() {
++    if (Files.exists(work)) {
++      SirixFiles.recursiveRemove(work);
++    }
++  }
++
++  private static void moveIfPresent(final Path source, final Path target) throws IOException {
++    if (Files.exists(source)) {
++      move(source, target);
++    }
++  }
++
++  private static void move(final Path source, final Path target) throws IOException {
++    try {
++      Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++    } catch (final AtomicMoveNotSupportedException e) {
++      Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
++    }
++  }
++
++  private static void forceFile(final Path file) throws IOException {
++    try (final FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
++      channel.force(true);
++    }
++  }
++
++  /**
++   * Force the entries of a directory (files created, renamed or removed in it) to the device. Windows
++   * cannot open a directory as a channel and offers no such step, so it is skipped there.
++   */
++  private static void forceDirectory(final Path directory) throws IOException {
++    if (OS.isWindows() || !Files.isDirectory(directory)) {
++      return;
++    }
++    try (final FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
++      channel.force(true);
++    }
++  }
++
++  /**
++   * Fill {@code buffer} from {@code position} on and flip it. A read that makes no progress while
++   * bytes remain is an I/O failure, as in {@code FileChannelWriter}, rather than a reason to spin.
++   */
++  private static void readFully(final FileChannel channel, final ByteBuffer buffer, final long position)
++      throws IOException {
++    long offset = position;
++    while (buffer.hasRemaining()) {
++      final int read = channel.read(buffer, offset);
++      if (read < 0) {
++        throw new EOFException("Unexpected end of " + channel + " at offset " + offset);
++      }
++      if (read == 0) {
++        throw new IOException("Positional read made no progress at offset " + offset + " with " + buffer.remaining()
++            + " bytes remaining");
++      }
++      offset += read;
++    }
++    buffer.flip();
++  }
++
++  /**
++   * Write all of {@code buffer} from {@code position} on, failing rather than spinning on a write of
++   * nothing.
++   */
++  private static void writeFully(final FileChannel channel, final ByteBuffer buffer, final long position)
++      throws IOException {
++    long offset = position;
++    while (buffer.hasRemaining()) {
++      final int written = channel.write(buffer, offset);
++      if (written <= 0) {
++        throw new IOException("Positional write made no progress at offset " + offset + " with " + buffer.remaining()
++            + " bytes remaining");
++      }
++      offset += written;
++    }
++  }
++}
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractNodeTrxImpl.java b/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractNodeTrxImpl.java
+index 3b31d56..f2442a7 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractNodeTrxImpl.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractNodeTrxImpl.java
+@@ -1359,8 +1359,9 @@ public abstract class AbstractNodeTrxImpl<R extends NodeReadOnlyTrx & NodeCursor
+   public W truncateTo(final int revision) {
+     nodeReadOnlyTrx.assertNotClosed();
+     final int currentRevision = getRevisionNumber();
+-    checkArgument(revision >= 0 && revision < currentRevision, "revision %s must be in [0, current revision %s).",
+-        revision, currentRevision);
++    final int oldestRevision = resourceSession.getOldestRevisionNumber();
++    checkArgument(revision >= oldestRevision && revision < currentRevision,
++        "revision %s must be in [oldest revision %s, current revision %s).", revision, oldestRevision, currentRevision);
+ 
+     indexController.notifyTransactionAbort();
+     storageEngineWriter.truncateTo(revision);
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractResourceSession.java b/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractResourceSession.java
+index f1a8c17..a3e30a2 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractResourceSession.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/trx/node/AbstractResourceSession.java
+@@ -28,6 +28,7 @@ import io.sirix.api.ResourceSession;
+ import io.sirix.api.RevisionInfo;
+ import io.sirix.api.StorageEngineReader;
+ import io.sirix.api.StorageEngineWriter;
++import io.sirix.axis.temporal.RecordRevisionsLookup;
+ import io.sirix.api.json.JsonNodeTrx;
+ import io.sirix.api.xml.XmlNodeTrx;
+ import io.sirix.cache.BufferManager;
+@@ -61,6 +62,7 @@ import org.slf4j.LoggerFactory;
+ import java.io.FileInputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.time.Duration;
+@@ -167,6 +169,18 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+    */
+   final AtomicReference<UberPage> lastCommittedUberPage;
+ 
++  /**
++   * Name of the file in a resource directory that holds the oldest revision the resource still holds,
++   * written when older revisions are dropped. A resource without it holds every revision.
++   */
++  public static final String OLDEST_REVISION_FILE = "oldest-revision";
++
++  /**
++   * The oldest revision the resource still holds; every older revision was dropped. Fixed for the
++   * lifetime of the session, since revisions are only dropped while no session is open.
++   */
++  private final int oldestRevision;
++
+   /**
+    * Remember all running node transactions (both read and write).
+    */
+@@ -385,6 +399,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     this.writeLock = requireNonNull(writeLock);
+ 
+     lastCommittedUberPage = new AtomicReference<>(uberPage);
++    oldestRevision = oldestRetainedRevision(resourceConfig.getResource(), uberPage.getRevisionNumber());
+     revisionListeners = new CopyOnWriteArrayList<>();
+     this.user = user;
+     sharedSession = null;
+@@ -425,6 +440,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     writeLock = sharedSession.writeLock;
+     commitLock = sharedSession.commitLock;
+     lastCommittedUberPage = sharedSession.lastCommittedUberPage;
++    oldestRevision = sharedSession.oldestRevision;
+     revisionListeners = sharedSession.revisionListeners;
+     pendingRevisionRoot = sharedSession.pendingRevisionRoot;
+     knownIndexCatalogueRevisions = sharedSession.knownIndexCatalogueRevisions;
+@@ -923,7 +939,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     if (newest < 1) {
+       return EMPTY_LONG_ARRAY;
+     }
+-    return historyTimestampsNewestFirst(newest, 1);
++    return historyTimestampsNewestFirst(newest, getFirstRevisionNumber());
+   }
+ 
+   @Override
+@@ -981,10 +997,12 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     if (newest < 1) {
+       return List.of();
+     }
+-    // The most recent `revisions` revisions, clamped to the first user revision (1); revision 0
+-    // is the empty bootstrap and is never reported.
+-    final int oldest = revisions >= newest
+-        ? 1
++    // The most recent `revisions` revisions, clamped to the first user revision (1) or, after
++    // older revisions were dropped, to the oldest revision left; revision 0 is the empty
++    // bootstrap and is never reported.
++    final int first = getFirstRevisionNumber();
++    final int oldest = revisions > newest - first
++        ? first
+         : newest - revisions + 1;
+     return buildHistory(newest, oldest);
+   }
+@@ -1063,10 +1081,12 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     try (final StorageEngineReader reader = createStorageEngineReader(newest)) {
+       final DataRecord record = reader.getRecord(nodeKey, IndexType.RECORD_TO_REVISIONS, 0);
+       if (record instanceof RevisionReferencesNode revisionReferences) {
+-        final int[] revisions = revisionReferences.getRevisions();
+-        if (revisions != null && revisions.length > 0) {
+-          // Defensive copy — the array on the node is the live, read-only index entry.
+-          return revisions.clone();
++        final int[] revisions = RecordRevisionsLookup.remainingRevisions(revisionReferences, this, nodeKey);
++        if (revisions != null) {
++          // Defensive copy of the live, read-only index entry; a mapped array is already a new one.
++          return revisions == revisionReferences.getRevisions()
++              ? revisions.clone()
++              : revisions;
+         }
+       }
+       return EMPTY_INT_ARRAY;
+@@ -1087,7 +1107,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     } else {
+       // No node-history index — scan every user revision, still via the lightweight reader path.
+       final int newest = getMostRecentRevisionNumber();
+-      for (int revision = 1; revision <= newest; revision++) {
++      for (int revision = getFirstRevisionNumber(); revision <= newest; revision++) {
+         visitRecord(nodeKey, revision, visitor);
+       }
+     }
+@@ -1132,7 +1152,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     } else {
+       // No node-history index — value-change boundaries are unknown, so report each existing
+       // revision as its own single-revision run (still via the lightweight reader path).
+-      for (int revision = 1; revision <= maxRevision; revision++) {
++      for (int revision = getFirstRevisionNumber(); revision <= maxRevision; revision++) {
+         visitRun(nodeKey, revision, revision, visitor);
+       }
+     }
+@@ -1462,6 +1482,50 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+       throw new IllegalArgumentException(
+           "Revision must not be bigger than " + Long.toString(getMostRecentRevisionNumber()) + "!");
+     }
++    if (revision < oldestRevision) {
++      throw new IllegalArgumentException(
++          "Revision " + revision + " has been dropped; the oldest revision is " + oldestRevision + "!");
++    }
++  }
++
++  @Override
++  public int getOldestRevisionNumber() {
++    assertNotClosed();
++    return oldestRevision;
++  }
++
++  /**
++   * Read the oldest revision a resource holds from {@link #OLDEST_REVISION_FILE} in its directory. A
++   * drop of revisions writes that file before it finishes (a drop interrupted after its commit point
++   * is finished before any session opens), so a resource without the file never had revisions dropped
++   * and holds every revision from the bootstrap revision {@code 0} on.
++   *
++   * @param resource the resource directory, or {@code null} for a configuration not bound to one (it
++   *        has no revisions that could have been dropped)
++   * @param mostRecentRevision the most recent revision
++   * @return the oldest revision the resource holds
++   * @throws SirixIOException if the file cannot be read or names a revision the resource does not
++   *         have
++   */
++  private static int oldestRetainedRevision(final @Nullable Path resource, final int mostRecentRevision) {
++    if (resource == null) {
++      return 0;
++    }
++    final Path file = resource.resolve(OLDEST_REVISION_FILE);
++    if (!Files.exists(file)) {
++      return 0;
++    }
++    final int oldest;
++    try {
++      oldest = Integer.parseInt(Files.readString(file, StandardCharsets.US_ASCII).trim());
++    } catch (final IOException | NumberFormatException e) {
++      throw new SirixIOException("Unreadable oldest revision file " + file, e);
++    }
++    if (oldest < 0 || oldest > mostRecentRevision) {
++      throw new SirixIOException(
++          "The oldest revision " + oldest + " in " + file + " is not in [0, " + mostRecentRevision + "]");
++    }
++    return oldest;
+   }
+ 
+   @Override
+@@ -1846,14 +1910,14 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+     requireNonNull(pointInTime);
+     assertNotClosed();
+ 
+-    final long timestamp = pointInTime.toEpochMilli();
++    final long timestamp = epochMillis(pointInTime);
+     final int mostRecentRevision = getMostRecentRevisionNumber();
+ 
+     int revision = binarySearch(timestamp);
+ 
+     if (revision >= 0) {
+       // Exact match found
+-      return revision;
++      return retainedRevisionAt(revision, timestamp);
+     }
+ 
+     // revision < 0 means not found, convert to insertion point
+@@ -1861,24 +1925,62 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+ 
+     if (insertionPoint == 0) {
+       // Timestamp is before all revisions - return earliest (revision 0)
+-      return 0;
++      return retainedRevisionAt(0, timestamp);
+     } else if (insertionPoint > mostRecentRevision) {
+       // Timestamp is after all revisions - return most recent
+       return mostRecentRevision;
+     } else {
+       // Timestamp is between revisions - return the floor (previous revision)
+-      return insertionPoint - 1;
++      return retainedRevisionAt(insertionPoint - 1, timestamp);
++    }
++  }
++
++  /**
++   * The point in time in epoch milliseconds, saturated for instants beyond the range of a long (such
++   * as {@link Instant#MIN}), so they resolve like any other point before the first or after the last
++   * commit.
++   */
++  private static long epochMillis(final Instant pointInTime) {
++    try {
++      return pointInTime.toEpochMilli();
++    } catch (final ArithmeticException outOfRange) {
++      return pointInTime.isBefore(Instant.EPOCH)
++          ? Long.MIN_VALUE
++          : Long.MAX_VALUE;
++    }
++  }
++
++  /**
++   * Map the revision a point in time resolved to onto the revisions the resource still holds. The
++   * revision records of dropped revisions carry the commit timestamp of the oldest revision left, so
++   * a search may land on one of them for exactly that timestamp.
++   *
++   * @param revision the revision the point in time resolved to
++   * @param timestamp the point in time in epoch milliseconds
++   * @return the revision
++   * @throws IllegalArgumentException if the point in time lies before the oldest revision left
++   */
++  private int retainedRevisionAt(final int revision, final long timestamp) {
++    if (revision >= oldestRevision) {
++      return revision;
++    }
++    if (timestamp >= storage.getRevisionIndexHolder().get().getTimestampMillis(oldestRevision)) {
++      return oldestRevision;
+     }
++    throw new IllegalArgumentException("The point in time " + Instant.ofEpochMilli(timestamp)
++        + " lies before the oldest revision " + oldestRevision + "; older revisions have been dropped!");
+   }
+ 
+   @Override
+   public int getRevisionNumber(final Instant pointInTime, final int revisionCeiling) {
+     requireNonNull(pointInTime);
+     checkArgument(revisionCeiling >= 0, "Revision ceiling must not be negative.");
++    // Rejects a ceiling below the oldest revision left, so the early return never names a dropped
++    // revision.
+     assertAccess(revisionCeiling);
+ 
+     final RevisionIndex index = storage.getRevisionIndexHolder().get();
+-    final long timestamp = pointInTime.toEpochMilli();
++    final long timestamp = epochMillis(pointInTime);
+     if (timestamp >= index.getTimestampMillis(revisionCeiling)) {
+       return revisionCeiling;
+     }
+@@ -1893,7 +1995,7 @@ public abstract class AbstractResourceSession<R extends NodeReadOnlyTrx & NodeCu
+         high = mid - 1;
+       }
+     }
+-    return Math.max(0, high);
++    return retainedRevisionAt(Math.max(0, high), timestamp);
+   }
+ 
+   @Override
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/NodeStorageEngineReader.java b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/NodeStorageEngineReader.java
+index 3437f2c..a1acdf7 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/NodeStorageEngineReader.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/NodeStorageEngineReader.java
+@@ -2901,6 +2901,50 @@ public final class NodeStorageEngineReader implements StorageEngineReader {
+     }
+   }
+ 
++  /**
++   * Combine caller-owned record-page fragments into one new page that carries this reader's revision.
++   *
++   * <p>
++   * Used by revision retention: the fragments were read straight from durable storage (they are in no
++   * cache and hold no guard), newest first, exactly as a reference's fragment chain lists them. The
++   * fragments stay owned by the caller; the returned page is a new page the caller must close. It may
++   * share immutable regions with the fragments, so the fragments must outlive every use of it.
++   * </p>
++   *
++   * @param fragments the fragments, newest first; at least one
++   * @return the combined page, created at this reader's revision
++   */
++  KeyValueLeafPage combineDetachedRecordPages(final List<KeyValuePage<DataRecord>> fragments) {
++    assertNotClosed();
++    checkArgument(!fragments.isEmpty(), "At least one page fragment is required");
++    ensureFsstSymbolTablesLoaded();
++    materializeFragments(fragments);
++    resolveFsstSymbolTables(fragments);
++    return (KeyValueLeafPage) resourceConfig.versioningType.combineRecordPages(fragments,
++        resourceConfig.maxNumberOfRevisionsToRestore, this);
++  }
++
++  /**
++   * Combine caller-owned HOT leaf fragments into one complete leaf, the way a read of this revision
++   * combines them.
++   *
++   * <p>
++   * Used by revision retention: the fragments were read straight from durable storage, newest first,
++   * exactly as a reference's fragment chain lists them, and stay owned by the caller. The result is
++   * either the newest fragment itself (a single or complete-dump fragment) or a new leaf the caller
++   * must close.
++   * </p>
++   *
++   * @param fragments the fragments, newest first; at least one
++   * @return the combined leaf
++   */
++  HOTLeafPage combineDetachedHOTLeafPages(final List<HOTLeafPage> fragments) {
++    assertNotClosed();
++    checkArgument(!fragments.isEmpty(), "At least one page fragment is required");
++    return resourceConfig.versioningType.combineHOTLeafPages(fragments, resourceConfig.maxNumberOfRevisionsToRestore,
++        this);
++  }
++
+   PageFragmentsResult getOwnedPageFragments(final PageReference pageReference) {
+     assertNotClosed();
+     checkArgument(pageReference.getKey() != Constants.NULL_ID_LONG, "Page reference must have a durable key");
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/RevisionCompactor.java b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/RevisionCompactor.java
+new file mode 100644
+index 0000000..0693b18
+--- /dev/null
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/RevisionCompactor.java
+@@ -0,0 +1,706 @@
++package io.sirix.access.trx.page;
++
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.access.trx.node.AbstractResourceSession;
++import io.sirix.api.StorageEngineReader;
++import io.sirix.exception.SirixIOException;
++import io.sirix.index.hot.PathKeySerializer;
++import io.sirix.index.hot.page.HOTLeafPage;
++import io.sirix.io.Reader;
++import io.sirix.io.Writer;
++import io.sirix.node.Bytes;
++import io.sirix.node.BytesOut;
++import io.sirix.node.interfaces.DataRecord;
++import io.sirix.page.KeyValueLeafPage;
++import io.sirix.page.OverflowPage;
++import io.sirix.page.PageFragmentKeyImpl;
++import io.sirix.page.PageReference;
++import io.sirix.page.RevisionRootPage;
++import io.sirix.page.UberPage;
++import io.sirix.page.interfaces.KeyValuePage;
++import io.sirix.page.interfaces.Page;
++import io.sirix.page.interfaces.PageFragmentKey;
++import io.sirix.settings.Constants;
++import io.sirix.settings.VersioningType;
++import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Map;
++
++import static io.sirix.utils.Preconditions.checkArgument;
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Rewrites the retained revisions of a resource into a fresh storage, leaving every older revision
++ * behind.
++ *
++ * <p>
++ * Every page reachable from a retained revision root is written exactly once into the target
++ * storage (pages shared between revisions stay shared). Record pages are versioned: a reference
++ * names its newest page fragment plus the older fragments the configured versioning approach
++ * combines it with. A chain whose fragments were all written by retained revisions is copied
++ * fragment by fragment, so the versioning structure of the retained history is unchanged. The first
++ * chain of a page that reaches into a removed revision is collapsed into one complete page, its
++ * base, so nothing a removed revision wrote survives, while the page still reads exactly as before.
++ * Later chains of that page that continue from the collapsed chain's newest fragment keep their
++ * retained fragments and end at the base instead, so the retained revisions keep the space savings
++ * of their versioning approach. A chain that reaches a removed fragment some other way, after a
++ * revert, is collapsed into its own complete page.
++ * </p>
++ *
++ * <p>
++ * Revision root pages are rewritten with their original revision number, commit timestamp, commit
++ * message and author. The target storage receives one uber page per retained revision, exactly the
++ * sequence a series of commits would have produced. The caller fills the revision records of the
++ * removed revisions and swaps the storage files in.
++ * </p>
++ *
++ * <p>
++ * Not thread-safe. The source resource must not be written while the compactor runs.
++ * </p>
++ */
++public final class RevisionCompactor implements AutoCloseable {
++
++  /** No page has been written for a key yet. */
++  private static final long ABSENT = Long.MIN_VALUE;
++
++  private final AbstractResourceSession<?, ?> session;
++
++  private final ResourceConfiguration sourceConfig;
++
++  private final ResourceConfiguration targetConfig;
++
++  private final Writer target;
++
++  private final int oldestRetainedRevision;
++
++  private final int mostRecentRevision;
++
++  private final boolean fullVersioning;
++
++  private final long databaseId;
++
++  private final long resourceId;
++
++  /**
++   * Reader of the most recent revision, open for the whole compaction; every page is read through it.
++   */
++  private final NodeStorageEngineReader sourceReader;
++
++  /**
++   * Readers of the revisions pages are combined at, least recently used first. At most
++   * {@link #maxCombineReaders} are open at once, so a long history does not hold a reader per
++   * revision.
++   */
++  private final Int2ObjectLinkedOpenHashMap<NodeStorageEngineReader> readers;
++
++  /** A fragment chain spans at most the restore window, so that many readers avoid reopening. */
++  private final int maxCombineReaders;
++
++  /** Old key of a non-record page to the key and hash of its copy. */
++  private final Long2LongOpenHashMap pageKeys;
++  private final Long2LongOpenHashMap pageHashes;
++
++  /** Old key of a record-page fragment to the key and hash of its unchanged copy. */
++  private final Long2LongOpenHashMap fragmentKeys;
++  private final Long2LongOpenHashMap fragmentHashes;
++
++  /**
++   * Old key of the newest fragment of a collapsed chain to the key and revision of the complete page
++   * the chain was collapsed into.
++   */
++  private final Long2LongOpenHashMap baseKeys;
++  private final Long2IntOpenHashMap baseRevisions;
++
++  /** Old key of an overflow page to the key and hash of its copy. */
++  private final Long2LongOpenHashMap overflowKeys;
++  private final Long2LongOpenHashMap overflowHashes;
++
++  /** Old newest-fragment key of a record-page reference to the rewritten reference. */
++  private final Long2ObjectOpenHashMap<PageReference> recordPageReferences;
++
++  private final BytesOut<?> buffer;
++
++  private final Reader source;
++
++  private boolean closed;
++
++  /**
++   * Constructor.
++   *
++   * @param session the open resource session of the source resource
++   * @param oldestRetainedRevision the oldest revision to keep, at least {@code 1}
++   * @param target the writer of the empty target storage
++   * @param targetConfig the resource configuration the target storage was created with
++   */
++  public RevisionCompactor(final AbstractResourceSession<?, ?> session, final int oldestRetainedRevision,
++      final Writer target, final ResourceConfiguration targetConfig) {
++    this.session = requireNonNull(session);
++    this.target = requireNonNull(target);
++    this.targetConfig = requireNonNull(targetConfig);
++    this.sourceConfig = session.getResourceConfig();
++    this.mostRecentRevision = session.getMostRecentRevisionNumber();
++    checkArgument(oldestRetainedRevision >= 1 && oldestRetainedRevision <= mostRecentRevision,
++        "The oldest retained revision must be in [1, %s], but is %s", mostRecentRevision, oldestRetainedRevision);
++    this.oldestRetainedRevision = oldestRetainedRevision;
++    this.fullVersioning = sourceConfig.versioningType == VersioningType.FULL;
++    this.databaseId = sourceConfig.getDatabaseId();
++    this.resourceId = sourceConfig.getID();
++    this.maxCombineReaders = Math.max(2, Math.min(16, sourceConfig.maxNumberOfRevisionsToRestore + 1));
++    this.readers = new Int2ObjectLinkedOpenHashMap<>(maxCombineReaders + 1);
++    this.pageKeys = newKeyMap();
++    this.pageHashes = newKeyMap();
++    this.fragmentKeys = newKeyMap();
++    this.fragmentHashes = newKeyMap();
++    this.baseKeys = newKeyMap();
++    this.baseRevisions = new Long2IntOpenHashMap();
++    this.overflowKeys = newKeyMap();
++    this.overflowHashes = newKeyMap();
++    this.recordPageReferences = new Long2ObjectOpenHashMap<>();
++    this.buffer = Bytes.borrowElasticOffHeapByteBuffer(Writer.FLUSH_SIZE * 2);
++    this.sourceReader = openReader(mostRecentRevision);
++    this.source = sourceReader.getReader();
++  }
++
++  private static Long2LongOpenHashMap newKeyMap() {
++    final Long2LongOpenHashMap map = new Long2LongOpenHashMap();
++    map.defaultReturnValue(ABSENT);
++    return map;
++  }
++
++  /**
++   * Write every retained revision, oldest first, into the target storage.
++   */
++  public void compact() {
++    if (closed) {
++      throw new IllegalStateException("The compactor is closed.");
++    }
++    for (int revision = oldestRetainedRevision; revision <= mostRecentRevision; revision++) {
++      final RevisionRootPage revisionRootPage = source.readRevisionRootPage(revision, sourceConfig);
++      if (revisionRootPage.getRevision() != revision) {
++        throw new SirixIOException("Revision " + revision + " resolves to the revision root page of revision "
++            + revisionRootPage.getRevision());
++      }
++      rewriteChildren(revisionRootPage);
++      revisionRootPage.retainCommittedTimestamp();
++      target.write(targetConfig, new PageReference(), revisionRootPage, buffer);
++
++      final UberPage uberPage = new UberPage(revision + 1);
++      final PageReference uberPageReference = new PageReference();
++      uberPageReference.setPage(uberPage);
++      target.writeUberPageReference(targetConfig, uberPageReference, uberPage, buffer);
++    }
++  }
++
++  private void rewriteChildren(final Page page) {
++    final List<PageReference> references = page.getReferences();
++    for (int i = 0, size = references.size(); i < size; i++) {
++      final PageReference reference = references.get(i);
++      if (reference != null) {
++        rewrite(reference);
++      }
++    }
++  }
++
++  /**
++   * Point {@code reference} at the copy of the page it references, writing the copy first if needed.
++   */
++  private void rewrite(final PageReference reference) {
++    final long oldKey = reference.getKey();
++    if (oldKey == Constants.NULL_ID_LONG) {
++      return;
++    }
++
++    final long copiedKey = pageKeys.get(oldKey);
++    if (copiedKey != ABSENT) {
++      reference.setKey(copiedKey);
++      reference.setHash(pageHashes.get(oldKey));
++      return;
++    }
++
++    final PageReference copiedRecordPage = recordPageReferences.get(oldKey);
++    if (copiedRecordPage != null) {
++      assign(reference, copiedRecordPage);
++      return;
++    }
++
++    final Page page = source.read(durableReference(reference), sourceConfig);
++    if (page instanceof KeyValueLeafPage recordPage) {
++      final PageReference rewritten = rewriteRecordPage(reference, recordPage);
++      recordPageReferences.put(oldKey, rewritten);
++      assign(reference, rewritten);
++      return;
++    }
++    if (page instanceof HOTLeafPage leaf) {
++      final PageReference rewritten = rewriteHOTLeaf(reference, leaf);
++      recordPageReferences.put(oldKey, rewritten);
++      assign(reference, rewritten);
++      return;
++    }
++
++    try {
++      if (page instanceof OverflowPage || page instanceof UberPage || page instanceof RevisionRootPage) {
++        throw new SirixIOException("Unexpected " + page.getClass().getSimpleName() + " at key " + oldKey);
++      }
++      rewriteChildren(page);
++      final PageReference copy = new PageReference();
++      target.write(targetConfig, copy, page, buffer);
++      pageKeys.put(oldKey, copy.getKey());
++      pageHashes.put(oldKey, copy.getHashAsLong());
++      reference.setKey(copy.getKey());
++      reference.setHash(copy.getHashAsLong());
++    } finally {
++      page.close();
++    }
++  }
++
++  private static void assign(final PageReference reference, final PageReference rewritten) {
++    reference.setKey(rewritten.getKey());
++    reference.setHash(rewritten.getHashAsLong());
++    final List<PageFragmentKey> fragments = rewritten.getPageFragments();
++    reference.setPageFragments(fragments.isEmpty()
++        ? Collections.emptyList()
++        : new ArrayList<>(fragments));
++  }
++
++  /**
++   * Rewrite a record-page reference whose newest fragment is {@code newest}.
++   *
++   * @return a reference holding the new key, hash and fragment chain
++   */
++  private PageReference rewriteRecordPage(final PageReference reference, final KeyValueLeafPage newest) {
++    final List<PageFragmentKey> chain =
++        fullVersioning || newest.size() == Constants.NDP_NODE_COUNT || reference.getPageFragments().isEmpty()
++            ? Collections.emptyList()
++            : reference.getPageFragments();
++
++    final int copiedFragments = retainedPrefix(newest.getRevision(), chain);
++    final PageReference rewritten = new PageReference();
++    if (copiedFragments >= 0) {
++      copyFragment(reference.getKey(), newest);
++      rewritten.setKey(fragmentKeys.get(reference.getKey()));
++      rewritten.setHash(fragmentHashes.get(reference.getKey()));
++      if (!chain.isEmpty()) {
++        final List<PageFragmentKey> fragments = new ArrayList<>(copiedFragments + 1);
++        for (int i = 0; i < copiedFragments; i++) {
++          final PageFragmentKey fragment = chain.get(i);
++          copyFragment(fragment.key(), null);
++          fragments.add(
++              new PageFragmentKeyImpl(fragment.revision(), fragmentKeys.get(fragment.key()), databaseId, resourceId));
++        }
++        addBase(chain, copiedFragments, fragments);
++        rewritten.setPageFragments(fragments);
++      }
++      return rewritten;
++    }
++
++    // The chain reaches into a removed revision and no base replaces it yet: collapse it into one
++    // complete page. It is the page as it reads in the revision that wrote the newest fragment, or in
++    // the oldest retained revision when that fragment itself belongs to a removed revision.
++    final List<KeyValuePage<DataRecord>> fragments = new ArrayList<>(1 + chain.size());
++    fragments.add(newest);
++    try {
++      for (int i = 0, size = chain.size(); i < size; i++) {
++        fragments.add(readRecordPage(chain.get(i).key(), null));
++      }
++      if (fragments.size() > 2) {
++        fragments.subList(1, fragments.size())
++                 .sort(Comparator.comparingInt(KeyValuePage<DataRecord>::getRevision).reversed());
++      }
++      final int revision = Math.max(newest.getRevision(), oldestRetainedRevision);
++      writeCombined(fragments, revision, rewritten);
++      registerBase(reference.getKey(), rewritten.getKey(), revision);
++      return rewritten;
++    } finally {
++      closeAll(fragments);
++    }
++  }
++
++  /**
++   * How many leading fragments of {@code chain} are copied as they are.
++   *
++   * @param newestRevision the revision that wrote the newest fragment
++   * @param chain the older fragments, newest first
++   * @return the fragments before the first one a base replaces, the whole chain when there is none
++   *         and no fragment belongs to a removed revision, or {@code -1} when the chain has to be
++   *         collapsed
++   */
++  private int retainedPrefix(final int newestRevision, final List<PageFragmentKey> chain) {
++    if (newestRevision < oldestRetainedRevision) {
++      return -1;
++    }
++    for (int i = 0, size = chain.size(); i < size; i++) {
++      final PageFragmentKey fragment = chain.get(i);
++      if (baseKeys.get(fragment.key()) != ABSENT) {
++        return i;
++      }
++      if (fragment.revision() < oldestRetainedRevision) {
++        return -1;
++      }
++    }
++    return chain.size();
++  }
++
++  /**
++   * End a chain whose first {@code copiedFragments} fragments were copied at the base that replaces
++   * the next one, if the chain continues past them.
++   */
++  private void addBase(final List<PageFragmentKey> chain, final int copiedFragments,
++      final List<PageFragmentKey> fragments) {
++    if (copiedFragments < chain.size()) {
++      final long replaced = chain.get(copiedFragments).key();
++      fragments.add(
++          new PageFragmentKeyImpl(baseRevisions.get(replaced), baseKeys.get(replaced), databaseId, resourceId));
++    }
++  }
++
++  /**
++   * Remember the complete page a chain was collapsed into as the base of the chain's newest fragment,
++   * which later chains of the page that continue from that fragment end at. The fragments after it in
++   * any chain are the ones it was combined with when it was written, so the base reads the same
++   * there. The base is not registered for the chain's older fragments: a later chain can continue
++   * from one of them without the newer ones the base includes, when a revert went back past them.
++   */
++  private void registerBase(final long newestKey, final long baseKey, final int baseRevision) {
++    if (baseKeys.get(newestKey) == ABSENT) {
++      baseKeys.put(newestKey, baseKey);
++      baseRevisions.put(newestKey, baseRevision);
++    }
++  }
++
++  /**
++   * Copy a record-page fragment of a retained revision unchanged, once.
++   *
++   * @param oldKey the key of the fragment in the source storage
++   * @param page the fragment if it is already loaded (then owned and closed by this method), or
++   *        {@code null}
++   */
++  private void copyFragment(final long oldKey, final KeyValueLeafPage page) {
++    if (fragmentKeys.get(oldKey) != ABSENT) {
++      if (page != null) {
++        page.close();
++      }
++      return;
++    }
++    final List<KeyValuePage<DataRecord>> fragments = new ArrayList<>(1);
++    fragments.add(page == null
++        ? readRecordPage(oldKey, null)
++        : page);
++    try {
++      final PageReference copy = new PageReference();
++      writeCombined(fragments, fragments.getFirst().getRevision(), copy);
++      fragmentKeys.put(oldKey, copy.getKey());
++      fragmentHashes.put(oldKey, copy.getHashAsLong());
++    } finally {
++      closeAll(fragments);
++    }
++  }
++
++  /**
++   * Combine the fragments into a page of the given revision and write it, pointing {@code copy} at
++   * it.
++   */
++  private void writeCombined(final List<KeyValuePage<DataRecord>> fragments, final int revision,
++      final PageReference copy) {
++    final KeyValueLeafPage combined = readerAt(revision).combineDetachedRecordPages(fragments);
++    try {
++      final Map<Long, PageReference> overflowReferences = combined.getReferencesMap();
++      if (!overflowReferences.isEmpty()) {
++        final List<Map.Entry<Long, PageReference>> entries = new ArrayList<>(overflowReferences.entrySet());
++        for (int i = 0, size = entries.size(); i < size; i++) {
++          final Map.Entry<Long, PageReference> entry = entries.get(i);
++          final PageReference overflowReference = entry.getValue();
++          if (overflowReference == null || overflowReference.getKey() == Constants.NULL_ID_LONG) {
++            continue;
++          }
++          combined.setPageReference(entry.getKey(), copyOverflowPage(overflowReference));
++        }
++      }
++      target.write(targetConfig, copy, combined, buffer);
++    } finally {
++      combined.close();
++    }
++  }
++
++  /**
++   * Rewrite a HOT index leaf reference whose newest fragment is {@code newest}, the same way as a
++   * record page: a chain inside the retained revisions is copied fragment by fragment, a chain
++   * reaching into a removed revision is collapsed into one complete-dump leaf. Side references
++   * (referenced posting chunks and large values in overflow pages) are copied along.
++   *
++   * @return a reference holding the new key, hash and fragment chain
++   */
++  private PageReference rewriteHOTLeaf(final PageReference reference, final HOTLeafPage newest) {
++    final List<PageFragmentKey> chain =
++        fullVersioning || reference.getPageFragments().isEmpty() || newest.isCompleteDump()
++            ? Collections.emptyList()
++            : reference.getPageFragments();
++
++    final int copiedFragments = retainedPrefix(newest.getRevision(), chain);
++    final PageReference rewritten = new PageReference();
++    if (copiedFragments >= 0) {
++      copyHOTFragment(reference.getKey(), newest);
++      rewritten.setKey(fragmentKeys.get(reference.getKey()));
++      rewritten.setHash(fragmentHashes.get(reference.getKey()));
++      if (!chain.isEmpty()) {
++        final List<PageFragmentKey> fragments = new ArrayList<>(copiedFragments + 1);
++        for (int i = 0; i < copiedFragments; i++) {
++          final PageFragmentKey fragment = chain.get(i);
++          copyHOTFragment(fragment.key(), null);
++          fragments.add(
++              new PageFragmentKeyImpl(fragment.revision(), fragmentKeys.get(fragment.key()), databaseId, resourceId));
++        }
++        addBase(chain, copiedFragments, fragments);
++        rewritten.setPageFragments(fragments);
++      }
++      return rewritten;
++    }
++
++    // The chain reaches into a removed revision and no base replaces it yet: collapse it into one
++    // complete-dump leaf, as it reads in the revision that wrote the newest fragment, or in the oldest
++    // retained revision.
++    final List<HOTLeafPage> fragments = new ArrayList<>(1 + chain.size());
++    fragments.add(newest);
++    HOTLeafPage combined = null;
++    try {
++      for (int i = 0, size = chain.size(); i < size; i++) {
++        fragments.add(readHOTLeaf(chain.get(i).key()));
++      }
++      final int revision = Math.max(newest.getRevision(), oldestRetainedRevision);
++      combined = readerAt(revision).combineDetachedHOTLeafPages(fragments);
++      if (combined.getRevision() != revision) {
++        // Later chains name the leaf as a fragment of this revision, which its header has to match.
++        final HOTLeafPage stamped = combined.copyForRevision(revision);
++        if (combined != newest) {
++          combined.close();
++        }
++        combined = stamped;
++      }
++      for (int i = 1, size = fragments.size(); i < size; i++) {
++        carrySideReferences(fragments.get(i), combined);
++      }
++      combined.setCompleteDump(true);
++      copySideReferences(combined);
++      target.write(targetConfig, rewritten, combined, buffer);
++      registerBase(reference.getKey(), rewritten.getKey(), revision);
++      return rewritten;
++    } finally {
++      if (combined != null && combined != newest) {
++        combined.close();
++      }
++      for (int i = 0, size = fragments.size(); i < size; i++) {
++        fragments.get(i).close();
++      }
++    }
++  }
++
++  /**
++   * Copy a HOT leaf fragment of a retained revision unchanged apart from its side references, once.
++   *
++   * @param oldKey the key of the fragment in the source storage
++   * @param page the fragment if it is already loaded (then owned and closed by this method), or
++   *        {@code null}
++   */
++  private void copyHOTFragment(final long oldKey, final HOTLeafPage page) {
++    if (fragmentKeys.get(oldKey) != ABSENT) {
++      if (page != null) {
++        page.close();
++      }
++      return;
++    }
++    final HOTLeafPage fragment = page == null
++        ? readHOTLeaf(oldKey)
++        : page;
++    try {
++      copySideReferences(fragment);
++      final PageReference copy = new PageReference();
++      target.write(targetConfig, copy, fragment, buffer);
++      fragmentKeys.put(oldKey, copy.getKey());
++      fragmentHashes.put(oldKey, copy.getHashAsLong());
++    } finally {
++      fragment.close();
++    }
++  }
++
++  /**
++   * Give {@code combined} the side references of an older fragment whose owning entries it took over:
++   * the merge copies entries, not the side map.
++   */
++  private static void carrySideReferences(final HOTLeafPage older, final HOTLeafPage combined) {
++    final long[] keys = older.overflowPageRefKeysSorted();
++    if (keys.length == 0) {
++      return;
++    }
++    final byte[] ownerKey = new byte[Long.BYTES];
++    for (final long refKey : keys) {
++      if (combined.getPageReference(refKey) != null) {
++        continue;
++      }
++      PathKeySerializer.INSTANCE.serialize(HOTLeafPage.overflowPageRefOwnerSlot(refKey), ownerKey, 0);
++      if (combined.findEntry(ownerKey) >= 0 || combined.findReferencedPostingOwner(refKey) >= 0) {
++        combined.setPageReference(refKey, new PageReference(older.getPageReference(refKey)));
++      }
++    }
++  }
++
++  /** Point every side reference of {@code leaf} at a copy of its overflow page. */
++  private void copySideReferences(final HOTLeafPage leaf) {
++    final long[] keys = leaf.overflowPageRefKeysSorted();
++    for (final long refKey : keys) {
++      final PageReference sideReference = leaf.getPageReference(refKey);
++      if (sideReference == null || sideReference.getKey() == Constants.NULL_ID_LONG) {
++        continue;
++      }
++      final PageReference copied = copyOverflowPage(sideReference);
++      leaf.setPageReference(refKey, copied);
++    }
++  }
++
++  private HOTLeafPage readHOTLeaf(final long key) {
++    final PageReference reference = new PageReference().setKey(key).setDatabaseId(databaseId).setResourceId(resourceId);
++    final Page page = source.read(reference, sourceConfig);
++    if (!(page instanceof HOTLeafPage leaf)) {
++      if (page != null) {
++        page.close();
++      }
++      throw new SirixIOException("Fragment key " + key + " does not reference a HOT leaf page");
++    }
++    return leaf;
++  }
++
++  /**
++   * Copy the overflow page {@code reference} points at, once, and return a reference to the copy that
++   * carries its key and checksum.
++   */
++  private PageReference copyOverflowPage(final PageReference reference) {
++    final long oldKey = reference.getKey();
++    final PageReference copied = new PageReference();
++    final long copiedKey = overflowKeys.get(oldKey);
++    if (copiedKey != ABSENT) {
++      copied.setKey(copiedKey);
++      copied.setHash(overflowHashes.get(oldKey));
++      return copied;
++    }
++    final Page page = source.read(durableReference(reference), sourceConfig);
++    try {
++      if (!(page instanceof OverflowPage)) {
++        throw new SirixIOException("Key " + oldKey + " does not reference an overflow page");
++      }
++      target.write(targetConfig, copied, page, buffer);
++      overflowKeys.put(oldKey, copied.getKey());
++      overflowHashes.put(oldKey, copied.getHashAsLong());
++      return copied;
++    } finally {
++      page.close();
++    }
++  }
++
++  private KeyValueLeafPage readRecordPage(final long key, final PageReference hashSource) {
++    final PageReference reference = new PageReference().setKey(key).setDatabaseId(databaseId).setResourceId(resourceId);
++    if (hashSource != null) {
++      reference.copyHashFrom(hashSource);
++    }
++    final Page page = source.read(reference, sourceConfig);
++    if (!(page instanceof KeyValueLeafPage recordPage)) {
++      if (page != null) {
++        page.close();
++      }
++      throw new SirixIOException("Fragment key " + key + " does not reference a record page");
++    }
++    return recordPage;
++  }
++
++  private PageReference durableReference(final PageReference reference) {
++    final PageReference durable =
++        new PageReference().setKey(reference.getKey()).setDatabaseId(databaseId).setResourceId(resourceId);
++    durable.copyHashFrom(reference);
++    return durable;
++  }
++
++  /**
++   * The reader pages are combined at for {@code revision}. Callers close the combined page before
++   * they ask for another reader, so evicting the least recently used one is safe.
++   */
++  private NodeStorageEngineReader readerAt(final int revision) {
++    if (revision == mostRecentRevision) {
++      return sourceReader;
++    }
++    final NodeStorageEngineReader cached = readers.getAndMoveToLast(revision);
++    if (cached != null) {
++      return cached;
++    }
++    if (readers.size() >= maxCombineReaders) {
++      readers.removeFirst().close();
++    }
++    final NodeStorageEngineReader reader = openReader(revision);
++    readers.putAndMoveToLast(revision, reader);
++    return reader;
++  }
++
++  private NodeStorageEngineReader openReader(final int revision) {
++    final StorageEngineReader created = session.createStorageEngineReader(revision);
++    if (!(created instanceof NodeStorageEngineReader nodeReader)) {
++      created.close();
++      throw new IllegalStateException("Unsupported storage engine reader: " + created.getClass().getName());
++    }
++    return nodeReader;
++  }
++
++  private static void closeAll(final List<KeyValuePage<DataRecord>> pages) {
++    RuntimeException failure = null;
++    for (int i = 0, size = pages.size(); i < size; i++) {
++      try {
++        ((KeyValueLeafPage) pages.get(i)).close();
++      } catch (final RuntimeException e) {
++        if (failure == null) {
++          failure = e;
++        } else {
++          failure.addSuppressed(e);
++        }
++      }
++    }
++    if (failure != null) {
++      throw failure;
++    }
++  }
++
++  @Override
++  public void close() {
++    if (closed) {
++      return;
++    }
++    closed = true;
++    RuntimeException failure = null;
++    for (final NodeStorageEngineReader reader : readers.values()) {
++      try {
++        reader.close();
++      } catch (final RuntimeException e) {
++        if (failure == null) {
++          failure = e;
++        } else {
++          failure.addSuppressed(e);
++        }
++      }
++    }
++    readers.clear();
++    try {
++      sourceReader.close();
++    } catch (final RuntimeException e) {
++      if (failure == null) {
++        failure = e;
++      } else {
++        failure.addSuppressed(e);
++      }
++    }
++    Bytes.recycleOrRelease(buffer);
++    if (failure != null) {
++      throw failure;
++    }
++  }
++}
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/api/Database.java b/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
+index 8167eef..efdf672 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
+@@ -25,6 +25,7 @@ import io.sirix.access.DatabaseConfiguration;
+ import io.sirix.access.ResourceConfiguration;
+ import io.sirix.exception.SirixException;
+ import io.sirix.exception.SirixIOException;
++import io.sirix.exception.SirixUsageException;
+ 
+ import java.nio.file.Path;
+ import java.util.List;
+@@ -101,6 +102,39 @@ public interface Database<T extends ResourceSession<? extends NodeReadOnlyTrx, ?
+    */
+   Database<T> removeResource(String resourceName);
+ 
++  /**
++   * Drop every revision of a resource older than {@code revision}, revision 0 included, and reclaim
++   * the space they take up.
++   *
++   * <p>
++   * The remaining revisions keep their revision numbers, commit timestamps, commit messages, authors
++   * and content. Afterwards the history of the resource starts at {@code revision}; opening an older
++   * revision, by number or by a point in time before {@code revision}, throws an
++   * {@link IllegalArgumentException}. Dropping revisions that are already gone does nothing.
++   * </p>
++   *
++   * <p>
++   * Path, CAS and name indexes keep answering as before at every remaining revision. Resources with
++   * any other kind of index, such as projection or vector indexes, with temporal aggregates or with a
++   * storage type other than {@code StorageType.FILE_CHANNEL} and {@code StorageType.MEMORY_MAPPED}
++   * (the backends that keep the resource in local files to rewrite) are not supported and are refused
++   * before anything changes.
++   * </p>
++   *
++   * @param resourceName the name of the resource
++   * @param revision the oldest revision to keep, between {@code 1} and the most recent revision
++   * @return this database
++   * @throws IllegalArgumentException if {@code revision} is smaller than {@code 1} or bigger than the
++   *         most recent revision
++   * @throws IllegalStateException if the resource is open in a resource session
++   * @throws SirixUsageException if the resource does not exist
++   * @throws UnsupportedOperationException if the resource has an index other than a path, CAS or name
++   *         index, maintains temporal aggregates or uses a storage type other than
++   *         {@code FILE_CHANNEL} and {@code MEMORY_MAPPED}
++   * @throws SirixIOException if an I/O error occurs
++   */
++  Database<T> dropRevisionsBefore(String resourceName, int revision);
++
+   /**
+    * Close this handle and its resource sessions. Other handles at the same canonical database path
+    * retain their sessions and committed view. The last handle closes the shared database and releases
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/api/ResourceSession.java b/bundles/sirix-core/src/main/java/io/sirix/api/ResourceSession.java
+index 91bcad2..4c68243 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/api/ResourceSession.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/api/ResourceSession.java
+@@ -78,7 +78,9 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+   Path getResourcePath();
+ 
+   /**
+-   * Get the history, that is the metadata informations about the revisions.
++   * Get the history, that is the metadata informations about the revisions, newest-first. It starts
++   * at revision {@code 1}, or at {@link #getOldestRevisionNumber()} once older revisions were
++   * dropped.
+    *
+    * @return the history
+    */
+@@ -102,6 +104,8 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * @param fromRevision one bound of the revision range (must be positive)
+    * @param toRevision the other bound of the revision range (must be positive)
+    * @return the history
++   * @throws IllegalArgumentException if a bound is a dropped revision (below
++   *         {@link #getOldestRevisionNumber()}) or above the most recent revision
+    */
+   List<RevisionInfo> getHistory(int fromRevision, int toRevision);
+ 
+@@ -114,7 +118,8 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * revision index: no {@link StorageEngineReader} is opened, no {@code RevisionRootPage} is read,
+    * and no per-revision asynchronous work is scheduled. Covers revisions
+    * {@code [1, mostRecentRevision]} (revision {@code 0} is the empty bootstrap, mirroring
+-   * {@link #getHistory()}).
++   * {@link #getHistory()}), or {@code [getOldestRevisionNumber(), mostRecentRevision]} once older
++   * revisions were dropped.
+    *
+    * @return the commit timestamps as epoch milliseconds, ordered most-recent revision first (empty if
+    *         the resource has no committed revisions yet)
+@@ -131,6 +136,8 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * @param fromRevision one bound of the revision range (must be positive)
+    * @param toRevision the other bound of the revision range (must be positive)
+    * @return the commit timestamps as epoch milliseconds, ordered most-recent revision first
++   * @throws IllegalArgumentException if a bound is a dropped revision (below
++   *         {@link #getOldestRevisionNumber()}) or above the most recent revision
+    */
+   long[] getHistoryTimestamps(int fromRevision, int toRevision);
+ 
+@@ -144,6 +151,12 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * that only need to read the revisions in which a value actually changed (the value is unchanged
+    * between consecutive entries), rather than every revision.
+    *
++   * <p>
++   * After {@link Database#dropRevisionsBefore(String, int)}, changes made in dropped revisions are
++   * not listed; the version the record held in the oldest remaining revision is listed at that
++   * revision instead, even when it was written earlier, so the list starts there like every other
++   * history.
++   *
+    * @param nodeKey the stable node key of the record
+    * @return the change revisions in ascending order; an empty array when the resource was created
+    *         without {@code storeNodeHistory} or the record has no recorded history
+@@ -404,11 +417,14 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * matched timestamp, the selected revision is unspecified; use
+    * {@link #getRevisionNumber(Instant, int)} for deterministic tie selection. A timestamp before all
+    * revisions selects the bootstrap revision 0, and one after all revisions selects the most recent
+-   * revision.
++   * revision. Once older revisions were dropped, a timestamp before the oldest remaining revision's
++   * commit is refused.
+    *
+    * @param pointInTime the point in time
+    * @return the revision number valid at that time
+    * @throws NullPointerException if {@code pointInTime} is {@code null}
++   * @throws IllegalArgumentException if older revisions were dropped and {@code pointInTime} lies
++   *         before the commit of {@link #getOldestRevisionNumber()}
+    */
+   int getRevisionNumber(Instant pointInTime);
+ 
+@@ -420,14 +436,17 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    * {@code revisionCeiling} committed at or before the requested timestamp, including when multiple
+    * revisions share that timestamp. Returns the bootstrap revision 0 if no revision qualifies. Later
+    * commits cannot change the result for the same point in time and ceiling; capture
+-   * {@link #getMostRecentRevisionNumber()} once and reuse it when resolving related timestamps.
++   * {@link #getMostRecentRevisionNumber()} once and reuse it when resolving related timestamps. Once
++   * older revisions were dropped, a point in time before the oldest remaining revision's commit is
++   * refused.
+    *
+    * @param pointInTime the point in time
+    * @param revisionCeiling the inclusive upper bound on committed revision numbers
+    * @return the revision number valid at that time, bounded by {@code revisionCeiling}
+    * @throws NullPointerException if {@code pointInTime} is {@code null}
+    * @throws IllegalArgumentException if the ceiling is negative or exceeds the latest committed
+-   *         revision
++   *         revision, or if older revisions were dropped and {@code pointInTime} lies before the
++   *         commit of {@link #getOldestRevisionNumber()}
+    * @throws IllegalStateException if this resource session is closed
+    */
+   int getRevisionNumber(Instant pointInTime, int revisionCeiling);
+@@ -458,6 +477,28 @@ public interface ResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W exten
+    */
+   int getMostRecentRevisionNumber();
+ 
++  /**
++   * Get the oldest revision the resource holds. It is {@code 0}, the bootstrap revision, unless older
++   * revisions were dropped through {@link Database#dropRevisionsBefore(String, int)}; then it is the
++   * revision passed there. Opening an older revision throws an {@link IllegalArgumentException}.
++   *
++   * @return the oldest revision number
++   */
++  default int getOldestRevisionNumber() {
++    return 0;
++  }
++
++  /**
++   * Get the first revision histories of the resource and its items start at: revision {@code 1}
++   * (revision {@code 0} is the empty bootstrap) or, once older revisions were dropped,
++   * {@link #getOldestRevisionNumber()}.
++   *
++   * @return the first revision a history reports
++   */
++  default int getFirstRevisionNumber() {
++    return Math.max(1, getOldestRevisionNumber());
++  }
++
+   /**
+    * Returns {@link ResourceConfiguration} that is bound to the session.
+    *
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/AllTimeAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/AllTimeAxis.java
+index 78d2b8e..be6da6e 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/AllTimeAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/AllTimeAxis.java
+@@ -55,7 +55,9 @@ public final class AllTimeAxis<R extends NodeReadOnlyTrx & NodeCursor, W extends
+     // avoids opening one NodeReadOnlyTrx (UberPage navigation, RevisionRootPage load,
+     // indirect-page traversal) per useless revision.
+     final int[] revs = RecordRevisionsLookup.revisionsFor(rtx, nodeKey);
+-    revision = revs == null ? 1 : revs[0];
++    revision = revs == null
++        ? resourceSession.getFirstRevisionNumber()
++        : revs[0];
+   }
+ 
+   @Override
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/FirstAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/FirstAxis.java
+index cfe3417..49322bc 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/FirstAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/FirstAxis.java
+@@ -42,7 +42,7 @@ public final class FirstAxis<R extends NodeReadOnlyTrx & NodeCursor, W extends N
+   protected R computeNext() {
+     if (first) {
+       first = false;
+-      final R rtx = resourceSession.beginNodeReadOnlyTrx(1);
++      final R rtx = resourceSession.beginNodeReadOnlyTrx(resourceSession.getFirstRevisionNumber());
+       if (rtx.moveTo(nodeKey)) {
+         return rtx;
+       } else {
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PastAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PastAxis.java
+index df790e9..7613956 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PastAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PastAxis.java
+@@ -28,6 +28,9 @@ public final class PastAxis<R extends NodeReadOnlyTrx & NodeCursor, W extends No
+   /** The revision number. */
+   private int revision;
+ 
++  /** The oldest revision the axis visits. */
++  private final int oldestRevision;
++
+   /** Node key to lookup and retrieve. */
+   private final long nodeKey;
+ 
+@@ -51,6 +54,7 @@ public final class PastAxis<R extends NodeReadOnlyTrx & NodeCursor, W extends No
+   public PastAxis(final ResourceSession<R, W> resourceSession, final R rtx, final IncludeSelf includeSelf) {
+     this.resourceSession = requireNonNull(resourceSession);
+     revision = 0;
++    oldestRevision = resourceSession.getFirstRevisionNumber();
+     nodeKey = rtx.getNodeKey();
+     revision = requireNonNull(includeSelf) == IncludeSelf.YES
+         ? rtx.getRevisionNumber()
+@@ -59,7 +63,7 @@ public final class PastAxis<R extends NodeReadOnlyTrx & NodeCursor, W extends No
+ 
+   @Override
+   protected R computeNext() {
+-    if (revision > 0) {
++    if (revision >= oldestRevision) {
+       final R rtx = resourceSession.beginNodeReadOnlyTrx(revision);
+       revision--;
+ 
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedAllTimeAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedAllTimeAxis.java
+index 59467b8..d006f22 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedAllTimeAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedAllTimeAxis.java
+@@ -41,7 +41,7 @@ public final class PrefetchedAllTimeAxis<R extends NodeReadOnlyTrx & NodeCursor,
+     this.resourceSession = requireNonNull(resourceSession);
+     final long nodeKey = rtx.getNodeKey();
+     final int maxRevision = resourceSession.getMostRecentRevisionNumber();
+-    final int[] cursor = new int[] {1};
++    final int[] cursor = new int[] {resourceSession.getFirstRevisionNumber()};
+     this.prefetcher = new RevisionPrefetcher<>(resourceSession, nodeKey, () -> {
+       final int next = cursor[0];
+       if (next > maxRevision) {
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedPastAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedPastAxis.java
+index 21bb124..a1363e2 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedPastAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PrefetchedPastAxis.java
+@@ -37,10 +37,11 @@ public final class PrefetchedPastAxis<R extends NodeReadOnlyTrx & NodeCursor,
+     final int startRevision = requireNonNull(includeSelf) == IncludeSelf.YES
+         ? rtx.getRevisionNumber()
+         : rtx.getRevisionNumber() - 1;
++    final int oldestRevision = resourceSession.getFirstRevisionNumber();
+     final int[] cursor = new int[] {startRevision};
+     this.prefetcher = new RevisionPrefetcher<>(resourceSession, nodeKey, () -> {
+       final int next = cursor[0];
+-      if (next < 1) {
++      if (next < oldestRevision) {
+         return -1;
+       }
+       cursor[0] = next - 1;
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PreviousAxis.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PreviousAxis.java
+index 6d5c3d0..89bcfa6 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PreviousAxis.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/PreviousAxis.java
+@@ -43,7 +43,7 @@ public final class PreviousAxis<R extends NodeReadOnlyTrx & NodeCursor, W extend
+ 
+   @Override
+   protected R computeNext() {
+-    if (revision > 0 && first) {
++    if (revision >= resourceSession.getFirstRevisionNumber() && first) {
+       first = false;
+       final R rtx = resourceSession.beginNodeReadOnlyTrx(revision);
+       if (rtx.moveTo(nodeKey)) {
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/RecordRevisionsLookup.java b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/RecordRevisionsLookup.java
+index a1b2722..8350509 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/RecordRevisionsLookup.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/axis/temporal/RecordRevisionsLookup.java
+@@ -1,11 +1,15 @@
+ package io.sirix.axis.temporal;
+ 
+ import io.sirix.api.NodeReadOnlyTrx;
++import io.sirix.api.ResourceSession;
++import io.sirix.api.StorageEngineReader;
+ import io.sirix.index.IndexType;
+ import io.sirix.node.RevisionReferencesNode;
+ import io.sirix.node.interfaces.DataRecord;
+ import org.jspecify.annotations.Nullable;
+ 
++import java.util.function.BooleanSupplier;
++
+ /**
+  * Reads the {@link IndexType#RECORD_TO_REVISIONS} index to discover the set of
+  * revisions in which a record was created or modified.
+@@ -38,9 +42,10 @@ public final class RecordRevisionsLookup {
+    * {@code RECORD_TO_REVISIONS} index entry for the key (either because
+    * {@code storeNodeHistory} is disabled, or the record never existed).
+    *
+-   * <p>The returned array is the live array stored on the
+-   * {@link RevisionReferencesNode} — callers must treat it as read-only.
+-   * Mutating it would corrupt the index.
++   * <p>
++   * The returned array is the live array stored on the {@link RevisionReferencesNode}, or a filtered
++   * copy of it when revisions were dropped — callers must treat it as read-only either way. Mutating
++   * the live array would corrupt the index.
+    */
+   public static int @Nullable [] revisionsFor(final NodeReadOnlyTrx rtx, final long nodeKey) {
+     // Resources without storeNodeHistory have no RECORD_TO_REVISIONS index. The
+@@ -57,7 +62,86 @@ public final class RecordRevisionsLookup {
+       // unrelated bytes as a revisions array.
+       return null;
+     }
+-    final int[] revs = rrn.getRevisions();
+-    return (revs == null || revs.length == 0) ? null : revs;
++    return remainingRevisions(rrn, rtx.getResourceSession(), nodeKey);
++  }
++
++  /**
++   * The revisions of an index entry that the resource still holds. The index keeps the revision
++   * numbers it was written with; every reader of it maps revisions dropped by
++   * {@code Database.dropRevisionsBefore(String, int)} through this method, see
++   * {@link #retainedRevisions(int[], int, BooleanSupplier)}.
++   *
++   * @param entry the {@link IndexType#RECORD_TO_REVISIONS} entry of {@code nodeKey}
++   * @param session the resource session
++   * @param nodeKey the record's node key
++   * @return the entry's live, read-only array when it names no dropped revision, a new array when it
++   *         does, or {@code null} when no revision is left
++   */
++  public static int @Nullable [] remainingRevisions(final RevisionReferencesNode entry,
++      final ResourceSession<?, ?> session, final long nodeKey) {
++    final int[] revs = entry.getRevisions();
++    if (revs == null || revs.length == 0) {
++      return null;
++    }
++    final int oldestRevision = session.getOldestRevisionNumber();
++    if (revs[0] >= oldestRevision) {
++      // Nothing was dropped below this record's history: no copy and no existence check.
++      return revs;
++    }
++    final int[] retained = retainedRevisions(revs, oldestRevision, () -> existsIn(session, oldestRevision, nodeKey));
++    return retained.length == 0
++        ? null
++        : retained;
++  }
++
++  /**
++   * Whether the record exists in {@code revision}, read through a lightweight
++   * {@link StorageEngineReader} (no {@link NodeReadOnlyTrx} wrapper).
++   *
++   * @param session the resource session
++   * @param revision the revision to look in
++   * @param nodeKey the record's node key
++   * @return {@code true} if the record exists and is not deleted in {@code revision}
++   */
++  public static boolean existsIn(final ResourceSession<?, ?> session, final int revision, final long nodeKey) {
++    try (final StorageEngineReader reader = session.createStorageEngineReader(revision)) {
++      return reader.getRecord(nodeKey, IndexType.DOCUMENT, -1) != null;
++    }
++  }
++
++  /**
++   * Restrict an ascending list of revisions in which a record was created or modified to the
++   * revisions a resource still holds. Every revision older than {@code oldestRevision} is dropped
++   * from the list; if one was, the version it wrote may still be visible in {@code oldestRevision},
++   * so {@code oldestRevision} takes its place unless the list already names it or the record no
++   * longer exists there (it was removed before).
++   *
++   * @param revisions ascending revisions, read-only
++   * @param oldestRevision the oldest revision the resource holds
++   * @param existsInOldest whether the record exists in {@code oldestRevision}; asked only when a
++   *        dropped revision is followed by none that names {@code oldestRevision}
++   * @return {@code revisions} itself when it names no dropped revision, a new, possibly empty, array
++   *         otherwise
++   */
++  public static int[] retainedRevisions(final int[] revisions, final int oldestRevision,
++      final BooleanSupplier existsInOldest) {
++    int dropped = 0;
++    while (dropped < revisions.length && revisions[dropped] < oldestRevision) {
++      dropped++;
++    }
++    if (dropped == 0) {
++      return revisions;
++    }
++    final boolean namesOldest = dropped < revisions.length && revisions[dropped] == oldestRevision;
++    final int retained = revisions.length - dropped;
++    if (namesOldest || !existsInOldest.getAsBoolean()) {
++      final int[] result = new int[retained];
++      System.arraycopy(revisions, dropped, result, 0, retained);
++      return result;
++    }
++    final int[] result = new int[retained + 1];
++    result[0] = oldestRevision;
++    System.arraycopy(revisions, dropped, result, 1, retained);
++    return result;
+   }
+ }
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java b/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
+index 8a43aca..305d65c 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
+@@ -511,6 +511,14 @@ public final class RevisionRootPage extends AbstractForwardingPage {
+     this.revisionTimestamp = revisionTimestamp;
+   }
+ 
++  /**
++   * Serialize this already committed page with its own commit timestamp instead of the current time.
++   * Used when a committed revision is rewritten into another storage file unchanged.
++   */
++  public void retainCommittedTimestamp() {
++    this.commitTimestamp = Instant.ofEpochMilli(revisionTimestamp);
++  }
++
+   public int getCurrentMaxLevelOfDocumentIndexIndirectPages() {
+     return currentMaxLevelOfDocumentIndexIndirectPages;
+   }
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/AbstractSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/AbstractSerializer.java
+index 1fe8cd6..66f88b8 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/AbstractSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/AbstractSerializer.java
+@@ -175,15 +175,10 @@ public abstract class AbstractSerializer<R extends NodeReadOnlyTrx & NodeCursor,
+       return null;
+     }
+ 
+-    final int nrOfRevisions = revisions.length;
+-    final int length = (nrOfRevisions == 1 && revisions[0] < 0)
+-        ? session.getMostRecentRevisionNumber()
+-        : nrOfRevisions;
+-
+-    for (int i = 1; i <= length; i++) {
+-      try (final R rtx = session.beginNodeReadOnlyTrx((nrOfRevisions == 1 && revisions[0] < 0)
+-          ? i
+-          : revisions[i - 1])) {
++    final int length = SerializedRevisions.count(revisions, session);
++
++    for (int i = 0; i < length; i++) {
++      try (final R rtx = session.beginNodeReadOnlyTrx(SerializedRevisions.at(revisions, session, i))) {
+         serializeRevision(rtx, false);
+       }
+     }
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/SerializedRevisions.java b/bundles/sirix-core/src/main/java/io/sirix/service/SerializedRevisions.java
+new file mode 100644
+index 0000000..0f0b7d1
+--- /dev/null
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/SerializedRevisions.java
+@@ -0,0 +1,68 @@
++package io.sirix.service;
++
++import io.sirix.api.ResourceSession;
++
++/**
++ * The revisions a serializer writes. A single negative entry in the requested revisions stands for
++ * all revisions: revision {@code 1}, or the oldest revision the resource holds once older revisions
++ * were dropped, through the most recent revision.
++ */
++public final class SerializedRevisions {
++
++  private SerializedRevisions() {
++    throw new AssertionError();
++  }
++
++  /**
++   * Whether the requested revisions stand for all revisions.
++   *
++   * @param revisions the requested revisions
++   * @return {@code true} for a single negative entry
++   */
++  public static boolean isAll(final int[] revisions) {
++    return revisions.length == 1 && revisions[0] < 0;
++  }
++
++  /**
++   * The number of revisions written for the requested revisions.
++   *
++   * @param revisions the requested revisions
++   * @param session the resource session
++   * @return the number of revisions
++   */
++  public static int count(final int[] revisions, final ResourceSession<?, ?> session) {
++    return isAll(revisions)
++        ? session.getMostRecentRevisionNumber() - session.getFirstRevisionNumber() + 1
++        : revisions.length;
++  }
++
++  /**
++   * The revision written at a position.
++   *
++   * @param revisions the requested revisions
++   * @param session the resource session
++   * @param index the position, from {@code 0} to {@link #count(int[], ResourceSession)} exclusive
++   * @return the revision number
++   */
++  public static int at(final int[] revisions, final ResourceSession<?, ?> session, final int index) {
++    return isAll(revisions)
++        ? session.getFirstRevisionNumber() + index
++        : revisions[index];
++  }
++
++  /**
++   * All revisions as an explicit ascending list.
++   *
++   * @param session the resource session
++   * @return the revisions from {@link ResourceSession#getFirstRevisionNumber()} through the most
++   *         recent revision
++   */
++  public static int[] all(final ResourceSession<?, ?> session) {
++    final int first = session.getFirstRevisionNumber();
++    final int[] all = new int[Math.max(0, session.getMostRecentRevisionNumber() - first + 1)];
++    for (int i = 0; i < all.length; i++) {
++      all[i] = first + i;
++    }
++    return all;
++  }
++}
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/json/BasicJsonDiff.java b/bundles/sirix-core/src/main/java/io/sirix/service/json/BasicJsonDiff.java
+index 9446906..6b6106a 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/json/BasicJsonDiff.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/json/BasicJsonDiff.java
+@@ -108,6 +108,26 @@ public final class BasicJsonDiff implements DiffObserver, JsonDiff {
+         false);
+   }
+ 
++  /**
++   * Generate the same unpruned compact diff as {@link #generateDiffForReplay}, in the sidecar format
++   * a commit writes to {@code update-operations} (with integrity metadata), so it can stand in for a
++   * sidecar the commit did not write.
++   *
++   * @param session the resource session to use
++   * @param oldRevisionNumber the source revision before the changes
++   * @param newRevisionNumber the source revision after the changes
++   * @return the sidecar document
++   */
++  public String generateSidecar(final JsonResourceSession session, final int oldRevisionNumber,
++      final int newRevisionNumber) {
++    computeDiff(session, oldRevisionNumber, newRevisionNumber, 0, 0, DiffOptimized.NO);
++    if (!diffs.isEmpty()) {
++      expandRetainedFragments(session, oldRevisionNumber, newRevisionNumber);
++    }
++    return new JsonDiffSerializer(this.databaseName, session, oldRevisionNumber, newRevisionNumber,
++        diffs).serializeSidecar();
++  }
++
+   private void computeDiff(final JsonResourceSession session, final int oldRevisionNumber, final int newRevisionNumber,
+       final long startNodeKey, final long maxDepth, final DiffOptimized optimized) {
+     diffs.clear();
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonLimitedSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonLimitedSerializer.java
+index 22fd982..0a31615 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonLimitedSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonLimitedSerializer.java
+@@ -25,6 +25,7 @@ import io.sirix.api.json.JsonNodeReadOnlyTrx;
+ import io.sirix.api.json.JsonResourceSession;
+ import io.sirix.io.PageHasher;
+ import io.sirix.node.NodeKind;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.settings.Fixed;
+ import io.sirix.utils.LogWrapper;
+ import org.slf4j.LoggerFactory;
+@@ -102,7 +103,10 @@ public final class JsonLimitedSerializer implements Callable<Void> {
+     this.maxLevel = builder.maxLevel;
+     this.maxChildren = builder.maxChildren;
+     this.maxNodes = builder.maxNodes;
+-    this.revisions = builder.revisions;
++    // A single negative revision stands for every revision the resource still holds.
++    this.revisions = SerializedRevisions.isAll(builder.revisions)
++        ? SerializedRevisions.all(session)
++        : builder.revisions;
+     this.indent = builder.indent;
+     this.indentSpaces = builder.indentSpaces;
+     this.withMetaData = builder.withMetaData;
+@@ -837,8 +841,7 @@ public final class JsonLimitedSerializer implements Callable<Void> {
+   }
+ 
+   private boolean hasMoreRevisionsToSerialize(JsonNodeReadOnlyTrx rtx) {
+-    return rtx.getRevisionNumber() < revisions[revisions.length - 1] || (revisions.length == 1 && revisions[0] == -1
+-        && rtx.getRevisionNumber() < rtx.getResourceSession().getMostRecentRevisionNumber());
++    return rtx.getRevisionNumber() < revisions[revisions.length - 1];
+   }
+ 
+   // ═══════════════════════════════════════════════════════════════════
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonRecordSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonRecordSerializer.java
+index c3e6162..ebc5151 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonRecordSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonRecordSerializer.java
+@@ -4,6 +4,7 @@ import io.sirix.api.ResourceSession;
+ import io.sirix.api.json.JsonNodeReadOnlyTrx;
+ import io.sirix.api.json.JsonResourceSession;
+ import io.brackit.query.util.serialize.Serializer;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.service.xml.serialize.XmlSerializerProperties;
+ 
+ import java.io.IOException;
+@@ -454,10 +455,7 @@ public final class JsonRecordSerializer implements Callable<Void> {
+   }
+ 
+   private void serializeRecords() {
+-    final int nrOfRevisions = revisions.length;
+-    final int length = (nrOfRevisions == 1 && revisions[0] < 0)
+-        ? resourceMgr.getMostRecentRevisionNumber()
+-        : nrOfRevisions;
++    final int length = SerializedRevisions.count(revisions, resourceMgr);
+ 
+     try {
+       final boolean envelope = length > 1;
+@@ -465,13 +463,11 @@ public final class JsonRecordSerializer implements Callable<Void> {
+         out.append("{\"sirix\":[");
+       }
+ 
+-      for (int i = 1; i <= length; i++) {
+-        final int currentRevision = (nrOfRevisions == 1 && revisions[0] < 0)
+-            ? i
+-            : revisions[i - 1];
++      for (int i = 0; i < length; i++) {
++        final int currentRevision = SerializedRevisions.at(revisions, resourceMgr, i);
+         try (final JsonNodeReadOnlyTrx rtx = resourceMgr.beginNodeReadOnlyTrx(currentRevision)) {
+           if (envelope) {
+-            if (i > 1) {
++            if (i > 0) {
+               out.append(',');
+             }
+             out.append("{\"revisionNumber\":").append(Integer.toString(rtx.getRevisionNumber()));
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonSerializer.java
+index 719adf7..fe490b6 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonSerializer.java
+@@ -33,6 +33,7 @@ import io.sirix.axis.IncludeSelf;
+ import io.sirix.io.PageHasher;
+ import io.sirix.node.NodeKind;
+ import io.sirix.service.AbstractSerializer;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.service.xml.serialize.XmlSerializerProperties;
+ import io.sirix.settings.Constants;
+ import io.sirix.settings.Fixed;
+@@ -206,21 +207,10 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+                 "XQuery-result serialization with maxLevel/maxChildren/maxNodes limits is not supported: "
+                     + "JsonLimitedSerializer lacks the named-member result wrap (see emitRevisionStartNode).");
+           }
+-          // Expand the "serialize all revisions" convention (revisions[0] < 0) into an explicit
+-          // 1..mostRecentRevision list, mirroring AbstractSerializer.call(). JsonLimitedSerializer
+-          // opens the revision numbers verbatim (no < 0 handling), so without this it would attempt
+-          // beginNodeReadOnlyTrx(-1) and fail.
+-          int[] effectiveRevisions = revisions;
+-          if (revisions.length == 1 && revisions[0] < 0) {
+-            final int mostRecent = resourceSession.getMostRecentRevisionNumber();
+-            effectiveRevisions = new int[mostRecent];
+-            for (int r = 0; r < mostRecent; r++) {
+-              effectiveRevisions[r] = r + 1;
+-            }
+-          }
+-          // Use JsonLimitedSerializer for proper limit handling
++          // Use JsonLimitedSerializer for proper limit handling; it expands the all-revisions
++          // convention itself.
+           JsonLimitedSerializer.Builder limitedBuilder =
+-              new JsonLimitedSerializer.Builder(resourceSession, out, effectiveRevisions).startNodeKey(startNodeKey)
++              new JsonLimitedSerializer.Builder(resourceSession, out, revisions).startNodeKey(startNodeKey)
+                                                                                 .maxLevel(hasLevelLimit
+                                                                                     ? (int) maxLevelLimit
+                                                                                     : 0)
+@@ -778,9 +768,7 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+   @Override
+   protected void emitStartDocument() {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (length > 1) {
+         appendObjectStart(true);
+@@ -801,9 +789,7 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+   @Override
+   protected void emitEndDocument() {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (length > 1) {
+         if (indent) {
+@@ -824,9 +810,7 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+       quotedKeyCache.clear();
+     }
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (emitXQueryResultSequence || length > 1) {
+         appendObjectStart(rtx.hasChildren())
+@@ -902,9 +886,7 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+   @Override
+   protected void emitRevisionEndNode(final JsonNodeReadOnlyTrx rtx) {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (emitXQueryResultSequence || length > 1) {
+         if (rtx.moveToDocumentRoot() && rtx.hasFirstChild() && !stack.isEmpty())
+@@ -926,7 +908,7 @@ public final class JsonSerializer extends AbstractSerializer<JsonNodeReadOnlyTrx
+   }
+ 
+   private boolean hasMoreRevisionsToSerialize(final JsonNodeReadOnlyTrx rtx) {
+-    return rtx.getRevisionNumber() < revisions[revisions.length - 1] || (revisions.length == 1 && revisions[0] == -1
++    return rtx.getRevisionNumber() < revisions[revisions.length - 1] || (SerializedRevisions.isAll(revisions)
+         && rtx.getRevisionNumber() < rtx.getResourceSession().getMostRecentRevisionNumber());
+   }
+ 
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/AbstractSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/AbstractSerializer.java
+index e531a53..461bf76 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/AbstractSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/AbstractSerializer.java
+@@ -29,6 +29,7 @@ import io.sirix.axis.DescendantAxis;
+ import io.sirix.axis.IncludeSelf;
+ import io.sirix.exception.SirixException;
+ import io.sirix.node.NodeKind;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.settings.Constants;
+ 
+ import java.util.ArrayDeque;
+@@ -116,15 +117,11 @@ public abstract class AbstractSerializer implements Callable<Void> {
+   public Void call() throws SirixException {
+     emitStartDocument();
+ 
+-    final int nrOfRevisions = revisions.length;
+-    final int length = (nrOfRevisions == 1 && revisions[0] < 0)
+-        ? resourceSession.getMostRecentRevisionNumber()
+-        : nrOfRevisions;
++    final int length = SerializedRevisions.count(revisions, resourceSession);
+ 
+-    for (int i = 1; i <= length; i++) {
+-      try (final XmlNodeReadOnlyTrx rtx = resourceSession.beginNodeReadOnlyTrx((nrOfRevisions == 1 && revisions[0] < 0)
+-          ? i
+-          : revisions[i - 1])) {
++    for (int i = 0; i < length; i++) {
++      try (final XmlNodeReadOnlyTrx rtx =
++          resourceSession.beginNodeReadOnlyTrx(SerializedRevisions.at(revisions, resourceSession, i))) {
+         emitRevisionStartTag(rtx);
+ 
+         rtx.moveTo(mNodeKey);
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/SAXSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/SAXSerializer.java
+index 83a07ca..cd70ac6 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/SAXSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/SAXSerializer.java
+@@ -31,6 +31,7 @@ import io.sirix.api.xml.XmlNodeTrx;
+ import io.sirix.api.xml.XmlResourceSession;
+ import io.sirix.exception.SirixException;
+ import io.sirix.service.AbstractSerializer;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.utils.LogWrapper;
+ import io.brackit.query.atomic.QNm;
+ import org.slf4j.LoggerFactory;
+@@ -120,9 +121,7 @@ public final class SAXSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+ 
+   @Override
+   protected void emitRevisionStartNode(final XmlNodeReadOnlyTrx rtx) {
+-    final int length = (revisions.length == 1 && revisions[0] < 0)
+-        ? session.getMostRecentRevisionNumber()
+-        : revisions.length;
++    final int length = SerializedRevisions.count(revisions, session);
+ 
+     if (length > 1) {
+       final AttributesImpl atts = new AttributesImpl();
+@@ -137,9 +136,7 @@ public final class SAXSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+ 
+   @Override
+   protected void emitRevisionEndNode(final XmlNodeReadOnlyTrx rtx) {
+-    final int length = (revisions.length == 1 && revisions[0] < 0)
+-        ? (int) session.getMostRecentRevisionNumber()
+-        : revisions.length;
++    final int length = SerializedRevisions.count(revisions, session);
+ 
+     if (length > 1) {
+       try {
+@@ -275,9 +272,7 @@ public final class SAXSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+     try {
+       contentHandler.startDocument();
+ 
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (length > 1) {
+         final String ns = "https://sirix.io";
+@@ -296,9 +291,7 @@ public final class SAXSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+   @Override
+   protected void emitEndDocument() {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? (int) session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (length > 1) {
+         contentHandler.endElement("sdb", "sirix", "sdb:sirix");
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/XmlSerializer.java b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/XmlSerializer.java
+index 5702a9b..874811c 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/XmlSerializer.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/service/xml/serialize/XmlSerializer.java
+@@ -50,6 +50,7 @@ import io.sirix.api.xml.XmlNodeTrx;
+ import io.sirix.api.xml.XmlResourceSession;
+ import io.sirix.node.NodeKind;
+ import io.sirix.service.AbstractSerializer;
++import io.sirix.service.SerializedRevisions;
+ import io.sirix.settings.CharsForSerializing;
+ import io.sirix.settings.Constants;
+ import io.sirix.utils.SirixFiles;
+@@ -197,7 +198,7 @@ public final class XmlSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+           if (serializeId || metaData) {
+             if (serializeRest) {
+               out.write(CharsForSerializing.REST_PREFIX.getBytes());
+-            } else if (revisions.length > 1 || (revisions.length == 1 && revisions[0] == -1)) {
++            } else if (revisions.length > 1 || SerializedRevisions.isAll(revisions)) {
+               out.write(CharsForSerializing.SID_PREFIX.getBytes());
+             } else {
+               out.write(CharsForSerializing.SPACE.getBytes());
+@@ -346,9 +347,7 @@ public final class XmlSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+         }
+       }
+ 
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (serializeRestSequence || length > 1) {
+         if (serializeRestSequence) {
+@@ -370,9 +369,7 @@ public final class XmlSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+   @Override
+   protected void emitEndDocument() {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (serializeRestSequence || length > 1) {
+         if (indent) {
+@@ -396,9 +393,7 @@ public final class XmlSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+   @Override
+   protected void emitRevisionStartNode(final XmlNodeReadOnlyTrx rtx) {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (serializeRest || length > 1) {
+         indent();
+@@ -448,9 +443,7 @@ public final class XmlSerializer extends AbstractSerializer<XmlNodeReadOnlyTrx,
+   @Override
+   protected void emitRevisionEndNode(final XmlNodeReadOnlyTrx rtx) {
+     try {
+-      final int length = (revisions.length == 1 && revisions[0] < 0)
+-          ? session.getMostRecentRevisionNumber()
+-          : revisions.length;
++      final int length = SerializedRevisions.count(revisions, session);
+ 
+       if (serializeRest || length > 1) {
+         if (rtx.moveToDocumentRoot() && rtx.hasFirstChild())
+diff --git a/bundles/sirix-mcp/src/main/java/io/sirix/mcp/ToolHandlers.java b/bundles/sirix-mcp/src/main/java/io/sirix/mcp/ToolHandlers.java
+index ce05d4f..14065a4 100644
+--- a/bundles/sirix-mcp/src/main/java/io/sirix/mcp/ToolHandlers.java
++++ b/bundles/sirix-mcp/src/main/java/io/sirix/mcp/ToolHandlers.java
+@@ -138,7 +138,9 @@ public final class ToolHandlers {
+         info.put("latestRevision", latestRevision);
+ 
+         if (latestRevision > 1) {
+-          final List<RevisionInfo> history = session.getHistory(latestRevision, 1);
++          // Revisions older than the oldest one may have been dropped; "created" is then the oldest kept one.
++          final int oldestRevision = session.getFirstRevisionNumber();
++          final List<RevisionInfo> history = session.getHistory(latestRevision, oldestRevision);
+           if (!history.isEmpty()) {
+             info.put("lastModified", history.getFirst().getRevisionTimestamp().toString());
+             info.put("created", history.getLast().getRevisionTimestamp().toString());
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/FirstExisting.java b/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/FirstExisting.java
+index 5be7142..d81a999 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/FirstExisting.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/FirstExisting.java
+@@ -7,6 +7,7 @@ import io.brackit.query.function.json.JSONFun;
+ import io.brackit.query.jdm.Sequence;
+ import io.brackit.query.jdm.Signature;
+ import io.brackit.query.module.StaticContext;
++import io.sirix.axis.temporal.RecordRevisionsLookup;
+ import io.sirix.index.IndexType;
+ import io.sirix.node.RevisionReferencesNode;
+ import io.sirix.query.json.JsonDBItem;
+@@ -48,14 +49,17 @@ public final class FirstExisting extends AbstractFunction {
+     final RevisionReferencesNode indexNode =
+         item.getTrx().getStorageEngineReader().getRecord(item.getNodeKey(), IndexType.RECORD_TO_REVISIONS, 0);
+ 
+-    if (indexNode != null) {
+-      final var revision = indexNode.getRevisions()[0];
+-      final var rtx = resourceSession.beginNodeReadOnlyTrx(revision);
++    final int[] revisions = indexNode == null
++        ? null
++        : RecordRevisionsLookup.remainingRevisions(indexNode, resourceSession, item.getNodeKey());
++    if (revisions != null) {
++      final var rtx = resourceSession.beginNodeReadOnlyTrx(revisions[0]);
+       rtx.moveTo(item.getNodeKey());
+       return new JsonItemFactory().getSequence(rtx, item.getCollection());
+     }
+ 
+-    for (int revisionNumber = 1; revisionNumber <= resourceSession.getMostRecentRevisionNumber(); revisionNumber++) {
++    for (int revisionNumber =
++        resourceSession.getFirstRevisionNumber(); revisionNumber <= resourceSession.getMostRecentRevisionNumber(); revisionNumber++) {
+       final var rtx = resourceSession.beginNodeReadOnlyTrx(revisionNumber);
+       if (rtx.moveTo(item.getNodeKey())) {
+         return new JsonItemFactory().getSequence(rtx, item.getCollection());
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/LastExisting.java b/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/LastExisting.java
+index 1818c2c..5c87232 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/LastExisting.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/function/jn/temporal/LastExisting.java
+@@ -10,6 +10,7 @@ import io.brackit.query.jdm.Signature;
+ import io.brackit.query.jdm.json.JsonItem;
+ import io.brackit.query.module.StaticContext;
+ import io.sirix.api.json.JsonResourceSession;
++import io.sirix.axis.temporal.RecordRevisionsLookup;
+ import io.sirix.index.IndexType;
+ import io.sirix.node.RevisionReferencesNode;
+ import io.sirix.query.json.JsonDBItem;
+@@ -56,8 +57,12 @@ public final class LastExisting extends AbstractFunction {
+       throw new QueryException(new QNm(e.getMessage()), e);
+     }
+ 
+-    if (indexNode != null) {
+-      final var revision = indexNode.getRevisions()[indexNode.getRevisions().length - 1];
++    final int oldestRevision = resourceSession.getFirstRevisionNumber();
++    final int[] revisions = indexNode == null
++        ? null
++        : RecordRevisionsLookup.remainingRevisions(indexNode, resourceSession, item.getNodeKey());
++    if (revisions != null) {
++      final var revision = revisions[revisions.length - 1];
+       final var rtx = resourceSession.beginNodeReadOnlyTrx(revision);
+       final var hasMoved = rtx.moveTo(item.getNodeKey());
+ 
+@@ -71,11 +76,17 @@ public final class LastExisting extends AbstractFunction {
+           return new JsonItemFactory().getSequence(rtx, item.getCollection());
+         }
+       } else {
++        rtx.close();
++        if (revision - 1 < oldestRevision) {
++          // Removed in the oldest revision left; it only existed in dropped revisions.
++          return null;
++        }
+         return getJsonItem(item, revision - 1, resourceSession);
+       }
+     }
+ 
+-    for (int revisionNumber = resourceSession.getMostRecentRevisionNumber(); revisionNumber > 0; revisionNumber--) {
++    for (int revisionNumber =
++        resourceSession.getMostRecentRevisionNumber(); revisionNumber >= oldestRevision; revisionNumber--) {
+       final var rtx = resourceSession.beginNodeReadOnlyTrx(revisionNumber);
+       if (rtx.moveTo(item.getNodeKey())) {
+         return new JsonItemFactory().getSequence(rtx, item.getCollection());
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/function/sdb/trx/ItemHistory.java b/bundles/sirix-query/src/main/java/io/sirix/query/function/sdb/trx/ItemHistory.java
+index 5ea92cf..498415c 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/function/sdb/trx/ItemHistory.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/function/sdb/trx/ItemHistory.java
+@@ -75,9 +75,31 @@ public final class ItemHistory extends AbstractFunction {
+       final Deque<Item> sequences = new ArrayDeque<>();
+       final var itemResourceSession = item.getTrx().getResourceSession();
+       int revision = itemResourceSession.getMostRecentRevisionNumber();
+-      while (revision > 0) {
+-        final NodeReadOnlyTrx rtxInRevision = resourceSession.beginNodeReadOnlyTrx(revision);
++      // Revisions older than the oldest one left were dropped. A version that was already current in
++      // the oldest revision left is reported there, like the node-history index reports it.
++      final int oldestRevision = itemResourceSession.getFirstRevisionNumber();
++      boolean inOldestRevision = false;
++      int previousRevisionInOldest = 0;
++      if (itemResourceSession.getOldestRevisionNumber() > 1) {
++        // Read once: the version current in the oldest revision left, if the item exists there.
++        try (final NodeReadOnlyTrx rtxInOldestRevision = resourceSession.beginNodeReadOnlyTrx(oldestRevision)) {
++          if (rtxInOldestRevision.moveTo(item.getNodeKey())) {
++            inOldestRevision = true;
++            previousRevisionInOldest = rtxInOldestRevision.getPreviousRevisionNumber();
++          }
++        }
++      }
++      while (revision >= oldestRevision) {
++        NodeReadOnlyTrx rtxInRevision = resourceSession.beginNodeReadOnlyTrx(revision);
+         if (rtxInRevision.moveTo(item.getNodeKey())) {
++          if (inOldestRevision && revision > oldestRevision
++              && rtxInRevision.getPreviousRevisionNumber() == previousRevisionInOldest) {
++            // The same version has the same previous revision.
++            rtxInRevision.close();
++            rtxInRevision = resourceSession.beginNodeReadOnlyTrx(oldestRevision);
++            rtxInRevision.moveTo(item.getNodeKey());
++            revision = oldestRevision;
++          }
+           if (rtxInRevision instanceof XmlNodeReadOnlyTrx) {
+             assert item instanceof XmlDBNode;
+             final var xmlDBNode = new XmlDBNode((XmlNodeReadOnlyTrx) rtxInRevision, ((XmlDBNode) item).getCollection());
+@@ -87,7 +109,12 @@ public final class ItemHistory extends AbstractFunction {
+             final var jsonItem = new JsonItemFactory().getSequence(trx, ((JsonDBItem) item).getCollection());
+             sequences.addFirst(jsonItem);
+           }
+-          revision = rtxInRevision.getPreviousRevisionNumber();
++          // The version before this one may have been written in a dropped revision; it is then the one
++          // current in the oldest revision left.
++          final int previousRevision = rtxInRevision.getPreviousRevisionNumber();
++          revision = previousRevision > 0 && previousRevision < oldestRevision && revision > oldestRevision
++              ? oldestRevision
++              : previousRevision;
+         } else {
+           rtxInRevision.close();
+           revision--;
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/json/AbstractJsonDBArray.java b/bundles/sirix-query/src/main/java/io/sirix/query/json/AbstractJsonDBArray.java
+index 62052be..7687760 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/json/AbstractJsonDBArray.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/json/AbstractJsonDBArray.java
+@@ -541,8 +541,9 @@ public abstract class AbstractJsonDBArray<T extends AbstractJsonDBArray<T>> exte
+ 
+     final NodeReadOnlyTrx otherTrx = other.getTrx();
+ 
+-    // Revision 0 is just the bootstrap revision and not accessed over here.
+-    return otherTrx.getRevisionNumber() == 1;
++    // Revision 0 is only the bootstrap revision, and older revisions may have been dropped: the
++    // first revision is the oldest one the resource still holds.
++    return otherTrx.getRevisionNumber() == otherTrx.getResourceSession().getFirstRevisionNumber();
+   }
+ 
+   /**
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/json/JsonDBObject.java b/bundles/sirix-query/src/main/java/io/sirix/query/json/JsonDBObject.java
+index 1c828eb..e911124 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/json/JsonDBObject.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/json/JsonDBObject.java
+@@ -375,8 +375,9 @@ public final class JsonDBObject extends AbstractItem
+ 
+     final NodeReadOnlyTrx otherTrx = other.getTrx();
+ 
+-    // Revision 0 is just the bootstrap revision and not accessed over here.
+-    return otherTrx.getRevisionNumber() == 1;
++    // Revision 0 is only the bootstrap revision, and older revisions may have been dropped: the
++    // first revision is the oldest one the resource still holds.
++    return otherTrx.getRevisionNumber() == otherTrx.getResourceSession().getFirstRevisionNumber();
+   }
+ 
+   @Override
+diff --git a/bundles/sirix-query/src/main/java/io/sirix/query/node/XmlDBNode.java b/bundles/sirix-query/src/main/java/io/sirix/query/node/XmlDBNode.java
+index 94eace5..e3cdf7e 100644
+--- a/bundles/sirix-query/src/main/java/io/sirix/query/node/XmlDBNode.java
++++ b/bundles/sirix-query/src/main/java/io/sirix/query/node/XmlDBNode.java
+@@ -1936,8 +1936,9 @@ public final class XmlDBNode extends AbstractTemporalNode<XmlDBNode> implements
+ 
+     final NodeReadOnlyTrx otherTrx = otherNode.getTrx();
+ 
+-    // Revision 0 is just the bootstrap revision and not accessed over here.
+-    return otherTrx.getRevisionNumber() == 1;
++    // Revision 0 is only the bootstrap revision, and older revisions may have been dropped: the
++    // first revision is the oldest one the resource still holds.
++    return otherTrx.getRevisionNumber() == otherTrx.getResourceSession().getFirstRevisionNumber();
+   }
+ 
+   /**
+diff --git a/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/Revisions.kt b/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/Revisions.kt
+index 8c716e7..84da304 100644
+--- a/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/Revisions.kt
++++ b/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/Revisions.kt
+@@ -41,10 +41,12 @@ class Revisions {
+                 // Validate instead of bare toInt(): "?revision=abc" previously threw a
+                 // NumberFormatException mapped to a generic 500, and out-of-range numbers
+                 // surfaced as low-level transaction errors. Both are client errors (400).
++                // The first revision is 1, or the oldest one left once older revisions were dropped.
+                 val revisionNumber = requireIntParam("revision", rev)
+-                if (revisionNumber < 1 || revisionNumber > manager.mostRecentRevisionNumber) {
++                val firstRevisionNumber = manager.firstRevisionNumber
++                if (revisionNumber < firstRevisionNumber || revisionNumber > manager.mostRecentRevisionNumber) {
+                     throw IllegalArgumentException(
+-                        "revision $revisionNumber out of range [1, ${manager.mostRecentRevisionNumber}]"
++                        "revision $revisionNumber out of range [$firstRevisionNumber, ${manager.mostRecentRevisionNumber}]"
+                     )
+                 }
+                 intArrayOf(revisionNumber)
+diff --git a/docs/DISK_FORMAT.md b/docs/DISK_FORMAT.md
+index 2b768b7..26b062e 100644
+--- a/docs/DISK_FORMAT.md
++++ b/docs/DISK_FORMAT.md
+@@ -22,6 +22,8 @@ A resource directory contains:
+ | `data/sirix.data` | Append-only page store + dual uber-page beacons |
+ | `data/sirix.revisions` | Fixed-slot revision index: 32-byte records (`IOStorage.revisionsFileOffset`) |
+ | resource settings JSON | Format identity: `binaryVersion`, byte-pipeline classes, `storageType`, `hashAlgorithm`, `verifyChecksumsOnRead` |
++| `oldest-revision` | Only after `Database.dropRevisionsBefore`: the oldest revision the resource holds, as ASCII decimal (see [Dropped revisions](#dropped-revisions)). Absent means every revision from `0` on is held. |
++| `.revision-retention/` | Only while a drop of revisions runs or after one was interrupted: the rewritten storage files and the `install` marker (see [Dropped revisions](#dropped-revisions)) |
+ 
+ Both binary files open with the 64-byte superblock (magic, layout version, endianness check,
+ file role, geometry, resource UUID, XXH3 checksum — see below); the *rest* of the format
+@@ -141,6 +143,35 @@ format-version discriminator, so older resources open under this build with no f
+ corruption error. (An all-zero real hash is remapped to a non-zero sentinel before storage so `0`
+ unambiguously means "legacy".)
+ 
++After `Database.dropRevisionsBefore`, the slots of the dropped revisions (from `0` up to the oldest
++retained revision, exclusive) are byte-for-byte copies of the oldest retained revision's record, so
++their `epochMillis` is that revision's commit time and no slot points into pages that are gone. The
++file is still indexed by revision number; which slots are dropped is recorded only in
++`oldest-revision`, never inferred from these copies. See [Dropped revisions](#dropped-revisions).
++
++### Dropped revisions
++
++`Database.dropRevisionsBefore(resource, oldest)` rewrites the revisions `oldest` up to the most recent
++one into new storage files and swaps them in (`io.sirix.access.RevisionRetention`):
++
++1. The new `sirix.data` and `sirix.revisions` are written into the work directory
++   `.revision-retention/data/` inside the resource directory. They hold exactly the pages the retained
++   revisions reach; the dropped slots of `sirix.revisions` are filled as described above. A JSON
++   resource whose oldest retained revision has no readable change file gets one staged in
++   `.revision-retention/update-operations/`.
++2. **Commit point:** the install marker `.revision-retention/install`, holding `oldest` as ASCII decimal,
++   is written to `install.pending`, forced, and renamed into place atomically.
++3. The new files replace the old ones. The index catalogue of the oldest retained revision becomes
++   `indexes/<oldest>.xml`, and the catalogues and change files only dropped revisions used are removed.
++   `oldest-revision` is written under a temporary name in the work directory, forced, and renamed into
++   the resource directory atomically. Then the work directory, marker included, is removed.
++
++Opening a resource first runs recovery: a work directory without `install` is discarded (the original
++files were never touched), one with `install` has step 3 finished. Every step of step 3 can run again, so
++once the marker exists, `oldest-revision` is always written before the work directory goes away.
++Resource sessions read the oldest revision from `oldest-revision`. They refuse to open older revisions,
++or points in time before the oldest revision's commit, and they start every history there.
++
+ ### Endianness
+ 
+ Page and record scalar IO is **little-endian pinned** (checklist item 1 — done). Raw payloads

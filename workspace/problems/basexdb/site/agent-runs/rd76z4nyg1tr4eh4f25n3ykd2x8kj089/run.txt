@@ -1,0 +1,11 @@
+Run ID: rd76z4nyg1tr4eh4f25n3ykd2x8kj089
+Solver: Orion
+Run: Orion #1
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 431710.0
+Compacted: yes
+Re-eval round: 
+Created: 2026-12-06 15:44 UTC
+Summary: The agent implemented substantial in-memory full-text and resource support and passed all 967 baseline tests, but passed only 11 of 14 new tests. Its resource backend does not fully preserve disk behavior for nested-path errors or trailing-slash self-renames. A separate offline dependency limitation prevented full-reactor compilation but did not cause the graded failures.

@@ -1,0 +1,62 @@
+{
+  "evaluators": [
+    "Orion"
+  ],
+  "isDiamond": false,
+  "presets": [
+    {
+      "cost": 16,
+      "description": "1 Nova run — fast iteration",
+      "id": "quick",
+      "label": "Quick Check",
+      "mix": [
+        {
+          "count": 1,
+          "evaluator": "Orion",
+          "solver": "Orion"
+        }
+      ]
+    },
+    {
+      "cost": 104,
+      "description": "4 Nova + 4 Orion + 4 Vega",
+      "id": "full",
+      "label": "Full Evaluation",
+      "mix": [
+        {
+          "count": 4,
+          "evaluator": "Orion",
+          "solver": "Orion"
+        },
+        {
+          "count": 4,
+          "evaluator": "Orion",
+          "solver": "Vega"
+        }
+      ]
+    },
+    {
+      "cost": 16,
+      "description": "Configure your own mix",
+      "id": "custom",
+      "label": "Custom",
+      "mix": [
+        {
+          "count": 1,
+          "evaluator": "Orion",
+          "solver": "Orion"
+        }
+      ]
+    }
+  ],
+  "solvers": [
+    {
+      "codename": "Vega",
+      "cost": 10
+    },
+    {
+      "codename": "Orion",
+      "cost": 16
+    }
+  ]
+}

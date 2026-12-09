@@ -1,0 +1,11 @@
+Run ID: rd77zajv6d7sqhbmczkee8swws8knvwq
+Solver: Vega
+Run: Vega #3 · re-eval 1
+Verdict: FAIL_UNVERIFIED
+Status: completed
+State: stale
+Sequence length: 636729.0
+Compacted: no
+Re-eval round: 1.0
+Created: 2026-12-07 00:18 UTC
+Summary: Graded by the tests alone (Existing tests: 967 of 967 passed; New tests: 12 of 14 passed). Trial QA has not reviewed this run yet.

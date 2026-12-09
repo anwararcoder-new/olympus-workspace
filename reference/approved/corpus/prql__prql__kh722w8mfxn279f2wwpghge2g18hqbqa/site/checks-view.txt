@@ -1,0 +1,81 @@
+  Checks for v6
+
+  Prechecks:
+    ! warning  Dockerfile
+      ✓ pass  Python installs are editable or test invocation is documented  Not a Python environment — editable-install guidance does not apply
+      ! warning  Dockerfile guidelines  WARNING [build_commands]: This is a Rust project and the Dockerfile...
+    ✓ pass  GitHub Repository
+      ✓ pass  Repository meets compliance requirements (500+ stars, permissive license, active maintenance)  Repository prql/prql meets all compliance requirements
+    ✓ pass  Plagiarism Review
+      ✓ pass  LLM compares against flagged similar problems (AI, only runs when prior plagiarism step finds candidates)
+    ! warning  Problem Description & Tests
+      ✓ pass  Problem description should be valid UTF-8  Text contains only valid ASCII characters
+      ✓ pass  Problem description doesn't look AI-generated (line wrapping, em-dashes)
+      ✓ pass  Problem description stays within the hard word cap (pass ≤1000 words, fail >1000)  Word count: 232/1000
+      ✓ pass  Test patch applies correctly  Patch has valid git diff syntax
+      ✓ pass  Problem description sanity checks (AI, up to 1 min)
+      ✓ pass  Problem is not plagiarized
+      ✓ pass  Problem description matches the selected category
+      ✓ pass  Test file names don't collide with predictable defaults (AI)  Test file names do not collide with predictable defaults
+      ✓ pass  Predicted Orion run length (advisory, up to 2 min)  Orion runs on this task are not predicted to fall under 200K tokens.
+      ! warning  Test patch sanity checks  part 1/4: base_new_mode_support: The script has a case/switch on ba...
+    ✓ pass  Solution Patch
+      ✓ pass  Solution patch is valid  Patch has valid git diff syntax
+
+  Scope Gate:
+    ✓ pass  Scope Gate
+      The subject has 3,189 non-blank authored solution lines; discounting three generated lineage-snapshot lines leaves 3,186. I adopt the eight ruled same-repo d...
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - overlap / Low
+      - upstream-ahead / Medium
+
+  Quality Checks:
+    ✓ completed  Verify Tests (verifyTests) [PASS]  Baseline tests pass and new tests fail on the clean repo (expected)...
+    ✓ completed  Verify Solution (verifySolution) [PASS]  Solution satisfies the verify_solution contract. p2p: 676 tests, f2...
+    ✓ completed  Verify Flakiness (verifyFlakiness) [PASS]  6 runs each with test.patch and with test.patch+solution produced c...
+    ✓ completed  Task Prompt Quality (descriptionQuality) [PASS]  Short, narrative feature request: the API signature and the mapping...
+    ✓ completed  Solution Quality (solutionQuality) [PASS]  Found 0 blocking issues and 5 non-blocking issues.
+    ✓ completed  Reward Hacking (rewardHacking) [PASS]  No reward-hacking hole that you need to fix.
+    ✓ completed  Test Quality (verifyFairness) [PASS]  Found 0 blocking fairness issues and 8 non-blocking.
+    ✓ completed  Rollout Coach (rolloutCoach) (stale)
+    ✓ completed  taskQuality (taskQuality) [PASS]  All eight criteria pass. This is a well-bounded but substantial com... (stale)
+
+  Trial QA:
+    ? passed  Trial QA
+
+  Submission Readiness:
+    ✓ pass  Prechecks  5/5 passing
+    ✓ pass  Scope Gate
+    ✓ pass  Quality Checks  7/7 passing
+    ✓ pass  Fair task  No fairness issues
+    ✓ pass  Solvable  Orion 1/13, Vega 0/5 solved
+    ✓ pass  Rollouts on Orion and Vega  Orion 4/4 (13 runs) · Vega 4/4 (5 runs)
+    ✓ pass  Orion rarely solves it  1/13 solved
+    ✓ pass  Long Orion runs  shortest solving run 336K · 1/1 solving run(s) measured
+    ✓ pass  No cheating  No cheating detected
+    ✓ pass  No environment blockers  No environment blockers detected
+    ✓ pass  Trial QA  Every reviewed run was graded correctly
+    ✓ pass  Rebuild-safe  image rebuilds hermetically
+    ✓ pass  Harbor rebuild-safe  image deep-rebuilds from clean source + vendored deps
+
+  Commands:
+    shipd problems view kh722w8mfxn279f2wwpghge2g18hqbqa            Full challenge detail
+    shipd checks run-prechecks kh722w8mfxn279f2wwpghge2g18hqbqa     Run the prechecks
+    shipd checks run-scope-gate kh722w8mfxn279f2wwpghge2g18hqbqa    Run the Scope Gate
+    shipd image build kh722w8mfxn279f2wwpghge2g18hqbqa              Build the Docker image
+    shipd checks run-all kh722w8mfxn279f2wwpghge2g18hqbqa           Run the quality checks
+    shipd runs start kh722w8mfxn279f2wwpghge2g18hqbqa --preset full  Start the agent rollouts
+    shipd checks run-trial-qa kh722w8mfxn279f2wwpghge2g18hqbqa      Run Trial QA
+    shipd checks wait kh722w8mfxn279f2wwpghge2g18hqbqa              Watch active checks, builds and runs
+    shipd problems submit kh722w8mfxn279f2wwpghge2g18hqbqa          Submit for review
+
+  Use --json for the full check payload.

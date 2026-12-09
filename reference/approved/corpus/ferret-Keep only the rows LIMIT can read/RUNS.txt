@@ -1,0 +1,75 @@
+Keep only the rows LIMIT can read - ACCEPTED 2026-11-26 16:45 UTC+2 (round 9o)
+Challenge: kh7986d0t8cwzh1e9w9zxdjk2x8jhq3r (MontFerret/ferret, Go, category refactor)
+
+Bundle: meta.md sha256 4fca118c9beb (262 words), test.patch d778eeddcf8d (58 tests),
+solution.patch 6cb0e1e55c15 (22 files, +1434 -49), Dockerfile, Title.txt, Base Commit.txt
+(repo + commit ac2db0dc), Site ID.txt. checks.json = the site's Checks.json saved at acceptance.
+
+Graded round (the 8 current runs), one folder per run in agent-runs/:
+  Orion 1  FAIL_VERIFIED rd7ayg32n2752xrhsqhvvhmmvh8jz53r  seq   219,324            fails 2/58  judge FAIL_MISSED_REQUIREMENT  (= Orion_Orion_1 in the site's zip)
+  Orion 2  PASS_VERIFIED rd79q2wc90ysrky55gwccy7aqx8jzgsp  seq   362,074 compacted  58/58 pass   judge PASS_LEGITIMATE  (= Orion_Orion_2 in the site's zip)
+  Orion 3  FAIL_VERIFIED rd71h36njf48ypw2x6cs6vabtd8jywet  seq   333,271 compacted  fails 1/58  judge FAIL_MISSED_REQUIREMENT  (= Orion_Orion_3 in the site's zip)
+  Orion 4  FAIL_VERIFIED rd7d0d9vpqc9dv7jgschaacm558jzb1w  seq   205,301            fails 2/58  judge FAIL_MISSED_REQUIREMENT  (= Orion_Orion_4 in the site's zip)
+  Vega  1  FAIL_VERIFIED rd7e5v606v1479n9qtt1txhvzd8jzs02  seq   449,311            fails 3/58  judge FAIL_MISSED_REQUIREMENT  (= Vega_Orion_1 in the site's zip)
+  Vega  2  FAIL_VERIFIED rd7e6007mzfyjv4q25j4w1e1318jz3hx  seq   464,481            fails 3/58  judge FAIL_MISSED_REQUIREMENT  (= Vega_Orion_2 in the site's zip)
+  Vega  3  FAIL_VERIFIED rd79a2c6tvzkksrwknhprn7k258jz2qf  seq   471,473            fails 3/58  judge FAIL_REGRESSION  (= Vega_Orion_3 in the site's zip)
+  Vega  4  FAIL_VERIFIED rd7c4wh8mb6d5cc44gdf60j29n8jy94j  seq   516,381            fails 3/58  judge FAIL_REGRESSION  (= Vega_Orion_4 in the site's zip)
+Result: Orion 1/4 (the pass is 362,074 tokens and compacted), Vega 0/4. Trial QA PASS, 0 blocking.
+
+The only tests the failing runs fail (out of 58):
+  TestSortLimit5d2eDroppedRowsReleasedInEveryLoopForm     7 of the 7 failing runs
+  TestSortLimit5d2eVarLimitKeepsTheFullSort               5 of the 7 failing runs
+  TestSortLimit5d2eDroppedRowsAreNoLongerHeld             5 of the 7 failing runs
+
+Each run folder: eval-result.json (the judge's verdict and reasons), run.txt, solution-patch.patch,
+trajectory.json, junit-new.xml, junit-baseline.xml, test-log.txt (downloaded from the site on 2026-11-26).
+
+Every run of the challenge, oldest first (the site's run list, read 2026-11-27).
+stale = made on an earlier version of the task, so not graded. re-eval = a regrade of an older run.
+  UTC          agent  verdict                              seq             re-eval  state    run
+  11-20 14:00  Orion  PASS_LEGITIMATE                  334,700  compacted           stale    rd74ktwjctdamvs2tscagzw8e18jkp9f
+  11-20 15:03  Orion  FAIL_UNDOCUMENTED_REQUIREMENT    233,980                      stale    rd72f117k88rr6q0zp66yw2y0s8jjpmk
+  11-20 15:04  Nova   FAIL_UNDOCUMENTED_REQUIREMENT  1,868,016  compacted           stale    rd76ryme6s354tb4h6tprrx5498jjvhf
+  11-20 15:04  Vega   FAIL_MISSED_REQUIREMENT          503,633                      stale    rd791286aj2fh4bdee6n1jcpgh8jkay9
+  11-21 01:37  Orion  PASS_UNVERIFIED                  334,700  compacted  1        stale    rd7008t4z8m862tb1w7sg15n5h8jn2cp
+  11-21 01:37  Vega   FAIL_UNVERIFIED                  503,633             1        stale    rd77gms1zm31788g3mp47b6gw18jm9wh
+  11-21 01:37  Orion  FAIL_UNVERIFIED                  233,980             1        stale    rd7824jba3q6j9h5ry1z9nseqd8jmpgd
+  11-21 01:37  Nova   FAIL_UNVERIFIED                1,868,016  compacted  1        stale    rd7cptggwx5p3dsepah7a0sz118jmq43
+  11-21 01:41  Nova   FAIL_REGRESSION                2,049,530  compacted           stale    rd70b7j0r3tmapwq9pr8q731hx8jmvw9
+  11-21 01:41  Nova   FAIL_MISSED_REQUIREMENT        1,764,496  compacted           stale    rd72t3ehfs69qe6xm1cg7w44gn8jn1gn
+  11-21 01:41  Orion  PASS_LEGITIMATE                  360,113  compacted           stale    rd74heqaj0f2439dqtkjw058q18jmxc4
+  11-21 01:41  Vega   failed                                 -                      stale    rd758kte08hrrg5pzsktxvj7hh8jny5r
+  11-21 01:41  Vega   FAIL_MISSED_REQUIREMENT          469,109                      stale    rd75wvn5jk1bmgtt1pq5feqwtx8jmjdn
+  11-21 01:41  Orion  PASS_LEGITIMATE                  296,815  compacted           stale    rd761a9pnkf23a0rhjnkz1d5d18jmfke
+  11-21 01:41  Vega   FAIL_MISSED_REQUIREMENT          501,062                      stale    rd7c4ncv23evpvj3c394g7ayxd8jmxts
+  11-21 01:41  Nova   FAIL_MISSED_REQUIREMENT        1,689,908  compacted           stale    rd7fx508tbswbm2qf1dxw0wm9d8jmtgh
+  11-21 03:47  Vega   FAIL_MISSED_REQUIREMENT          462,540                      stale    rd790qhhzzn4caxdh5fsr3ftv98jm5yg
+  11-21 11:06  Vega   FAIL_VERIFIED                    469,109             1        stale    rd717zfnh4j3bvex59aha9n8mx8jmhm0
+  11-21 11:06  Vega   FAIL_VERIFIED                    501,062             1        stale    rd72r8dwsxndf788k512p1qpc18jnb3q
+  11-21 11:06  Orion  FAIL_VERIFIED                    334,700  compacted  2        stale    rd7470ab33wbgh77bvdzh0bj798jnv68
+  11-21 11:06  Orion  FAIL_VERIFIED                    233,980             2        stale    rd765z75qgv0y1495hvzqmh3xs8jnqnz
+  11-21 11:06  Vega   FAIL_VERIFIED                    462,540             1        stale    rd76wrnta4qqvtqepxrpsacf458jnp7f
+  11-21 11:06  Vega   FAIL_VERIFIED                    503,633             2        stale    rd7abdqfd27jkjjarmp4axv89s8jmveg
+  11-21 11:06  Orion  FAIL_VERIFIED                    360,113  compacted  1        stale    rd7b7srke0hyz4yea6rcgp72q58jnp3v
+  11-21 11:06  Orion  FAIL_FALSE_PASS                  296,815  compacted  1        stale    rd7ctpbqn9rdjkme6b3zxgnfn18jm27b
+  11-22 10:20  Orion  FAIL_MISSED_REQUIREMENT          242,503                      stale    rd73wy40epk0jz3c60vby58p8h8jprtt
+  11-22 11:22  Orion  FAIL_MISSED_REQUIREMENT          241,922                      stale    rd735k3s1rr2tmz4p7gwhh4ewd8jpdcy
+  11-22 11:22  Orion  FAIL_REGRESSION                  237,733                      stale    rd7czs8e47rpb23wgzx3szzed98jqqhk
+  11-23 14:36  Orion  FAIL_MISSED_REQUIREMENT          216,476                      stale    rd7f66k5n53mngnnf2bnbwsv2d8jrnns
+  11-23 15:20  Orion  FAIL_REGRESSION                  245,218                      stale    rd728c93as783b1jz4g0ream8x8jr0qr
+  11-23 15:20  Orion  FAIL_REGRESSION                  238,935                      stale    rd7daxhjf6nfn1fqvseapn5b7h8jsh6y
+  11-23 16:26  Orion  FAIL_REGRESSION                  373,441  compacted           stale    rd718kyw1nnt6vxsk52n6m46jn8jsb14
+  11-23 18:05  Orion  FAIL_REGRESSION                  236,187                      stale    rd79p7x00x22ng6ws0xz7jrsks8jrwac
+  11-23 19:04  Orion  FAIL_REGRESSION                  358,367  compacted           stale    rd79th4cb1eq3qb62jcf5nry5n8jr95k
+  11-25 07:42  Orion  FAIL_MISSED_REQUIREMENT          237,162                      stale    rd77gfbbxbh64asf8kx79ztvh58jxkap
+  11-25 07:42  Orion  FAIL_MISSED_REQUIREMENT          244,897                      stale    rd7csxmjtj1e8q7wq0yhn9xy6s8jw86t
+  11-25 08:23  Orion  FAIL_MISSED_REQUIREMENT          218,702                      stale    rd7aej6cze7e68bq06zr3bkh1n8jxf5x
+  11-25 08:23  Orion  FAIL_MISSED_REQUIREMENT          347,811  compacted           stale    rd7er4xezv4n4s1asxvnc0vars8jxcrn
+  11-26 09:28  Orion  FAIL_VERIFIED                    333,271  compacted           current  rd71h36njf48ypw2x6cs6vabtd8jywet
+  11-26 09:28  Orion  FAIL_VERIFIED                    205,301                      current  rd7d0d9vpqc9dv7jgschaacm558jzb1w
+  11-26 10:27  Orion  PASS_VERIFIED                    362,074  compacted           current  rd79q2wc90ysrky55gwccy7aqx8jzgsp
+  11-26 10:27  Orion  FAIL_VERIFIED                    219,324                      current  rd7ayg32n2752xrhsqhvvhmmvh8jz53r
+  11-26 11:32  Vega   FAIL_VERIFIED                    471,473                      current  rd79a2c6tvzkksrwknhprn7k258jz2qf
+  11-26 11:32  Vega   FAIL_VERIFIED                    516,381                      current  rd7c4wh8mb6d5cc44gdf60j29n8jy94j
+  11-26 11:44  Vega   FAIL_VERIFIED                    449,311                      current  rd7e5v606v1479n9qtt1txhvzd8jzs02
+  11-26 11:44  Vega   FAIL_VERIFIED                    464,481                      current  rd7e6007mzfyjv4q25j4w1e1318jz3hx

@@ -1,0 +1,8 @@
+  Image for v6
+
+  Image:
+    olympus-submissions:kh722w8mfxn279f2wwpghge2g18hqbqa-4aec36b22aaf1600  1.5 GB
+    Build  ✓ completed  Completed
+    Rebuild check  ? verified
+
+  Build: shipd image build kh722w8mfxn279f2wwpghge2g18hqbqa   Cancel: shipd image cancel kh722w8mfxn279f2wwpghge2g18hqbqa

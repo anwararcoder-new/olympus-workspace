@@ -1,0 +1,11 @@
+Run ID: rd72gdfy37btgpvbmbmpyw7ey58kh773
+Solver: Vega
+Run: Vega #1
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 563267.0
+Compacted: no
+Re-eval round: 
+Created: 2026-12-05 11:59 UTC
+Summary: The agent completed a substantial in-memory full-text and resource implementation and passed all 967 graded baseline tests, but passed only 12 of 14 new tests. Both failures concern explicitly required disk/memory error parity for resource writes multiple levels beneath an existing binary. Offline dependencies also prevented non-core compilation checks, but did not cause the graded failures.

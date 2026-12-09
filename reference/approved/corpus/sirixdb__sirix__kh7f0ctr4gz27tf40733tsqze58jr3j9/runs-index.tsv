@@ -1,0 +1,26 @@
+run	agent	status	verdict	sequence_length	compacted	re_eval_round	state	created_utc	files
+rd7ctgcfgpsnr6f8h2k1yvw6kn8jv87x	Orion	failed					stale	2026-11-24 12:18	0
+rd7555hwsw51ddf2gt0f9qnm7n8jt0gv	Orion	completed	PASS_LEGITIMATE	382067	compacted		stale	2026-11-24 13:03	6
+rd736586b2ap2sq8044af8jkj18jvbm5	Orion	completed	PASS_LEGITIMATE	346491	compacted		stale	2026-11-24 14:05	6
+rd73xadnbczdzscqah1e1ngdr98jtegk	Orion	completed	PASS_LEGITIMATE	380872	compacted		stale	2026-11-24 14:05	6
+rd7b6w5rhrfrxjgb5m56z16n998jvgww	Orion	completed	FAIL_REGRESSION	382363	compacted		stale	2026-11-24 14:05	6
+rd708sb1482q6189gsr27y88z98jw5mm	Orion	completed	PASS_LEGITIMATE	455408	compacted		stale	2026-11-25 08:03	6
+rd78e1fz3tey0n8zfhx50vkzmd8jw03d	Orion	completed	FAIL_REGRESSION	607648	compacted		stale	2026-11-25 08:03	6
+rd79q8t41b14pdhysqvcqd9h6h8jwhck	Orion	completed	FAIL_TEST_MISMATCH	436937	compacted		stale	2026-11-25 08:03	6
+rd7fjwejm9vkkkjegq25g7rv798jwkxk	Orion	completed	PASS_LEGITIMATE	673234	compacted		stale	2026-11-25 08:03	6
+rd76zvn8b4kxy77c52fkn1d8h98jxd74	Orion	completed	FAIL_VERIFIED	673234	compacted	1	stale	2026-11-25 14:55	6
+rd791p3bhnwhv04z05p2va6nbh8jw64v	Orion	completed	FAIL_VERIFIED	436937	compacted	1	stale	2026-11-25 14:55	6
+rd792kfdcnnfze0kn1skk2qn8x8jw3hw	Orion	completed	PASS_VERIFIED	455408	compacted	1	stale	2026-11-25 14:55	6
+rd79dkf04ph2c8m7n85jz4xy0n8jx8s2	Orion	completed	FAIL_VERIFIED	607648	compacted	1	stale	2026-11-25 14:55	6
+rd73v16mh460xfmdg61tr9yd7x8jxxnh	Vega	completed	FAIL_VERIFIED	871308			stale	2026-11-25 15:09	6
+rd74ba459nv9maqrn2wtbb2fg18jw0pj	Vega	completed	FAIL_VERIFIED	2250241			stale	2026-11-25 15:09	6
+rd76kpat8hddnezmm2r6h57qr98jwp0s	Vega	completed	FAIL_VERIFIED	1485062			stale	2026-11-25 15:09	6
+rd78jsq86zt7sb9nx75nsa0pp18jwvp9	Vega	completed	FAIL_VERIFIED	2307201			stale	2026-11-25 15:09	6
+rd70cp7e8nwhm81tg4q5491zhd8jxzaw	Orion	completed	PASS_VERIFIED	455408	compacted	2	current	2026-11-25 22:36	6
+rd71kvngemkfkc2cavhb0c0zrd8jxmc1	Vega	completed	FAIL_VERIFIED	2307201		1	current	2026-11-25 22:36	6
+rd74tqr24xmvz93y5297p30ny58jxxn6	Orion	completed	FAIL_VERIFIED	436937	compacted	2	current	2026-11-25 22:36	6
+rd76dv8kxmn5tmc9v8e70q4fds8jw0w2	Orion	completed	FAIL_VERIFIED	607648	compacted	2	current	2026-11-25 22:36	6
+rd77htyjke749z6bebdt1me6fd8jxy6e	Orion	completed	FAIL_VERIFIED	673234	compacted	2	current	2026-11-25 22:36	6
+rd7ba81nkq8b4dcqtabyy8ad6s8jx0ag	Vega	completed	FAIL_VERIFIED	871308		1	current	2026-11-25 22:36	6
+rd7c4qr206btg4pyjfjwbeb0wx8jw857	Vega	completed	FAIL_VERIFIED	2250241		1	current	2026-11-25 22:36	6
+rd7c6d01scb50p3pnw266yx3398jxnc2	Vega	completed	FAIL_VERIFIED	1485062		1	current	2026-11-25 22:36	6

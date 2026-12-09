@@ -1,0 +1,1211 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..7e26c0b0
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,209 @@
++#!/usr/bin/env bash
++# Runs the Go tests of this repository and writes a JUnit report.
++#
++#   test.sh --output_path <report.xml> base   the existing tests
++#   test.sh --output_path <report.xml> new    the tests of mocking functions while a debug session is paused
++set -uo pipefail
++
++MODE=""
++REPORT=""
++
++fail_usage() {
++    echo "usage: test.sh --output_path <report.xml> <base|new>" >&2
++    exit 2
++}
++
++while [[ $# -gt 0 ]]; do
++    case "$1" in
++        --output_path)
++            [[ $# -ge 2 && -z "$REPORT" ]] || fail_usage
++            REPORT="$2"
++            shift 2
++            ;;
++        --output_path=*)
++            [[ -z "$REPORT" ]] || fail_usage
++            REPORT="${1#*=}"
++            shift
++            ;;
++        base | new)
++            [[ -z "$MODE" ]] || fail_usage
++            MODE="$1"
++            shift
++            ;;
++        *)
++            fail_usage
++            ;;
++    esac
++done
++[[ -n "$MODE" && -n "$REPORT" ]] || fail_usage
++
++REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$REPO" || exit 1
++
++mkdir -p "$(dirname "$REPORT")"
++REPORT="$(cd "$(dirname "$REPORT")" && pwd)/$(basename "$REPORT")"
++rm -f "$REPORT"
++
++# The runner may start with a minimal PATH, so look for the toolchain where the image puts it.
++for dir in /usr/local/go/bin /usr/local/bin; do
++    [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]] && PATH="$PATH:$dir"
++done
++export PATH
++export GOFLAGS="${GOFLAGS:--mod=readonly}"
++
++EVENTS="$(mktemp)"
++LOG="$(mktemp)"
++trap 'rm -f "$EVENTS" "$LOG"' EXIT
++
++xml_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' |
++        sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++json_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013-\037' |
++        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | awk '{ printf "%s\\n", $0 }'
++}
++
++# fail_listing records in the event stream a failed test case named after a
++# package listing command, carrying that command's error output, so that a
++# package that cannot be listed fails the run instead of being left out.
++fail_listing() {
++    local name="$1" details="$2"
++    {
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"%s"}\n' "$name" "$(json_escape "$(printf '%s\n' "$details" | sed 's/^/    /')")"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\n"}\n'
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\ttest.sh\\t0.000s\\n"}\n'
++    } >> "$EVENTS"
++    STATUS=1
++}
++
++# fail_unbuilt records in the event stream, for every package whose tests did
++# not build, each test of the package as failed with the build output, so that
++# the report names them with the reason instead of leaving them out. The build
++# output is under the build that failed, which may be one the package imports.
++fail_unbuilt() {
++    local module unbuilt pkg failed names details name events
++    module="$(go list -m 2> /dev/null)"
++    unbuilt="$(sed -n 's/.*"Action":"fail","Package":"\([^"]*\)".*"FailedBuild":"\([^"]*\)".*/\1\t\2/p' "$EVENTS" | sort -u)"
++    [[ -n "$module" && -n "$unbuilt" ]] || return 0
++    events="$(
++        while IFS=$'\t' read -r pkg failed; do
++            [[ "$pkg" == "$module" || "$pkg" == "$module"/* ]] || continue
++            names="$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)([A-Za-z0-9_]* \*testing\.T).*/\1/p' ".${pkg#"$module"}"/*_test.go 2> /dev/null | sort -u)"
++            [[ -n "$names" ]] || continue
++            details="$(grep -F "{\"ImportPath\":\"$failed\",\"Action\":\"build-output\"" "$EVENTS" |
++                sed -n 's/.*"Output":"\(.*\)"}$/    \1/p' | tr -d '\n')"
++            [[ -n "$details" ]] || details='    the tests of the package did not build\n'
++            while IFS= read -r name; do
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$pkg" "$name" "$name"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"%s"}\n' "$pkg" "$name" "$details"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$pkg" "$name" "$name"
++            done <<< "$names"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\n"}\n' "$pkg"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\t%s\\t0.000s\\n"}\n' "$pkg" "$pkg"
++        done <<< "$unbuilt"
++    )"
++    [[ -z "$events" ]] || printf '%s\n' "$events" >> "$EVENTS"
++}
++
++# write_failures writes a report in which each name given on stdin is a failed
++# test case carrying the same message. It is used when there is nothing the
++# converter could turn into a report.
++write_failures() {
++    local classname="$1" message="$2" details="$3"
++    local names count=0
++    names="$(cat)"
++    [[ -n "$names" ]] && count="$(printf '%s\n' "$names" | grep -c .)"
++    {
++        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++        printf '<testsuites tests="%s" failures="%s">\n' "$count" "$count"
++        printf '  <testsuite name="%s" tests="%s" failures="%s" errors="0" skipped="0">\n' \
++            "$(xml_escape "$classname")" "$count" "$count"
++        while IFS= read -r name; do
++            [[ -z "$name" ]] && continue
++            printf '    <testcase classname="%s" name="%s" time="0">\n' \
++                "$(xml_escape "$classname")" "$(xml_escape "$name")"
++            printf '      <failure message="%s">%s</failure>\n' \
++                "$(xml_escape "$message")" "$(xml_escape "$details")"
++            printf '    </testcase>\n'
++        done <<< "$names"
++        printf '  </testsuite>\n</testsuites>\n'
++    } > "$REPORT"
++}
++
++if ! command -v go > /dev/null 2>&1 || ! command -v go-junit-report > /dev/null 2>&1; then
++    echo "test.sh" | write_failures "test.sh" "go or go-junit-report is not installed" "PATH=$PATH"
++    exit 1
++fi
++
++NEW_PACKAGE="./test/integration/mockfunction"
++NEW_FILE="test/integration/mockfunction/mock_function_563bc2_test.go"
++
++STATUS=0
++if [[ "$MODE" == "new" ]]; then
++    go test -count=1 -timeout 40m -json "$NEW_PACKAGE" > "$EVENTS" 2> "$LOG" || STATUS=$?
++else
++    LISTED="$(mktemp)"
++    LISTERR="$(mktemp)"
++    trap 'rm -f "$EVENTS" "$LOG" "$LISTED" "$LISTERR"' EXIT
++
++    if ! go list ./... > "$LISTED" 2> "$LISTERR"; then
++        fail_listing "GoListPackages" "$(cat "$LISTERR")"
++    fi
++    cat "$LISTERR" >> "$LOG"
++
++    # The existing tests of every package except:
++    # - scripts, whose tests run git and the shell script that publishes the
++    #   API documentation;
++    # - the new package;
++    # - the four packages run below with a -skip.
++    PACKAGES="$(grep -v \
++        -e '/scripts$' -e '/test/integration/mockfunction$' \
++        -e '/test/spec$' -e '/test/integration/vm$' -e '/test/integration/optimization$' \
++        -e '/pkg/vm/internal/data$' "$LISTED")"
++    {
++        # TestSequenceRunnerFailsUnexpectedPanics runs a nested suite whose test is
++        # meant to fail, and its output reads like results of tests of its own.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestSequenceRunnerFailsUnexpectedPanics$' ./test/spec || STATUS=$?
++        # A few cases are named after whole queries of about 1000 characters;
++        # go test -json splits their result lines, so no result can be read for them.
++        go test -count=1 -timeout 20m -json -skip 'TestForWhileNested/VM/.*/.{900}' ./test/integration/vm || STATUS=$?
++        go test -count=1 -timeout 20m -json \
++            -skip 'TestRegisterCoalescing/optimization/.{900}' ./test/integration/optimization || STATUS=$?
++        # TestStreamGroupIteratorUsesOneFixedDeadline bounds two waits to 40 and
++        # 70 milliseconds of wall-clock time, which a busy machine can exceed.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestStreamGroupIteratorUsesOneFixedDeadline$' ./pkg/vm/internal/data || STATUS=$?
++        # shellcheck disable=SC2086
++        go test -count=1 -timeout 20m -json $PACKAGES || STATUS=$?
++    } >> "$EVENTS" 2>> "$LOG"
++    fail_unbuilt
++fi
++cat "$LOG" >&2
++
++if [[ -s "$EVENTS" ]]; then
++    go-junit-report -parser gojson -in "$EVENTS" -out "$REPORT" 2>> "$LOG" || rm -f "$REPORT"
++fi
++
++# When the new package does not build, the run names no test at all. Every test
++# of the file then counts as failed, under the name a normal run gives it, so
++# that none of them silently disappears from the report.
++if [[ "$MODE" == "new" ]] && ! grep -q '<testcase[^>]*name="Test' "$REPORT" 2> /dev/null; then
++    details="$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T) {$/\1/p' "$NEW_FILE" 2> /dev/null |
++        write_failures "github.com/MontFerret/ferret/v2/test/integration/mockfunction" "the tests did not run" "$details"
++    [[ -s "$REPORT" ]] && grep -q '<testcase' "$REPORT" ||
++        echo "test.sh" | write_failures "test.sh" "the tests did not run" "$details"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++
++if ! grep -q '<testcase' "$REPORT" 2> /dev/null; then
++    echo "test.sh" | write_failures "test.sh" "go test produced no report (exit $STATUS)" \
++        "$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++exit "$STATUS"
+diff --git a/test/integration/mockfunction/mock_function_563bc2_test.go b/test/integration/mockfunction/mock_function_563bc2_test.go
+new file mode 100644
+index 00000000..79bd0d28
+--- /dev/null
++++ b/test/integration/mockfunction/mock_function_563bc2_test.go
+@@ -0,0 +1,990 @@
++package mockfunction_test
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/MontFerret/ferret/v2"
++	"github.com/MontFerret/ferret/v2/pkg/debugger"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++)
++
++type scenario struct {
++	// params are the session parameters, such as {"input": 5} for @input.
++	params map[string]any
++	name   string
++	query  string
++	// load is "json" or "msgpack": the debug plan is marshalled in that format
++	// and loaded again before the session is created.
++	load string
++	// steps: "cmd" or "cmd => want". Commands:
++	//   start in over cont bp:N clear
++	//   mock:F:NAME:EXPR  MockFunction(frame F, NAME, EXPR); want "ok" or "error"
++	//   eval:F:EXPR  EvaluateFrame; want "Type Display" or "error"
++	//   frames       want "name@line,name@line" (frame 0 first)
++	//   running-mock:F:NAME:EXPR  Continue until the query waits in GATE, call
++	//                MockFunction while GATE holds the query, then let it go on;
++	//                want "ok" or "error", or "waited" when the call had not
++	//                returned within hangGuard
++	//   event        want the stop the last command ended at
++	//   host         want the host call log
++	// A stop's want is "<reason> <line> d<depth>", or "terminated"; completion is "completed <json>".
++	// Wants are compared exactly, except that a * matches any one word, such as a line number.
++	steps []string
++}
++
++// hangGuard bounds every wait of a scenario. MockFunction returns at once, so
++// the guard only ends a wait that would otherwise never end.
++const hangGuard = 20 * time.Second
++
++// errMockTimeout reports a MockFunction call that did not return within hangGuard.
++var errMockTimeout = errors.New("MockFunction did not return within the hang guard")
++
++type host struct {
++	entered     chan struct{}
++	release     chan struct{}
++	log         []string
++	mu          sync.Mutex
++	once        sync.Once
++	releaseOnce sync.Once
++	ticks       int
++}
++
++// releaseGate lets the query that waits in GATE go on.
++func (h *host) releaseGate() {
++	h.releaseOnce.Do(func() { close(h.release) })
++}
++
++func (h *host) note(s string) {
++	h.mu.Lock()
++	h.log = append(h.log, s)
++	h.mu.Unlock()
++}
++
++func register(h *host) func(ns runtime.Namespace) {
++	return func(ns runtime.Namespace) {
++		ns.Function().A0().Add("TICK", func(context.Context) (runtime.Value, error) {
++			h.mu.Lock()
++			h.ticks++
++			n := h.ticks
++			h.mu.Unlock()
++			h.note("tick" + strconv.Itoa(n))
++			return runtime.Int(n), nil
++		})
++		ns.Function().A0().Add("GATE", func(context.Context) (runtime.Value, error) {
++			h.note("gate")
++			h.once.Do(func() { close(h.entered) })
++			<-h.release
++			return runtime.True, nil
++		})
++	}
++}
++
++func open(ctx context.Context, sc scenario, h *host) (*debugger.Session, func(), error) {
++	eng, err := ferret.New(ferret.WithFunctionsRegistrar(register(h)))
++	if err != nil {
++		return nil, nil, err
++	}
++	plan, err := eng.CompileDebug(ctx, ferret.NewSource("q.fql", sc.query))
++	if err != nil {
++		eng.Close()
++		return nil, nil, fmt.Errorf("compile: %w", err)
++	}
++	if sc.load != "" {
++		format := ferret.ProgramFormatJSON
++		if sc.load == "msgpack" {
++			format = ferret.ProgramFormatMsgPack
++		}
++		data, err := plan.Marshal(ferret.WithProgramFormat(format))
++		plan.Close()
++		if err != nil {
++			eng.Close()
++			return nil, nil, fmt.Errorf("marshal: %w", err)
++		}
++		if plan, err = eng.Load(data); err != nil {
++			eng.Close()
++			return nil, nil, fmt.Errorf("load: %w", err)
++		}
++	}
++	opts := []ferret.SessionOption{ferret.WithSessionRandomSeed(7)}
++	for name, value := range sc.params {
++		opts = append(opts, ferret.WithSessionParam(name, value))
++	}
++	s, err := plan.NewDebugSession(ctx, opts...)
++	if err != nil {
++		plan.Close()
++		eng.Close()
++		return nil, nil, fmt.Errorf("session: %w", err)
++	}
++	return s, func() { s.Close(); plan.Close(); eng.Close() }, nil
++}
++
++func stopText(ev *debugger.Event) string {
++	if ev == nil {
++		return "<nil event>"
++	}
++	switch ev.Reason {
++	case debugger.ReasonCompleted:
++		out := ""
++		if ev.Output != nil {
++			out = canonicalJSON(ev.Output.Data)
++		}
++		return "completed " + out
++	case debugger.ReasonTerminated:
++		return "terminated"
++	}
++	return fmt.Sprintf("%s %d d%d", ev.Reason, ev.Location.Line, ev.Depth)
++}
++
++// canonicalJSON re-encodes data with sorted object keys, because the output of
++// a query does not keep the order of the keys of an object.
++func canonicalJSON(data []byte) string {
++	var v any
++	if err := json.Unmarshal(data, &v); err != nil {
++		return string(data)
++	}
++	out, err := json.Marshal(v)
++	if err != nil {
++		return string(data)
++	}
++	return string(out)
++}
++
++func framesText(ctx context.Context, s *debugger.Session) string {
++	frames, err := s.Frames(ctx)
++	if err != nil {
++		return "error"
++	}
++	parts := make([]string, 0, len(frames))
++	for _, f := range frames {
++		parts = append(parts, fmt.Sprintf("%s@%d", f.Name, f.Location.Line))
++	}
++	return strings.Join(parts, ",")
++}
++
++func valueText(v debugger.Value, err error) string {
++	if err != nil {
++		return "error"
++	}
++	return v.Type + " " + v.Display
++}
++
++// mockFunction calls MockFunction and returns errMockTimeout when the call does
++// not return within hangGuard. calls counts the call until it returns.
++func mockFunction(ctx context.Context, s *debugger.Session, calls *sync.WaitGroup, frame int, name, expr string) error {
++	done := make(chan error, 1)
++	calls.Add(1)
++	go func() {
++		defer calls.Done()
++		done <- s.MockFunction(ctx, frame, name, expr)
++	}()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(hangGuard):
++		return errMockTimeout
++	}
++}
++
++func run(sc scenario) (problems []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			problems = append(problems, fmt.Sprintf("panic: %v", r))
++		}
++	}()
++	ctx := context.Background()
++	h := &host{entered: make(chan struct{}), release: make(chan struct{})}
++	s, closeAll, err := open(ctx, sc, h)
++	if err != nil {
++		return []string{err.Error()}
++	}
++	defer closeAll()
++	// Every MockFunction call returns before the session is closed; the hang
++	// guard only ends a scenario whose call never returns.
++	var calls sync.WaitGroup
++	defer func() {
++		if !waitFor(&calls, hangGuard) {
++			problems = append(problems, "a MockFunction call had not returned when the scenario ended")
++		}
++	}()
++
++	var ev *debugger.Event
++	for i, step := range sc.steps {
++		cmd, want, _ := strings.Cut(step, "=>")
++		cmd = strings.TrimSpace(cmd)
++		want = strings.TrimSpace(want)
++		var got string
++		err = nil
++		switch {
++		case cmd == "start":
++			ev, err = s.Start(ctx)
++		case cmd == "in":
++			ev, err = s.StepIn(ctx)
++		case cmd == "over":
++			ev, err = s.StepOver(ctx)
++		case cmd == "cont":
++			ev, err = s.Continue(ctx)
++		case cmd == "clear":
++			bps, e := s.Breakpoints(ctx)
++			if e != nil {
++				return append(problems, fmt.Sprintf("step %d %s: Breakpoints: %v", i, cmd, e))
++			}
++			for _, b := range bps {
++				if e := s.DeleteBreakpoint(ctx, b.ID); e != nil {
++					return append(problems, fmt.Sprintf("step %d %s: DeleteBreakpoint: %v", i, cmd, e))
++				}
++			}
++			got = "ok"
++		case strings.HasPrefix(cmd, "bp:"):
++			line, e := strconv.Atoi(cmd[3:])
++			if e == nil {
++				_, e = s.SetBreakpoint(ctx, source.Location{Position: source.Position{Line: line}, SourceName: "q.fql"})
++			}
++			if e != nil {
++				return append(problems, fmt.Sprintf("step %d %s: SetBreakpoint: %v", i, cmd, e))
++			}
++			got = "ok"
++		case strings.HasPrefix(cmd, "mock:"):
++			frame, name, expr := mockArgs(cmd[len("mock:"):])
++			before := framesText(ctx, s)
++			got = "ok"
++			if e := mockFunction(ctx, s, &calls, frame, name, expr); e != nil {
++				got = "error"
++				if errors.Is(e, errMockTimeout) {
++					got = "error: " + e.Error()
++				}
++			}
++			if before != framesText(ctx, s) {
++				problems = append(problems, fmt.Sprintf("step %d %s: frames changed %s -> %s", i, cmd, before, framesText(ctx, s)))
++			}
++		case strings.HasPrefix(cmd, "eval:"):
++			rest := cmd[5:]
++			fs, expr, _ := strings.Cut(rest, ":")
++			frame, _ := strconv.Atoi(fs)
++			got = valueText(s.EvaluateFrame(ctx, frame, expr))
++		case cmd == "frames":
++			got = framesText(ctx, s)
++		case strings.HasPrefix(cmd, "running-mock:"):
++			// Continue runs until the query waits in GATE, and MockFunction
++			// is called while GATE holds it there.
++			frame, name, expr := mockArgs(cmd[len("running-mock:"):])
++			type resumed struct {
++				ev  *debugger.Event
++				err error
++			}
++			done := make(chan resumed, 1)
++			go func() {
++				e, err := s.Continue(ctx)
++				done <- resumed{e, err}
++			}()
++			select {
++			case <-h.entered:
++			case <-time.After(hangGuard):
++				h.releaseGate()
++				return append(problems, fmt.Sprintf("step %d %s: the query never reached GATE", i, cmd))
++			}
++			// GATE holds the query until the call returns. A call that waits
++			// for the run to stop cannot return then, so when hangGuard ends
++			// the wait the step is "waited" and GATE lets the query go on.
++			mocked := make(chan error, 1)
++			calls.Add(1)
++			go func() {
++				defer calls.Done()
++				mocked <- s.MockFunction(ctx, frame, name, expr)
++			}()
++			select {
++			case e := <-mocked:
++				got = "ok"
++				if e != nil {
++					got = "error"
++				}
++			case <-time.After(hangGuard):
++				got = "waited"
++			}
++			h.releaseGate()
++			var r resumed
++			select {
++			case r = <-done:
++			case <-time.After(hangGuard):
++				return append(problems, fmt.Sprintf("step %d %s: Continue did not return after GATE was released", i, cmd))
++			}
++			ev = r.ev
++		case cmd == "event":
++			got = stopText(ev)
++		case cmd == "host":
++			h.mu.Lock()
++			got = strings.Join(h.log, ",")
++			h.mu.Unlock()
++			if got == "" {
++				got = "(none)"
++			}
++		default:
++			return append(problems, "unknown command "+cmd)
++		}
++		if got == "" {
++			if err != nil {
++				got = "error: " + err.Error()
++			} else {
++				got = stopText(ev)
++			}
++		}
++		if want != "" && strings.Contains(want, "*") && globMatch(want, got) {
++			got = want
++		}
++		if want != "" && got != want {
++			problems = append(problems, fmt.Sprintf("step %d %s: got %q, want %q", i, cmd, got, want))
++			return problems
++		}
++	}
++	return problems
++}
++
++const blankCheckName = "refused/blank-expression-keeps-the-mock"
++
++// blankExpressionKeepsTheMock calls MockFunction with expressions that hold
++// only whitespace. Steps are trimmed, so a scenario cannot spell these calls.
++// Only the empty string unmocks; EvaluateFrame refuses blank text ("debug
++// expression is empty"), so each call must return an error and leave the
++// earlier mock of sq in place.
++func blankExpressionKeepsTheMock() (problems []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			problems = append(problems, fmt.Sprintf("panic: %v", r))
++		}
++	}()
++	ctx := context.Background()
++	h := &host{entered: make(chan struct{}), release: make(chan struct{})}
++	s, closeAll, err := open(ctx, scenario{name: blankCheckName, query: qSq}, h)
++	if err != nil {
++		return []string{err.Error()}
++	}
++	defer closeAll()
++	var calls sync.WaitGroup
++	defer func() {
++		if !waitFor(&calls, hangGuard) {
++			problems = append(problems, "a MockFunction call had not returned when the check ended")
++		}
++	}()
++
++	ev, err := s.Start(ctx)
++	if got := stopText(ev); err != nil || got != "entry 4 d0" {
++		return append(problems, fmt.Sprintf("start: got %q, err %v, want entry 4 d0", got, err))
++	}
++	if err := mockFunction(ctx, s, &calls, 0, "sq", "1"); err != nil {
++		return append(problems, fmt.Sprintf("MockFunction(ctx, 0, \"sq\", \"1\"): %v, want no error", err))
++	}
++	for _, blank := range []string{" ", "   ", "\t\n"} {
++		if err := mockFunction(ctx, s, &calls, 0, "sq", blank); err == nil || errors.Is(err, errMockTimeout) {
++			problems = append(problems, fmt.Sprintf("MockFunction(ctx, 0, \"sq\", %q): %v, want an error", blank, err))
++		}
++	}
++	ev, err = s.Continue(ctx)
++	if got := stopText(ev); err != nil || got != "completed [1,1]" {
++		problems = append(problems, fmt.Sprintf("cont: got %q, err %v, want completed [1,1] (the mock of sq stays)", got, err))
++	}
++	return problems
++}
++
++// mockArgs splits the "F:NAME:EXPR" arguments of a mock step. EXPR may hold
++// colons and may be empty.
++func mockArgs(args string) (frame int, name, expr string) {
++	fs, rest, _ := strings.Cut(args, ":")
++	name, expr, _ = strings.Cut(rest, ":")
++	frame, _ = strconv.Atoi(fs)
++	return frame, name, expr
++}
++
++// globMatch reports whether got matches want, where each * in want stands for
++// any run of characters other than a comma or a space.
++func globMatch(want, got string) bool {
++	parts := strings.Split(want, "*")
++	if !strings.HasPrefix(got, parts[0]) {
++		return false
++	}
++	rest := got[len(parts[0]):]
++	for _, p := range parts[1:] {
++		i := 0
++		for i < len(rest) && rest[i] != ',' && rest[i] != ' ' && !strings.HasPrefix(rest[i:], p) {
++			i++
++		}
++		if p == "" {
++			for i < len(rest) && rest[i] != ',' && rest[i] != ' ' {
++				i++
++			}
++		}
++		if !strings.HasPrefix(rest[i:], p) {
++			return false
++		}
++		rest = rest[i+len(p):]
++	}
++	return rest == ""
++}
++
++// waitFor waits for wg and reports whether it finished within limit.
++func waitFor(wg *sync.WaitGroup, limit time.Duration) bool {
++	done := make(chan struct{})
++	go func() {
++		wg.Wait()
++		close(done)
++	}()
++	select {
++	case <-done:
++		return true
++	case <-time.After(limit):
++		return false
++	}
++}
++
++// runGroup runs every scenario whose name starts with one of prefixes.
++func runGroup(t *testing.T, prefixes ...string) {
++	t.Helper()
++	ran := 0
++	for _, sc := range allScenarios() {
++		matched := false
++		for _, p := range prefixes {
++			if strings.HasPrefix(sc.name, p) {
++				matched = true
++			}
++		}
++		if !matched {
++			continue
++		}
++		ran++
++		if problems := run(sc); len(problems) > 0 {
++			t.Errorf("%s\n%s\nsteps: %s\n  %s", sc.name, sc.query, strings.Join(sc.steps, " | "), strings.Join(problems, "\n  "))
++		}
++	}
++	if ran == 0 {
++		t.Fatalf("no scenario for %v", prefixes)
++	}
++}
++
++func TestMockedFunctionsReturnTheExpression(t *testing.T) {
++	runGroup(t, "basic/")
++}
++
++func TestMockExpressionsSeeTheFunctionsOwnScope(t *testing.T) {
++	runGroup(t, "scope/")
++}
++
++func TestMockedBodiesHaveNoEffects(t *testing.T) {
++	runGroup(t, "effect/")
++}
++
++func TestMockFailuresActLikeBodyFailures(t *testing.T) {
++	runGroup(t, "failure/")
++}
++
++func TestMockFunctionRefusesWithoutChangingAnything(t *testing.T) {
++	runGroup(t, "refused/")
++	if problems := blankExpressionKeepsTheMock(); len(problems) > 0 {
++		t.Errorf("%s\n  %s", blankCheckName, strings.Join(problems, "\n  "))
++	}
++}
++
++func TestMocksWorkOnLoadedDebugPlans(t *testing.T) {
++	runGroup(t, "loaded/")
++}
++
++const qSq = `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = sq(2)
++LET b = sq(3)
++RETURN [a, b]`
++
++const qNested = `FUNC outer(n) {
++  FUNC helper(x) {
++    RETURN x
++  }
++  FUNC other(y) {
++    RETURN helper(y)
++  }
++  LET local = n * 100
++  RETURN other(1) + local
++}
++RETURN outer(2)`
++
++const qTwo = `FUNC f(x) {
++  RETURN x
++}
++FUNC g(x) {
++  RETURN x
++}
++RETURN [f(1), g(2)]`
++
++// qEmptyBody calls a FUNC whose body is empty.
++const qEmptyBody = `FUNC target() {}
++LET a = target()
++LET b = target()
++RETURN [a, b]`
++
++// qChangedByAdd has a VAR that another FUNC reassigns.
++const qChangedByAdd = `VAR total = 0
++FUNC add(n) {
++  total = total + n
++  RETURN total
++}
++FUNC peek(x) {
++  RETURN x
++}
++LET a = add(5)
++LET b = peek(0)
++LET c = add(1)
++LET d = peek(0)
++RETURN [a, b, c, d]`
++
++// qShadowedTop has a nested FUNC with the name of a top-level FUNC.
++const qShadowedTop = `FUNC helper(x) {
++  RETURN x
++}
++FUNC outer(n) {
++  FUNC helper(x) {
++    RETURN x * 2
++  }
++  RETURN helper(n)
++}
++RETURN [outer(1), helper(5)]`
++
++func allScenarios() []scenario {
++	var all []scenario
++	all = append(all, basicScenarios()...)
++	all = append(all, scopeScenarios()...)
++	all = append(all, effectScenarios()...)
++	all = append(all, failureScenarios()...)
++	all = append(all, refusedScenarios()...)
++	all = append(all, loadedScenarios()...)
++	return all
++}
++
++func basicScenarios() []scenario {
++	return []scenario{
++		{name: "basic/later-calls-return-the-expression", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x + 100 => ok", "frames => <main>@4", "cont => completed [102,103]"}},
++		{name: "basic/mock-after-earlier-calls", query: qSq, steps: []string{
++			"start => entry 4 d0", "over => step 5 d0", "mock:0:sq:0 - x => ok", "cont => completed [4,-3]"}},
++		{name: "basic/replace-and-remove", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:1 => ok", "mock:0:sq:2 => ok", "in => step 5 d0", "eval:0:a => Int 2",
++			"mock:0:sq: => ok", "cont => completed [2,9]"}},
++		{name: "basic/two-parameters", query: "FUNC sub(a, b) {\n  RETURN a - b\n}\nLET r = sub(10, 3)\nRETURN [r, sub(7, 1)]", steps: []string{
++			"start => entry 4 d0", "mock:0:sub:a - b * 2 => ok", "cont => completed [4,5]"}},
++		{name: "basic/two-functions-mocked", query: qTwo, steps: []string{
++			"start => entry 7 d0", "mock:0:f:x + 10 => ok", "mock:0:g:x + 20 => ok", "cont => completed [11,22]"}},
++		{name: "basic/unmock-one-keeps-the-other", query: qTwo, steps: []string{
++			"start => entry 7 d0", "mock:0:f:x + 10 => ok", "mock:0:g:x + 20 => ok", "mock:0:f: => ok", "cont => completed [1,22]"}},
++		{name: "basic/conditional-expression", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x > 2 ? x : 0 => ok", "cont => completed [0,3]"}},
++		{name: "basic/and-expression", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x > 2 AND x < 10 => ok", "cont => completed [false,true]"}},
++		{name: "basic/or-expression", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x < 3 OR x > 10 => ok", "cont => completed [true,false]"}},
++		{name: "basic/negated-number", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:-x => ok", "cont => completed [-2,-3]"}},
++		{name: "basic/negated-condition", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:NOT (x > 2) => ok", "cont => completed [true,false]"}},
++		{name: "basic/body-does-not-run", query: `FUNC stamp(x) {
++  LET t = TICK()
++  RETURN x + t
++}
++LET a = stamp(1)
++LET b = stamp(2)
++RETURN [a, b]`, steps: []string{"start => entry 5 d0", "bp:2", "mock:0:stamp:x * 2 => ok", "cont => completed [2,4]", "host => (none)"}},
++		{name: "basic/step-in-does-not-enter", query: `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = sq(2)
++RETURN a`, steps: []string{"start => entry 4 d0", "mock:0:sq:7 => ok", "in => step 5 d0", "eval:0:a => Int 7", "cont => completed 7"}},
++		{name: "basic/running-call-finishes", query: `FUNC fact(n) {
++  LET m = n * 1
++  RETURN n <= 1 ? 1 : m * fact(n - 1)
++}
++RETURN fact(4)`, steps: []string{"start => entry 5 d0", "bp:2", "cont => breakpoint 2 d1", "mock:0:fact:n * 100 => ok",
++			"frames => fact@2,<main>@5", "clear", "cont => completed 1200"}},
++		{name: "basic/calls-from-loops-and-functions", query: `FUNC f(x) {
++  RETURN x
++}
++FUNC g(y) {
++  RETURN f(y) + 1
++}
++LET xs = (FOR i IN 1..3
++  RETURN f(i) + g(i))
++RETURN xs`, steps: []string{"start => entry 7 d0", "mock:0:f:x * 10 => ok", "cont => completed [21,41,61]"}},
++		{name: "basic/arguments-still-evaluated", query: `FUNC f(x) {
++  RETURN x
++}
++LET a = f(TICK())
++RETURN a`, steps: []string{"start => entry 4 d0", "mock:0:f:x + 10 => ok", "cont => completed 11", "host => tick1"}},
++		// A FUNC with an empty body compiles and returns NONE; mocked, its calls return the expression.
++		{name: "basic/empty-body", query: qEmptyBody, steps: []string{
++			"start => entry 2 d0", "mock:0:target:42 => ok", "cont => completed [42,42]"}},
++		{name: "basic/empty-body-on-two-lines", query: `FUNC target() {
++}
++LET a = target()
++LET b = target()
++RETURN [a, b]`, steps: []string{
++			"start => entry 3 d0", "mock:0:target:42 => ok", "cont => completed [42,42]"}},
++		{name: "basic/empty-body-with-a-parameter", query: `FUNC target(x) {}
++LET a = target(1)
++LET b = target(2)
++RETURN [a, b]`, steps: []string{
++			"start => entry 2 d0", "mock:0:target:x + 40 => ok", "cont => completed [41,42]"}},
++		{name: "basic/empty-body-after-a-call", query: qEmptyBody, steps: []string{
++			"start => entry 2 d0", "over => step 3 d0", "mock:0:target:42 => ok", "cont => completed [null,42]"}},
++		{name: "basic/empty-body-inside-a-function", query: `FUNC outer() {
++  FUNC target() {}
++  LET a = target()
++  RETURN [a, target()]
++}
++RETURN outer()`, steps: []string{
++			"start => entry 6 d0", "bp:3", "cont => breakpoint 3 d1", "mock:0:target:42 => ok", "cont => completed [42,42]"}},
++		{name: "basic/empty-body-unmocked", query: qEmptyBody, steps: []string{
++			"start => entry 2 d0", "mock:0:target:42 => ok", "mock:0:target: => ok", "cont => completed [null,null]"}},
++	}
++}
++
++func scopeScenarios() []scenario {
++	return []scenario{
++		{name: "scope/outer-variable-the-body-never-used", query: `LET bonus = 5
++FUNC f(x) {
++  RETURN x
++}
++LET a = f(1)
++RETURN a`, steps: []string{"start => entry 1 d0", "in => step 5 d0", "mock:0:f:x + bonus => ok", "cont => completed 6"}},
++		{name: "scope/outer-variable-the-body-used", query: `LET base = 10
++FUNC addBase(x) {
++  RETURN x + base
++}
++RETURN addBase(1)`, steps: []string{"start => entry 1 d0", "over => step 5 d0", "mock:0:addBase:x * base => ok", "cont => completed 10"}},
++		{name: "scope/caller-parameter-does-not-hide-outer-variable", query: `LET base = 10
++FUNC addBase(x) {
++  RETURN x
++}
++FUNC g(base) {
++  LET r = addBase(base)
++  RETURN r
++}
++LET out = g(1)
++RETURN out`, steps: []string{"start => entry 1 d0", "over => step 9 d0", "mock:0:addBase:x + base => ok", "cont => completed 11"}},
++		{name: "scope/own-parameter-hides-outer-variable", query: `LET n = 100
++FUNC f(n) {
++  RETURN n
++}
++RETURN f(1)`, steps: []string{"start => entry 1 d0", "mock:0:f:n + 1 => ok", "cont => completed 2"}},
++		{name: "scope/value-at-the-time-of-each-call", query: `VAR k = 1
++FUNC f(x) {
++  RETURN x
++}
++LET a = f(1)
++k = 5
++LET b = f(1)
++RETURN [a, b]`, steps: []string{"start => entry 1 d0", "in => step 5 d0", "mock:0:f:x + k => ok", "cont => completed [2,6]"}},
++		{name: "scope/variable-changed-by-another-function", query: qChangedByAdd, steps: []string{
++			"start => entry 1 d0", "over => step 9 d0", "mock:0:peek:x + total => ok", "cont => completed [5,5,6,6]"}},
++		{name: "scope/nested-function-called-by-a-sibling", query: qNested, steps: []string{
++			"start => entry 11 d0", "bp:8", "cont => breakpoint 8 d1", "mock:0:helper:x + n => ok", "clear", "cont => completed 203"}},
++		{name: "scope/nested-function-reads-a-top-level-variable", query: "LET base = 10\nFUNC outer(n) {\n  FUNC helper(x) {\n    RETURN x\n  }\n  RETURN helper(n)\n}\nRETURN outer(1)", steps: []string{
++			"start => entry 1 d0", "bp:6", "cont => breakpoint 6 d1", "mock:0:helper:x + base => ok", "clear", "cont => completed 11"}},
++		{name: "scope/nested-function-reads-a-grandparent-variable", query: "FUNC top(m) {\n  FUNC outer(n) {\n    FUNC helper(x) {\n      RETURN x\n    }\n    RETURN helper(n)\n  }\n  RETURN outer(m + 1)\n}\nRETURN top(1)", steps: []string{
++			"start => entry 10 d0", "bp:6", "cont => breakpoint 6 d2", "mock:0:helper:x + m * 10 => ok", "clear", "cont => completed 12"}},
++		{name: "scope/body-variable-of-the-same-name-is-not-declared-yet", query: "LET x = 1\nFUNC f(n) {\n  LET x = 2\n  RETURN n + x\n}\nRETURN f(0)", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x * 10 => ok", "cont => completed 10"}},
++		{name: "scope/nearest-variable-of-a-name", query: "LET base = 1\nFUNC outer() {\n  LET base = 2\n  FUNC h(x) {\n    RETURN x\n  }\n  RETURN h(0)\n}\nRETURN outer()", steps: []string{
++			"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d1", "mock:0:h:x + base => ok", "clear", "cont => completed 2"}},
++		{name: "scope/nested-function-each-parent-call", query: `FUNC walk(d) {
++  FUNC leaf(x) {
++    RETURN x
++  }
++  LET here = leaf(1)
++  RETURN d <= 0 ? here : here + walk(d - 1)
++}
++RETURN walk(2)`, steps: []string{"start => entry 8 d0", "bp:5", "cont => breakpoint 5 d1", "mock:0:leaf:x + d * 10 => ok", "clear", "cont => completed 33"}},
++		{name: "scope/same-name-in-another-function-unaffected", query: `FUNC first(n) {
++  FUNC helper(x) {
++    RETURN x + 1
++  }
++  RETURN helper(n)
++}
++FUNC second(n) {
++  FUNC helper(x) {
++    RETURN x * 2
++  }
++  RETURN helper(n)
++}
++RETURN [first(1), second(5), first(2)]`, steps: []string{"start => entry 13 d0", "bp:5", "cont => breakpoint 5 d1", "mock:0:helper:0 => ok", "clear", "cont => completed [0,10,0]"}},
++
++		{name: "scope/function-of-an-enclosing-body", query: qNested, steps: []string{
++			"start => entry 11 d0", "bp:6", "cont => breakpoint 6 d2", "mock:0:helper:x + 1000 => ok", "clear", "cont => completed 1201"}},
++		{name: "scope/function-of-a-body-two-levels-up", query: "FUNC outer(n) {\n  FUNC helper(x) {\n    RETURN x\n  }\n  FUNC mid(z) {\n    FUNC inner(y) {\n      RETURN helper(y)\n    }\n    RETURN inner(z)\n  }\n  RETURN mid(n)\n}\nRETURN outer(2)", steps: []string{
++			"start => entry 13 d0", "bp:7", "cont => breakpoint 7 d3", "mock:0:helper:x + 1000 => ok", "clear", "cont => completed 1002"}},
++		{name: "scope/nested-function-hides-a-top-level-function", query: qShadowedTop, steps: []string{
++			"start => entry 10 d0", "bp:8", "cont => breakpoint 8 d1", "mock:0:helper:0 => ok", "clear", "cont => completed [0,5]"}},
++		{name: "scope/top-level-function-from-the-main-frame", query: qShadowedTop, steps: []string{
++			"start => entry 10 d0", "bp:8", "cont => breakpoint 8 d1", "mock:1:helper:0 => ok", "clear", "cont => completed [2,0]"}},
++		{name: "scope/mock-outlives-the-parent-call", query: `FUNC outer(n) {
++  FUNC helper(x) {
++    RETURN x
++  }
++  LET h = helper(1)
++  RETURN h
++}
++RETURN [outer(1), outer(2)]`, steps: []string{"start => entry 8 d0", "bp:5", "cont => breakpoint 5 d1", "mock:0:helper:x + n * 10 => ok", "clear", "cont => completed [11,21]"}},
++		{name: "scope/variable-declared-after-the-function", query: `FUNC f(x) {
++  RETURN x
++}
++LET a = f(1)
++LET later = 5
++RETURN [a, later, f(2)]`, steps: []string{"start => entry 4 d0", "mock:0:f:x + later => error", "over => step 5 d0", "over => step 6 d0",
++			"eval:0:later => Int 5", "mock:0:f:x + later => error", "mock:0:f:x + nosuch => error", "cont => completed [1,5,2]"}},
++		{name: "scope/variable-declared-before-a-call-through-another-function", query: "LET base = 10\nLET a = h()\nFUNC h() {\n  RETURN f(1)\n}\nFUNC f(x) {\n  RETURN x\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => ok", "cont => completed [11,12]"}},
++		{name: "scope/local-declared-after-nested-function", query: qNested, steps: []string{
++			"start => entry 11 d0", "bp:9", "cont => breakpoint 9 d1", "eval:0:local => Int 200", "mock:0:helper:x + local => error",
++			"clear", "cont => completed 201"}},
++		{name: "scope/function-must-be-callable-from-the-frame", query: qNested, steps: []string{
++			"start => entry 11 d0", "mock:0:helper:0 => error", "bp:8", "cont => breakpoint 8 d1", "mock:1:helper:0 => error",
++			"mock:0:helper:0 => ok", "clear", "cont => completed 200"}},
++		{name: "scope/names-are-exact-and-only-funcs", query: `FUNC length(x) {
++  RETURN 42
++}
++FUNC sq(x) {
++  RETURN x * x
++}
++LET s = "ab"
++RETURN [length(s), LENGTH(s), sq(3)]`, steps: []string{"start => entry 7 d0", "mock:0:SQ:1 => error", "mock:0:UPPER:1 => error",
++			"mock:0:length:7 => ok", "cont => completed [7,2,9]"}},
++		{name: "scope/session-parameter", query: `FUNC f(x) {
++  RETURN x
++}
++LET a = f(1)
++RETURN [a, f(2)]`, params: map[string]any{"input": 5}, steps: []string{"start => entry 4 d0", "mock:0:f:x + @input => ok", "cont => completed [6,7]"}},
++		{name: "scope/session-parameter-the-query-uses", query: `FUNC f(x) {
++  RETURN x
++}
++LET a = f(1)
++RETURN [a, f(2), @input]`, params: map[string]any{"input": 5}, steps: []string{"start => entry 4 d0", "bp:2", "cont => breakpoint 2 d1",
++			"mock:1:f:x * @input => ok", "clear", "cont => completed [1,10,5]"}},
++		// A namespace alias only qualifies calls such as f::SORTED(...), so a
++		// plain call of f still reaches FUNC f.
++		{name: "scope/namespace-alias-leaves-the-name", query: qNamespaceAlias, steps: []string{
++			"start => entry 5 d0", "mock:0:f:100 => ok", "cont => completed [100,[1,2,3]]"}},
++		{name: "scope/namespace-alias-leaves-the-name-unmocked", query: qNamespaceAlias, steps: []string{
++			"start => entry 5 d0", "mock:0:f:100 => ok", "mock:0:f: => ok", "cont => completed [[3,1,2],[1,2,3]]"}},
++		{name: "scope/namespace-alias-leaves-the-name-in-a-function", query: `USE ARRAYS AS f
++FUNC f(x) {
++  RETURN x
++}
++FUNC g(y) {
++  RETURN f(y)
++}
++RETURN [g([3, 1, 2]), f::SORTED([3, 1, 2])]`, steps: []string{
++			"start => entry 8 d0", "bp:6", "cont => breakpoint 6 d1", "mock:0:f:x[0] => ok", "clear", "cont => completed [3,[1,2,3]]"}},
++	}
++}
++
++const qLoaded = `LET base = 10
++FUNC f(x) {
++  RETURN x + 1
++}
++LET a = f(1)
++RETURN [a, f(2)]`
++
++const qLoadedAlias = `USE ARRAYS::SORTED AS f
++FUNC f(x) {
++  RETURN x
++}
++RETURN f([3, 1, 2])`
++
++const qNamespaceAlias = `USE ARRAYS AS f
++FUNC f(x) {
++  RETURN x
++}
++RETURN [f([3, 1, 2]), f::SORTED([3, 1, 2])]`
++
++const qLoadedNested = `FUNC outer(n) {
++  LET k = n * 100
++  FUNC inner(x) {
++    RETURN x
++  }
++  RETURN inner(1) + inner(2)
++}
++RETURN outer(3)`
++
++// loadedScenarios run on a debug plan that was marshalled and loaded again.
++func loadedScenarios() []scenario {
++	var list []scenario
++	for _, format := range []string{"json", "msgpack"} {
++		list = append(list,
++			scenario{name: "loaded/" + format + "/outer-variable", query: qLoaded, load: format, steps: []string{
++				"start => entry 1 d0", "over => step 5 d0", "mock:0:f:x * base => ok", "cont => completed [10,20]"}},
++			scenario{name: "loaded/" + format + "/nested-function", query: qLoadedNested, load: format, steps: []string{
++				"start => entry 8 d0", "bp:6", "cont => breakpoint 6 d1", "mock:0:inner:x + k => ok", "clear", "cont => completed 603"}},
++			scenario{name: "loaded/" + format + "/session-parameter", query: qLoaded, load: format, params: map[string]any{"input": 5}, steps: []string{
++				"start => entry 1 d0", "mock:0:f:x + @input => ok", "cont => completed [6,7]"}},
++			scenario{name: "loaded/" + format + "/refused", query: qLoaded, load: format, steps: []string{
++				"start => entry 1 d0", "mock:0:nope:1 => error", "mock:0:f:x + a => error", "over => step 5 d0", "cont => completed [2,3]"}},
++			scenario{name: "loaded/" + format + "/use-alias", query: qLoadedAlias, load: format, steps: []string{
++				"start => entry 5 d0", "mock:0:f:100 => error", "cont => completed [1,2,3]"}},
++			scenario{name: "loaded/" + format + "/namespace-alias", query: qNamespaceAlias, load: format, steps: []string{
++				"start => entry 5 d0", "mock:0:f:100 => ok", "cont => completed [100,[1,2,3]]"}},
++			scenario{name: "loaded/" + format + "/empty-body", query: qEmptyBody, load: format, steps: []string{
++				"start => entry 2 d0", "mock:0:target:42 => ok", "cont => completed [42,42]"}},
++			scenario{name: "loaded/" + format + "/variable-changed-by-another-function", query: qChangedByAdd, load: format, steps: []string{
++				"start => entry 1 d0", "over => step 9 d0", "mock:0:peek:x + total => ok", "cont => completed [5,5,6,6]"}},
++		)
++	}
++	return list
++}
++
++func effectScenarios() []scenario {
++	return []scenario{
++		{name: "effect/original-body-changes-nothing", query: `VAR count = 0
++FUNC bump(n) {
++  count = count + n
++  RETURN count
++}
++LET a = bump(1)
++LET b = bump(2)
++RETURN [a, b, count]`, steps: []string{"start => entry 1 d0", "in => step 6 d0", "mock:0:bump:count + n * 10 => ok", "cont => completed [10,20,0]"}},
++		{name: "effect/mock-set-inside-the-function", query: `VAR count = 0
++FUNC bump(n) {
++  count = count + n
++  RETURN count
++}
++LET a = bump(1)
++LET b = bump(2)
++RETURN [a, b, count]`, steps: []string{"start => entry 1 d0", "bp:3", "cont => breakpoint 3 d1", "mock:0:bump:count * 100 => ok",
++			"clear", "cont => completed [1,100,1]"}},
++		{name: "effect/query-sees-mocked-values", query: `FUNC limit() {
++  RETURN 2
++}
++LET xs = (FOR i IN 1..4
++  FILTER i <= limit()
++  RETURN i)
++RETURN xs`, steps: []string{"start => entry 4 d0", "mock:0:limit:3 => ok", "cont => completed [1,2,3]"}},
++	}
++}
++
++func failureScenarios() []scenario {
++	return []scenario{
++		{name: "failure/protected-call-catches", query: `FUNC div(x) {
++  RETURN 100 / x
++}
++LET a = div(0)?
++LET b = div(5)
++RETURN [a, b]`, steps: []string{"start => entry 4 d0", "mock:0:div:10 / x => ok", "cont => completed [null,2]"}},
++		{name: "failure/unhandled-stops-at-runtime-error", query: `FUNC div(x) {
++  RETURN 100 / x
++}
++LET a = div(5)
++LET b = div(0)
++RETURN [a, b]`, steps: []string{"start => entry 4 d0", "mock:0:div:10 / x => ok", "in => step 5 d0", "eval:0:a => Int 2",
++			"cont => runtime-error * d1", "frames => div@*,<main>@5", "eval:0:x => Int 0", "cont => terminated"}},
++		{name: "failure/unhandled-inside-another-function", query: `FUNC div(x) {
++  RETURN 100 / x
++}
++FUNC wrap(y) {
++  LET r = div(y)
++  RETURN r
++}
++RETURN wrap(0)`, steps: []string{"start => entry 8 d0", "mock:0:div:10 / x => ok", "cont => runtime-error * d2", "frames => div@*,wrap@5,<main>@8",
++			"eval:0:x => Int 0", "eval:1:y => Int 0", "cont => terminated"}},
++		{name: "failure/missing-property", query: `FUNC name(u) {
++  RETURN "x"
++}
++LET a = name({ n: 1 })?
++RETURN a`, steps: []string{"start => entry 4 d0", "mock:0:name:u.n.m => ok", "cont => completed null"}},
++	}
++}
++
++func refusedScenarios() []scenario {
++	return []scenario{
++		{name: "refused/before-start-and-after-completion", query: qSq, steps: []string{
++			"mock:0:sq:1 => error", "mock:0:sq: => error", "start => entry 4 d0", "cont => completed [4,9]", "mock:0:sq:1 => error",
++			"mock:0:sq: => error"}},
++		{name: "refused/runtime-error-stop", query: `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = "x"
++RETURN a * sq(2)`, steps: []string{"start => entry 4 d0", "mock:0:sq:1 => ok", "cont => runtime-error 5 d0", "mock:0:sq:2 => error",
++			"mock:0:sq: => error"}},
++		{name: "refused/missing-frame", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:1:sq:1 => error", "mock:-1:sq:1 => error", "cont => completed [4,9]"}},
++		{name: "refused/expressions-evaluate-frame-refuses", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:sq(2) => error", "mock:0:sq:[x] => error", "mock:0:sq:x + => error",
++			"mock:0:sq:TICK() => error", "mock:0:sq:x > 0 ? x : nosuch => error", "mock:0:sq:x ?? nosuch => error",
++			"cont => completed [4,9]", "host => (none)"}},
++		// EvaluateFrame evaluates only the word forms AND / OR; it rejects && and || whatever the operands.
++		{name: "refused/and-or-symbols-evaluate-frame-refuses", query: qSq, steps: []string{
++			"start => entry 4 d0", "bp:2", "cont => breakpoint 2 d1", "eval:0:x > 1 AND x < 10 => Boolean true",
++			"eval:0:x > 1 && x < 10 => error", "eval:0:x > 1 || x > 10 => error", "eval:0:true && true => error",
++			"mock:0:sq:x > 2 && x < 10 => error", "mock:0:sq:x < 3 || x > 10 => error", "mock:0:sq:true && true => error",
++			"mock:0:sq:x > 2 AND x < 10 => ok", "cont => completed [4,true]"}},
++		{name: "refused/and-symbol-keeps-the-previous-mock", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x + 100 => ok", "mock:0:sq:x > 2 && x < 10 => error", "mock:0:sq:x < 3 || x > 10 => error",
++			"cont => completed [102,103]"}},
++		{name: "refused/names-in-every-operand", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x > 0 OR nosuch => error", "mock:0:sq:x < 0 AND nosuch => error",
++			"mock:0:sq:x == nosuch => error", "mock:0:sq:x > nosuch => error", "mock:0:sq:NOT nosuch => error", "mock:0:sq:-nosuch => error",
++			"mock:0:sq:x < 0 ? nosuch : x => error", "mock:0:sq:x > 0 OR (x == 1 AND -nosuch > 0) => error", "cont => completed [4,9]"}},
++		{name: "refused/names-and-calls-in-member-keys", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:x[nosuch] => error", "mock:0:sq:x[sq(1)] => error", "mock:0:sq:(nosuch).a => error",
++			"mock:0:sq:x.a[nosuch] => error", "mock:0:sq:x.a[sq(1)] => error", "mock:0:sq:x[0][nosuch] => error",
++			"cont => completed [4,9]"}},
++		{name: "refused/keeps-the-previous-mock", query: qSq, steps: []string{
++			"start => entry 4 d0", "mock:0:sq:1 => ok", "mock:0:sq:x + nosuch => error", "mock:0:sq:sq(1) => error",
++			"mock:1:sq: => error", "mock:-1:sq: => error", "mock:0:nope: => error", "cont => completed [1,1]"}},
++		{name: "refused/variable-declared-after-a-call", query: "LET a = f(1)\nLET base = 10\nFUNC f(x) {\n  RETURN x\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		{name: "refused/variable-declared-after-a-call-through-another-function", query: "LET a = h()\nLET base = 10\nFUNC h() {\n  RETURN f(1)\n}\nFUNC f(x) {\n  RETURN x\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		{name: "refused/variable-declared-after-a-call-through-two-functions", query: "LET a = h()\nLET base = 10\nFUNC h() {\n  RETURN k()\n}\nFUNC k() {\n  RETURN f(1)\n}\nFUNC f(x) {\n  RETURN x\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		{name: "refused/variable-declared-after-a-call-inside-an-earlier-function", query: "FUNC h() {\n  RETURN f(1)\n}\nLET base = 10\nFUNC f(x) {\n  RETURN x\n}\nRETURN [h(), f(2)]", steps: []string{
++			"start => entry 4 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		{name: "refused/local-declared-after-a-call-inside-an-earlier-nested-function", query: "FUNC outer() {\n  FUNC h() {\n    RETURN f(1)\n  }\n  LET base = 10\n  FUNC f(x) {\n    RETURN x\n  }\n  RETURN [h(), f(2)]\n}\nRETURN outer()", steps: []string{
++			"start => entry 11 d0", "bp:9", "cont => breakpoint 9 d1", "mock:0:f:x + base => error", "clear", "cont => completed [1,2]"}},
++		{name: "refused/variable-declared-after-a-call-through-a-later-function", query: "LET a = h()\nLET base = 10\nFUNC f(x) {\n  RETURN x\n}\nFUNC h() {\n  RETURN f(1)\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		{name: "refused/variable-declared-after-a-call-through-two-later-functions", query: "LET a = h()\nLET base = 10\nFUNC f(x) {\n  RETURN x\n}\nFUNC k() {\n  RETURN f(1)\n}\nFUNC h() {\n  RETURN k()\n}\nRETURN [a, f(2)]", steps: []string{
++			"start => entry 1 d0", "mock:0:f:x + base => error", "cont => completed [1,2]"}},
++		// The session is not paused while Continue runs, and MockFunction
++		// does not wait for a running query to stop: a call made then returns
++		// an error at once and makes no change.
++		{name: "refused/while-running", query: `FUNC f(x) {
++  RETURN x
++}
++LET g = GATE()
++RETURN f(1)`, steps: []string{
++			"start => entry 4 d0", "running-mock:0:f:100 => error", "event => completed 1"}},
++		{name: "refused/while-running-before-a-breakpoint", query: `FUNC f(x) {
++  RETURN x
++}
++LET g = GATE()
++LET a = f(1)
++LET b = f(2)
++RETURN [a, b, f(3)]`, steps: []string{
++			"start => entry 4 d0", "bp:6", "running-mock:0:f:100 => error", "event => breakpoint 6 d0", "eval:0:a => Int 1",
++			"mock:0:f:x * 10 => ok", "clear", "cont => completed [1,20,30]"}},
++		{name: "refused/use-alias-takes-the-name", query: `USE ARRAYS::SORTED AS f
++FUNC f(x) {
++  RETURN x
++}
++RETURN f([3, 1, 2])`, steps: []string{"start => entry 5 d0", "mock:0:f:100 => error", "cont => completed [1,2,3]"}},
++		{name: "refused/use-alias-takes-the-name-in-a-function", query: `USE ARRAYS::SORTED AS f
++FUNC f(x) {
++  RETURN x
++}
++FUNC g(y) {
++  RETURN f(y)
++}
++RETURN g([3, 1, 2])`, steps: []string{"start => entry 8 d0", "bp:6", "cont => breakpoint 6 d1", "mock:0:f:100 => error", "clear", "cont => completed [1,2,3]"}},
++	}
++}

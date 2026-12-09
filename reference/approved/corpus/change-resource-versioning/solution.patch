@@ -1,0 +1,1589 @@
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java b/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
+index 68ea065..9d4362d 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/DatabaseHandle.java
+@@ -8,6 +8,7 @@ import io.sirix.api.Transaction;
+ import io.sirix.exception.SirixThreadedException;
+ import io.sirix.exception.SirixUsageException;
+ import io.sirix.index.aggregate.DerivedIndexMaintainer;
++import io.sirix.settings.VersioningType;
+ 
+ import java.nio.file.Path;
+ import java.util.List;
+@@ -66,10 +67,19 @@ final class DatabaseHandle<T extends ResourceSession<? extends NodeReadOnlyTrx,
+     if (DerivedIndexMaintainer.isDerivedResourceName(canonicalName)) {
+       throw new SirixUsageException("Derived resources are internal: " + canonicalName);
+     }
++    owner.localDatabase.checkNotVersioningRewriteScratch(canonicalName);
+     database().removeResource(canonicalName);
+     return this;
+   }
+ 
++  @Override
++  public Database<T> changeVersioning(final String resourceName, final VersioningType versioning,
++      final int revisionsToRestore) {
++    // The shared database validates the arguments and refuses internal resources.
++    database().changeVersioning(resourceName, versioning, revisionsToRestore);
++    return this;
++  }
++
+   @Override
+   public void close() {
+     synchronized (this) {
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java b/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
+index 7e5972f..97afffc 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/LocalDatabase.java
+@@ -11,6 +11,7 @@ import com.google.crypto.tink.TinkJsonProtoKeysetFormat;
+ import com.google.crypto.tink.streamingaead.PredefinedStreamingAeadParameters;
+ import io.sirix.access.trx.node.AbstractResourceSession;
+ import io.sirix.access.trx.node.AfterCommitState;
++import io.sirix.access.trx.page.ResourceVersioningRewriter;
+ import io.sirix.api.Database;
+ import io.sirix.api.NodeCursor;
+ import io.sirix.api.NodeReadOnlyTrx;
+@@ -23,7 +24,9 @@ import io.sirix.exception.SirixException;
+ import io.sirix.exception.SirixIOException;
+ import io.sirix.exception.SirixUsageException;
+ import io.sirix.io.IOStorage;
++import io.sirix.io.RevisionRecordDurability;
+ import io.sirix.io.StorageType;
++import io.sirix.index.IndexDef;
+ import io.sirix.index.projection.ProjectionIndexCatalog;
+ import io.sirix.index.projection.ProjectionSortedRunSpill;
+ import io.sirix.io.SuperblockValidator;
+@@ -37,10 +40,12 @@ import org.slf4j.LoggerFactory;
+ import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
+ import java.security.GeneralSecurityException;
+ import java.time.Instant;
+ import java.util.HashMap;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.concurrent.atomic.AtomicLong;
+ import java.util.stream.Stream;
+@@ -57,6 +62,29 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+    */
+   private static final Logger logger = LoggerFactory.getLogger(LocalDatabase.class);
+ 
++  /**
++   * Suffix of the scratch resource a resource is rewritten into while its versioning changes. No
++   * resource name is reserved: a change takes the first free name of
++   * {@code <resource>$versioning-rewrite}, {@code <resource>$versioning-rewrite-2}, ... and only a
++   * directory carrying {@link #VERSIONING_REWRITE_MARKER} is treated as scratch.
++   */
++  private static final String VERSIONING_REWRITE_SUFFIX = "$versioning-rewrite";
++
++  /**
++   * File a versioning change creates first in its scratch resource. No resource has a file of this
++   * name, so it tells the change's own leftovers apart from a user resource with a similar name.
++   */
++  private static final String VERSIONING_REWRITE_MARKER = "versioning-rewrite.owner";
++
++  /**
++   * Directory below a resource holding its original configuration and storage while a versioning
++   * change installs the rewritten storage; see {@link #recoverInterruptedVersioningChange(Path)}.
++   */
++  private static final String VERSIONING_SWAP_DIRECTORY = "versioning-swap";
++
++  /** Resource ID of a resource whose configuration could not be read. */
++  private static final long UNKNOWN_RESOURCE_ID = -1L;
++
+   /**
+    * Unique ID of a resource.
+    */
+@@ -156,6 +184,7 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+       return resourceStore.getOpenResourceSession(resourcePath);
+     }
+ 
++    recoverInterruptedVersioningChange(resourcePath);
+     final ResourceConfiguration resourceConfig = ResourceConfiguration.deserialize(resourcePath);
+ 
+     // Resource must be associated with this database.
+@@ -281,6 +310,7 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     if (DerivedIndexMaintainer.isDerivedResourceName(canonicalName)) {
+       throw new SirixUsageException("Derived resources are internal: " + canonicalName);
+     }
++    checkNotVersioningRewriteScratch(canonicalName);
+     final T shared = beginResourceSession(canonicalName);
+     // The hidden database-owned session keeps storage warm, but is not a user of the resource.
+     // The user session registration below is atomic with respect to removeResource's guard.
+@@ -444,48 +474,22 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     // If file is existing and folder is a Sirix-dataplace, delete it.
+     if (Files.exists(resourceFile) && (DerivedIndexMaintainer.isDerivedResourceName(canonicalName)
+         || ResourceConfiguration.ResourcePaths.compareStructure(resourceFile) == 0)) {
+-      // CRITICAL FIX: Clear BufferManager caches for this resource BEFORE deletion
+-      // This prevents cache pollution when resource is removed and recreated with same IDs
++      // CRITICAL FIX: Clear the caches for this resource BEFORE deletion. This prevents cache
++      // pollution when the resource is removed and recreated with the same IDs and path.
++      long resourceId = UNKNOWN_RESOURCE_ID;
+       try {
+-        final var resourceConfig = ResourceConfiguration.deserialize(resourceFile);
+-        long databaseId = dbConfig.getDatabaseId();
+-        long resourceId = resourceConfig.getID();
+-
+-        if (bufferManager != null) {
+-          bufferManager.clearCachesForResource(databaseId, resourceId);
+-        }
+-        AbstractResourceSession.invalidateRevisionInfoCache(databaseId, resourceId);
++        resourceId = ResourceConfiguration.deserialize(resourceFile).getID();
+       } catch (Exception e) {
+         // If deserialization fails, resource config might be corrupt - continue with deletion
+         logger.warn("Could not deserialize resource config for cache clearing: {}", e.getMessage());
+       }
+-
+-      // The resource's files are deleted below — a recreated resource at this path must get its
+-      // fresh superblock validated again.
+-      SuperblockValidator.invalidateUnder(resourceFile);
+-
+-      // Projection decode cache is keyed by resource path — a recreated
+-      // resource must never be served the removed store's decoded columns.
+-      ProjectionIndexCatalog.invalidateUnder(resourceFile.toAbsolutePath().toString());
++      invalidateResourceCaches(resourceFile, resourceId);
+ 
+       // Instantiate the database for deletion.
+       SirixFiles.recursiveRemove(resourceFile);
+ 
+       this.writeLocks.removeWriteLock(resourceFile);
+ 
+-      // Construct the path used as key in the cache repositories
+-      // This matches StorageType.getIntegerRevisionFileDataAsyncCache and getRevisionIndexHolder
+-      final var cacheKey =
+-          resourceFile.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()).resolve(IOStorage.FILENAME);
+-
+-      final var cache = StorageType.CACHE_REPOSITORY.remove(cacheKey);
+-      if (cache != null) {
+-        cache.synchronous().invalidateAll();
+-      }
+-
+-      // Clear the optimized revision index for this resource
+-      StorageType.REVISION_INDEX_REPOSITORY.remove(cacheKey);
+-
+       // Drop the name<->ID bimap entry — it used to survive removal, so getResourceID(name)
+       // kept answering with the dead resource's ID.
+       biMapInverseRemove(canonicalName);
+@@ -499,6 +503,354 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     return this;
+   }
+ 
++  @Override
++  public synchronized Database<T> changeVersioning(final String resourceName, final VersioningType versioning,
++      final int revisionsToRestore) {
++    requireNonNull(resourceName);
++    requireNonNull(versioning);
++    if (revisionsToRestore < 1) {
++      throw new IllegalArgumentException("revisionsToRestore must be >= 1, but was " + revisionsToRestore);
++    }
++    assertNotClosed();
++    final String canonicalName = canonicalResourceName(resourceName);
++    ResourceAccessScope.checkResource(dbConfig.getDatabaseFile(), canonicalName, true);
++    final Path dataDirectory = dbConfig.getDatabaseFile().resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile());
++    final Path resourcePath = dataDirectory.resolve(canonicalName);
++    if (Files.exists(resourcePath) && !resourceStore.hasOpenResourceSession(resourcePath)) {
++      recoverInterruptedVersioningChange(resourcePath);
++    }
++    if (!Files.exists(resourcePath) || ResourceConfiguration.ResourcePaths.compareStructure(resourcePath) != 0) {
++      throw new SirixUsageException("Resource not found: " + canonicalName);
++    }
++    if (DerivedIndexMaintainer.isDerivedResourceName(canonicalName) || isVersioningRewriteScratch(resourcePath)) {
++      throw new SirixUsageException("Internal resources cannot change their versioning: " + canonicalName);
++    }
++
++    // Nothing may change while any session (or transaction) on the resource is open.
++    if (resourceSessions.containsAnyEntry(resourcePath)) {
++      throw new IllegalStateException(
++          "Resource " + canonicalName + " is open in a resource session, which must be closed first.");
++    }
++    final T openSharedSession = resourceStore.getOpenResourceSession(resourcePath);
++    if (openSharedSession != null && openSharedSession.activeTrxCount() != 0) {
++      throw new IllegalStateException(
++          "Resource " + canonicalName + " has open transactions, which must be closed first.");
++    }
++    if (Files.exists(resourcePath.resolveSibling(canonicalName + DerivedIndexMaintainer.SUFFIX))) {
++      throw new SirixUsageException(
++          "Changing the versioning of a resource with temporal aggregates is not supported: " + canonicalName);
++    }
++
++    final ResourceConfiguration sourceConfig = ResourceConfiguration.deserialize(resourcePath);
++    if (sourceConfig.storageType != StorageType.FILE_CHANNEL && sourceConfig.storageType != StorageType.MEMORY_MAPPED) {
++      throw new SirixUsageException("Changing the versioning is only supported for FILE_CHANNEL and MEMORY_MAPPED "
++          + "resources, but " + canonicalName + " uses " + sourceConfig.storageType);
++    }
++
++    removeAbandonedRewrites(dataDirectory, canonicalName);
++    final String rewriteName = freeRewriteName(dataDirectory, canonicalName);
++    final Path rewritePath = dataDirectory.resolve(rewriteName);
++
++    final T sourceSession = openSharedSession != null
++        ? openSharedSession
++        : beginResourceSession(canonicalName);
++    ResourceConfiguration rewriteConfig = null;
++    ResourceSession<?, ?> rewriteSession = null;
++    try {
++      requireSupportedIndexes(sourceSession, canonicalName);
++      final ResourceConfiguration candidate =
++          sourceConfig.copyWithVersioning(rewriteName, versioning, revisionsToRestore);
++      createResourceSkeleton(candidate, resourcePath);
++      rewriteConfig = candidate;
++      final ResourceConfiguration persistedRewriteConfig = ResourceConfiguration.deserialize(rewritePath);
++      rewriteSession = resourceStore.beginResourceSession(persistedRewriteConfig, bufferManager, rewritePath);
++      ResourceVersioningRewriter.rewrite(sourceSession, rewriteSession);
++      rewriteSession.close();
++      rewriteSession = null;
++    } catch (final RuntimeException | Error failure) {
++      try {
++        if (rewriteSession != null) {
++          rewriteSession.close();
++        }
++        if (openSharedSession == null) {
++          sourceSession.close();
++        }
++      } catch (final RuntimeException | Error cleanupFailure) {
++        failure.addSuppressed(cleanupFailure);
++      } finally {
++        discardRewriteResource(rewritePath, rewriteName, rewriteConfig);
++      }
++      throw failure;
++    }
++
++    final Path resourceData = resourcePath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final Path rewriteData = rewritePath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    // The changed configuration (the resource name is not part of the file) is staged in the scratch
++    // resource and moved over the resource's configuration atomically: that move commits the change.
++    final ResourceConfiguration stagedConfig =
++        sourceConfig.copyWithVersioning(rewriteName, versioning, revisionsToRestore);
++    stagedConfig.setID(sourceConfig.getID());
++    final Path swapPath = resourcePath.resolve(VERSIONING_SWAP_DIRECTORY);
++    final Path configFile = resourcePath.resolve(ResourceConfiguration.ResourcePaths.CONFIG_BINARY.getPath());
++    try {
++      // Swap the rewritten storage in. The source session goes first: it holds the old files open.
++      sourceSession.close();
++      invalidateResourceCaches(resourcePath, sourceConfig.getID());
++      Files.createDirectory(swapPath);
++      Files.copy(configFile, swapPath.resolve(ResourceConfiguration.ResourcePaths.CONFIG_BINARY.getPath()));
++      Files.move(resourceData, swapPath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()));
++      Files.move(rewriteData, resourceData);
++      ResourceConfiguration.serialize(stagedConfig);
++      Files.move(stagedConfig.getConfigFile(), configFile, StandardCopyOption.REPLACE_EXISTING,
++          StandardCopyOption.ATOMIC_MOVE);
++    } catch (final IOException e) {
++      throw abortSwap(new SirixIOException("Could not install the rewritten storage of resource " + canonicalName, e),
++          resourcePath, rewritePath, rewriteName, rewriteConfig);
++    } catch (final RuntimeException failure) {
++      throw abortSwap(failure, resourcePath, rewritePath, rewriteName, rewriteConfig);
++    } catch (final Error failure) {
++      throw abortSwap(failure, resourcePath, rewritePath, rewriteName, rewriteConfig);
++    }
++    invalidateResourceCaches(resourcePath, sourceConfig.getID());
++    SirixFiles.recursiveRemove(swapPath);
++    discardRewriteResource(rewritePath, rewriteName, rewriteConfig);
++    return this;
++  }
++
++  /**
++   * Undo a storage swap that failed before its configuration was committed, then drop the scratch
++   * resource. The storage is never left to be read with the settings of the other versioning.
++   *
++   * @return {@code failure}, for the caller to throw
++   */
++  private <X extends Throwable> X abortSwap(final X failure, final Path resourcePath, final Path rewritePath,
++      final String rewriteName, final @Nullable ResourceConfiguration rewriteConfig) {
++    try {
++      recoverInterruptedVersioningChange(resourcePath);
++    } catch (final RuntimeException | Error restoreFailure) {
++      failure.addSuppressed(restoreFailure);
++    }
++    try {
++      discardRewriteResource(rewritePath, rewriteName, rewriteConfig);
++    } catch (final RuntimeException | Error cleanupFailure) {
++      failure.addSuppressed(cleanupFailure);
++    }
++    return failure;
++  }
++
++  /**
++   * Bring a resource back to a consistent state after a versioning change was interrupted while
++   * installing the rewritten storage. The change saved the original configuration in the swap
++   * directory, moved the original {@code data} directory there, moved the rewritten one in, and
++   * committed by atomically replacing the configuration. From what is on disk:
++   *
++   * <ul>
++   * <li>no swap directory: nothing to do;</li>
++   * <li>the original storage was not moved yet: the swap directory is dropped;</li>
++   * <li>the original storage was moved but the rewritten one was not: the original is moved
++   * back;</li>
++   * <li>both are present: if the configuration differs from the saved original, the change committed
++   * and the original storage is dropped; otherwise the rewritten storage is dropped and the original
++   * is moved back.</li>
++   * </ul>
++   *
++   * Must not run while a session on the resource is open.
++   *
++   * @param resourcePath the resource directory
++   * @throws SirixIOException if the resource cannot be brought back
++   */
++  private static void recoverInterruptedVersioningChange(final Path resourcePath) {
++    final Path swapPath = resourcePath.resolve(VERSIONING_SWAP_DIRECTORY);
++    if (!Files.isDirectory(swapPath)) {
++      return;
++    }
++    final Path data = resourcePath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final Path originalData = swapPath.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath());
++    final Path configFile = resourcePath.resolve(ResourceConfiguration.ResourcePaths.CONFIG_BINARY.getPath());
++    final Path originalConfig = swapPath.resolve(ResourceConfiguration.ResourcePaths.CONFIG_BINARY.getPath());
++    try {
++      if (Files.exists(originalData)) {
++        final boolean committed = Files.exists(data) && Files.isRegularFile(originalConfig)
++            && Files.mismatch(configFile, originalConfig) != -1L;
++        if (!committed) {
++          SirixFiles.recursiveRemove(data);
++          Files.move(originalData, data);
++        }
++      }
++      SirixFiles.recursiveRemove(swapPath);
++    } catch (final IOException e) {
++      throw new SirixIOException("Could not recover the interrupted versioning change of " + resourcePath, e);
++    }
++  }
++
++  /**
++   * Refuse resources carrying indexes whose storage the versioning rewrite does not reproduce. An
++   * index dropped in a later revision is still part of the revisions before it, so every revision's
++   * catalogue is checked, not only the most recent one.
++   */
++  private static void requireSupportedIndexes(final ResourceSession<?, ?> session, final String resourceName) {
++    final int mostRecentRevision = session.getMostRecentRevisionNumber();
++    for (int revision = 1; revision <= mostRecentRevision; revision++) {
++      for (final IndexDef indexDef : session.getRtxIndexController(revision).getIndexes().getIndexDefs()) {
++        final IndexType type = indexDef.getType();
++        if (type != IndexType.PATH && type != IndexType.CAS && type != IndexType.NAME) {
++          throw new SirixUsageException(
++              "Changing the versioning of a resource with a " + type + " index is not supported: " + resourceName);
++        }
++      }
++    }
++  }
++
++  /**
++   * Refuse access to the scratch resource of a versioning rewrite; user resources with a similar name
++   * stay usable.
++   */
++  void checkNotVersioningRewriteScratch(final String canonicalName) {
++    if (isVersioningRewriteScratch(dbConfig.getDatabaseFile()
++                                           .resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile())
++                                           .resolve(canonicalName))) {
++      throw new SirixUsageException("Versioning-rewrite resources are internal: " + canonicalName);
++    }
++  }
++
++  /**
++   * Whether {@code resourcePath} is the scratch resource of a versioning rewrite: a directory whose
++   * name carries {@link #VERSIONING_REWRITE_SUFFIX} and which holds the change's
++   * {@link #VERSIONING_REWRITE_MARKER}. The name is checked first, so other resources cost no file
++   * lookup.
++   */
++  private static boolean isVersioningRewriteScratch(final Path resourcePath) {
++    return resourcePath.getFileName().toString().toLowerCase(Locale.ROOT).contains(VERSIONING_REWRITE_SUFFIX)
++        && Files.isRegularFile(resourcePath.resolve(VERSIONING_REWRITE_MARKER));
++  }
++
++  /**
++   * Remove the leftover scratch resources an interrupted earlier versioning change of
++   * {@code resourceName} left behind; the original storage was never moved into them. Only
++   * directories holding the change's marker are removed, never a user resource with a similar name.
++   */
++  private void removeAbandonedRewrites(final Path dataDirectory, final String resourceName) {
++    final String prefix = resourceName + VERSIONING_REWRITE_SUFFIX;
++    final List<Path> leftovers;
++    try (final Stream<Path> entries = Files.list(dataDirectory)) {
++      leftovers = entries
++                         .filter(
++                             entry -> entry.getFileName().toString().regionMatches(true, 0, prefix, 0, prefix.length())
++                                 && isVersioningRewriteScratch(entry))
++                         .toList();
++    } catch (final IOException e) {
++      throw new SirixIOException("Could not list the resources of " + dataDirectory, e);
++    }
++    for (final Path leftover : leftovers) {
++      SirixFiles.recursiveRemove(leftover);
++      writeLocks.removeWriteLock(leftover);
++      biMapInverseRemove(leftover.getFileName().toString());
++    }
++  }
++
++  /**
++   * The first name of {@code <resourceName>$versioning-rewrite},
++   * {@code <resourceName>$versioning-rewrite-2}, ... that no resource uses, so that a user resource
++   * with one of these names is neither touched nor in the way.
++   */
++  private static String freeRewriteName(final Path dataDirectory, final String resourceName) {
++    final String base = resourceName + VERSIONING_REWRITE_SUFFIX;
++    String name = base;
++    for (int attempt = 2; Files.exists(dataDirectory.resolve(name)); attempt++) {
++      name = base + '-' + attempt;
++    }
++    return name;
++  }
++
++  /**
++   * Create the directories and the configuration of a versioning rewrite's scratch resource without
++   * committing its bootstrap revision. The ownership marker is created first. The encryption key of
++   * {@code keySource} is shared, so pages written under the new resource stay readable once its
++   * storage replaces the storage of {@code keySource}.
++   *
++   * <p>
++   * The scratch resource gets the next free resource ID without reserving it in the database
++   * configuration: it only lives while this database's monitor is held, and its caches are dropped
++   * with it, so the ID stays available for the next resource created.
++   * </p>
++   */
++  private void createResourceSkeleton(final ResourceConfiguration resourceConfig, final Path keySource) {
++    final Path path = resourceConfig.getResource();
++    try {
++      Files.createDirectory(path);
++      Files.createFile(path.resolve(VERSIONING_REWRITE_MARKER));
++      for (final ResourceConfiguration.ResourcePaths resourcePath : ResourceConfiguration.ResourcePaths.values()) {
++        final Path toCreate = path.resolve(resourcePath.getPath());
++        if (resourcePath.isFolder()) {
++          Files.createDirectory(toCreate);
++        } else {
++          Files.createFile(toCreate);
++        }
++      }
++      final Path sourceKeys = keySource.resolve(ResourceConfiguration.ResourcePaths.ENCRYPTION_KEY.getPath());
++      final Path targetKeys = path.resolve(ResourceConfiguration.ResourcePaths.ENCRYPTION_KEY.getPath());
++      try (final Stream<Path> keys = Files.list(sourceKeys)) {
++        for (final Path key : (Iterable<Path>) keys::iterator) {
++          if (Files.isRegularFile(key)) {
++            Files.copy(key, targetKeys.resolve(key.getFileName()));
++          }
++        }
++      }
++    } catch (final IOException e) {
++      throw new SirixIOException("Could not create resource " + resourceConfig.getName(), e);
++    }
++    // Resource IDs are never reused: reserve the next one exactly like createResource does.
++    resourceID.set(dbConfig.getMaxResourceID());
++    resourceConfig.setID(resourceID.getAndIncrement());
++    dbConfig.setMaximumResourceID(resourceID.get());
++    ResourceConfiguration.serialize(resourceConfig);
++    biMapForcePut(resourceConfig.getID(), resourceConfig.getResource().getFileName().toString());
++  }
++
++  /** Remove the scratch resource of a versioning rewrite together with everything cached for it. */
++  private void discardRewriteResource(final Path rewritePath, final String rewriteName,
++      final @Nullable ResourceConfiguration rewriteConfig) {
++    if (rewriteConfig != null) {
++      invalidateResourceCaches(rewritePath, rewriteConfig.getID());
++    }
++    SirixFiles.recursiveRemove(rewritePath);
++    writeLocks.removeWriteLock(rewritePath);
++    biMapInverseRemove(rewriteName);
++  }
++
++  /**
++   * Drop every process-wide cache entry that belongs to the storage of a resource, so that the
++   * storage can be replaced or removed and a resource later stored at the same path or with the same
++   * ID never reads the old one's pages, superblock, decoded columns or revision index.
++   *
++   * @param resourceFile the resource directory
++   * @param resourceId the resource's ID, or {@link #UNKNOWN_RESOURCE_ID} if its configuration is
++   *        unreadable; the caches keyed by ID are then left alone
++   */
++  private void invalidateResourceCaches(final Path resourceFile, final long resourceId) {
++    if (resourceId != UNKNOWN_RESOURCE_ID) {
++      final long databaseId = dbConfig.getDatabaseId();
++      if (bufferManager != null) {
++        bufferManager.clearCachesForResource(databaseId, resourceId);
++      }
++      AbstractResourceSession.invalidateRevisionInfoCache(databaseId, resourceId);
++    }
++    // A resource stored at this path later must get its fresh superblock validated again.
++    SuperblockValidator.invalidateUnder(resourceFile);
++    // The projection decode cache is keyed by resource path.
++    ProjectionIndexCatalog.invalidateUnder(resourceFile.toAbsolutePath().toString());
++    // The key of StorageType.getIntegerRevisionFileDataAsyncCache and getRevisionIndexHolder.
++    final Path cacheKey =
++        resourceFile.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()).resolve(IOStorage.FILENAME);
++    final var cache = StorageType.CACHE_REPOSITORY.remove(cacheKey);
++    if (cache != null) {
++      cache.synchronous().invalidateAll();
++    }
++    StorageType.REVISION_INDEX_REPOSITORY.remove(cacheKey);
++    RevisionRecordDurability.invalidateFor(
++        resourceFile.resolve(ResourceConfiguration.ResourcePaths.DATA.getPath()).resolve(IOStorage.REVISIONS_FILENAME));
++  }
++
+   @Override
+   public synchronized String getResourceName(final long id) {
+     assertNotClosed();
+@@ -570,9 +922,10 @@ public final class LocalDatabase<T extends ResourceSession<? extends NodeReadOnl
+     assertNotClosed();
+     try (final Stream<Path> stream =
+         Files.list(dbConfig.getDatabaseFile().resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile()))) {
+-      return stream.filter(
+-          path -> !DerivedIndexMaintainer.isDerivedResourceName(canonicalResourceName(path.getFileName().toString())))
+-                   .toList();
++      return stream.filter(path -> {
++        final String name = canonicalResourceName(path.getFileName().toString());
++        return !DerivedIndexMaintainer.isDerivedResourceName(name) && !isVersioningRewriteScratch(path);
++      }).toList();
+     } catch (final IOException e) {
+       throw new SirixIOException(e);
+     }
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/ResourceConfiguration.java b/bundles/sirix-core/src/main/java/io/sirix/access/ResourceConfiguration.java
+index 900b83e..d6893c0 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/access/ResourceConfiguration.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/ResourceConfiguration.java
+@@ -483,6 +483,53 @@ public final class ResourceConfiguration {
+     return this;
+   }
+ 
++  /**
++   * Copy this configuration under another resource name with a different versioning approach and
++   * number of revisions to restore. Every other setting, including the resource identity UUID that
++   * cross-links the configuration with the superblocks of the data files, is retained. The copy is
++   * attached to this configuration's database but has no resource ID assigned yet.
++   *
++   * @param name the resource name of the copy
++   * @param versioning the versioning approach of the copy
++   * @param revisionsToRestore the number of revisions to restore of the copy
++   * @return the copy
++   */
++  ResourceConfiguration copyWithVersioning(final String name, final VersioningType versioning,
++      final int revisionsToRestore) {
++    requireNonNull(name);
++    requireNonNull(versioning);
++    checkArgument(revisionsToRestore > 0, "revisionsToRestore must be > 0!");
++    final ResourceConfiguration copy = newBuilder(name).binaryEncodingVersion(binaryVersion)
++                                                       .byteHandlerPipeline(new ByteHandlerPipeline(byteHandlePipeline))
++                                                       .hashKind(hashType)
++                                                       .versioningApproach(versioning)
++                                                       .maxNumberOfRevisionsToRestore(revisionsToRestore)
++                                                       .storageType(storageType)
++                                                       .persistenter(recordPersister)
++                                                       .useTextCompression(useTextCompression)
++                                                       .buildPathSummary(withPathSummary)
++                                                       .useDeweyIDs(areDeweyIDsStored)
++                                                       .storeDiffs(storeDiffs)
++                                                       .storeChildCount(storeChildCount)
++                                                       .customCommitTimestamps(customCommitTimestamps)
++                                                       .storeNodeHistory(storeNodeHistory)
++                                                       .stringCompressionType(stringCompressionType)
++                                                       .regionCompressionType(regionCompressionType)
++                                                       .aggregateKernel(aggregateKernel)
++                                                       .deweyIdSiblingDistance(deweyIdSiblingDistance)
++                                                       .verifyChecksumsOnRead(verifyChecksumsOnRead)
++                                                       .hashAlgorithm(hashAlgorithm)
++                                                       .validTimeConfig(validTimeConfig)
++                                                       .buildPathStatistics(withPathStatistics)
++                                                       .repairBulkInsertHashes(repairBulkInsertHashes)
++                                                       .resourceUuid(resourceUuid)
++                                                       .build();
++    if (databaseConfig != null) {
++      copy.setDatabaseConfiguration(databaseConfig);
++    }
++    return copy;
++  }
++
+   /**
+    * Set a unique ID.
+    *
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/ResourceVersioningRewriter.java b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/ResourceVersioningRewriter.java
+new file mode 100644
+index 0000000..479687a
+--- /dev/null
++++ b/bundles/sirix-core/src/main/java/io/sirix/access/trx/page/ResourceVersioningRewriter.java
+@@ -0,0 +1,758 @@
++package io.sirix.access.trx.page;
++
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.api.ResourceSession;
++import io.sirix.api.StorageEngineReader;
++import io.sirix.api.StorageEngineWriter;
++import io.sirix.cache.PageContainer;
++import io.sirix.exception.SirixIOException;
++import io.sirix.index.IndexType;
++import io.sirix.index.hot.page.HOTIndirectPage;
++import io.sirix.index.hot.page.HOTLeafPage;
++import io.sirix.io.Reader;
++import io.sirix.node.DeletedNode;
++import io.sirix.node.SirixDeweyID;
++import io.sirix.node.delegates.NodeDelegate;
++import io.sirix.node.interfaces.DataRecord;
++import io.sirix.page.IndirectPage;
++import io.sirix.page.KeyValueLeafPage;
++import io.sirix.page.PageReference;
++import io.sirix.page.PageUtils;
++import io.sirix.page.RevisionRootPage;
++import io.sirix.page.UberPage;
++import io.sirix.page.interfaces.Page;
++import io.sirix.page.interfaces.PageFragmentKey;
++import io.sirix.settings.Constants;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import org.jspecify.annotations.Nullable;
++
++import java.lang.foreign.MemorySegment;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.Map;
++import java.util.function.ObjIntConsumer;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Rewrites every revision of a resource into another resource that uses a different versioning
++ * approach and/or number of revisions to restore, so that the target stores each revision exactly
++ * as it would have been stored had it always been configured that way.
++ *
++ * <h2>How</h2>
++ *
++ * The revisions of the source are replayed in order, one storage-engine commit per revision, into
++ * an initially empty target resource. For each revision the source's revision root page and every
++ * page newly written by that revision are copied into the target's transaction intent log, while
++ * every page the revision shares with an earlier one is re-pointed to the page the target wrote for
++ * that earlier revision. The copy is therefore page-for-page except for the two kinds of leaves
++ * whose physical form depends on the versioning approach:
++ *
++ * <ul>
++ * <li>record pages ({@link KeyValueLeafPage}) are re-versioned: the records a revision changed on a
++ * page (determined by comparing the reconstructed page of the revision with the reconstructed page
++ * of the page's previous version) are applied to the target page prepared for modification by the
++ * target's versioning approach, which then decides which fragment to write, exactly like an
++ * ordinary commit;</li>
++ * <li>HOT index leaves ({@link HOTLeafPage}) are re-versioned the same way: the target's current
++ * leaf is copied for modification by the target's versioning approach (which advances the fragment
++ * chain and decides whether a full image is due), and the entries and side pages the revision
++ * changed are applied to that copy, exactly like an index update. A leaf the target has not written
++ * yet, and a leaf the source revision split, are written as complete images, as the index writer
++ * does.</li>
++ * </ul>
++ *
++ * Records keep their node keys, hashes and bytes; revision root pages keep their commit timestamp,
++ * author and commit message, and all other structural pages (indirect pages, name, path summary,
++ * CAS, path and DeweyID pages, HOT interior pages, overflow pages) are copied unchanged apart from
++ * their child references.
++ *
++ * <p>
++ * The caller owns both sessions; the target must be empty (not even bootstrapped) and both must be
++ * free of other transactions. This class is not thread-safe.
++ * </p>
++ */
++public final class ResourceVersioningRewriter {
++
++  /** Number of record slots of a record page. */
++  private static final int SLOTS = Constants.NDP_NODE_COUNT;
++
++  /** Persisted coordinates of a target page: key, checksum and fragment chain. */
++  private record Target(long key, boolean hasHash, long hash, List<PageFragmentKey> fragments) {
++    static Target of(final PageReference reference) {
++      final long key = reference.getKey();
++      if (key < 0) {
++        throw new SirixIOException("A rewritten page was not persisted: " + reference);
++      }
++      final List<PageFragmentKey> fragments = reference.getPageFragments();
++      return new Target(key, reference.hasHash(), reference.getHashAsLong(), fragments == null || fragments.isEmpty()
++          ? List.of()
++          : List.copyOf(fragments));
++    }
++  }
++
++  /** The latest version of a record page: its source reference and its target coordinates. */
++  private record RecordPageVersion(PageReference source, Target target) {
++  }
++
++  /** A record page staged for the current commit. */
++  private record StagedRecordPage(int context, long pageKey, PageReference source, PageReference target) {
++  }
++
++  /** A HOT index leaf staged for the current commit. */
++  private record StagedHOTLeaf(int context, long pageKey, long sourceKey, PageReference target) {
++  }
++
++  /** Any other page staged for the current commit. */
++  private record StagedPage(long sourceKey, PageReference target) {
++  }
++
++  private final ResourceSession<?, ?> source;
++  private final ResourceSession<?, ?> target;
++  private final ResourceConfiguration sourceConfig;
++  private final ResourceConfiguration targetConfig;
++
++  /** Source page key to the coordinates of the target page written for it. */
++  private final Long2ObjectOpenHashMap<Target> rewritten = new Long2ObjectOpenHashMap<>();
++
++  /** Per record trie (context) and record page key: the latest version of the record page. */
++  private final Int2ObjectOpenHashMap<Long2ObjectOpenHashMap<RecordPageVersion>> recordPages =
++      new Int2ObjectOpenHashMap<>();
++
++  /**
++   * Per HOT index (context) and leaf page key: the target coordinates of the leaf's latest version.
++   */
++  private final Int2ObjectOpenHashMap<Long2ObjectOpenHashMap<Target>> hotLeaves = new Int2ObjectOpenHashMap<>();
++
++  private final List<StagedPage> stagedPages = new ArrayList<>();
++  private final List<StagedRecordPage> stagedRecordPages = new ArrayList<>();
++  private final List<StagedHOTLeaf> stagedHOTLeaves = new ArrayList<>();
++
++  /** Reconstructed source pages whose records were handed to the target; closed after the commit. */
++  private final List<KeyValueLeafPage> retainedSourcePages = new ArrayList<>();
++
++  private final int[] changedSlots = new int[SLOTS];
++
++  /**
++   * The source reference of a page that is only read here, reused for every page. Record pages and
++   * HOT leaves keep their source reference (or hand it to cached reads) and get a copy instead.
++   */
++  private final PageReference sourceScratch = new PageReference();
++
++  /** Visits the references of a revision root; one instance for the whole rewrite. */
++  private final ObjIntConsumer<PageReference> rootVisitor = this::visitRootReference;
++
++  /** Visits the child references of {@link #visitedPage}; one instance for the whole rewrite. */
++  private final ObjIntConsumer<PageReference> childVisitor = this::visitChildReference;
++
++  /** The page whose child references {@link #childVisitor} currently visits. */
++  private @Nullable Page visitedPage;
++
++  /** The record trie {@link #visitedPage} belongs to. */
++  private int visitedContext;
++
++  private @Nullable NodeStorageEngineReader sourceReader;
++  private @Nullable Reader sourcePages;
++  private @Nullable NodeStorageEngineWriter writer;
++  private long sourceDatabaseId;
++  private long sourceResourceId;
++  private long targetDatabaseId;
++  private long targetResourceId;
++  private int revision;
++
++  private ResourceVersioningRewriter(final ResourceSession<?, ?> source, final ResourceSession<?, ?> target) {
++    this.source = requireNonNull(source);
++    this.target = requireNonNull(target);
++    sourceConfig = source.getResourceConfig();
++    targetConfig = target.getResourceConfig();
++  }
++
++  /**
++   * Rewrite all revisions of {@code source} into the empty resource {@code target}, using the
++   * target's versioning approach and number of revisions to restore.
++   *
++   * @param source the session of the resource to read (not modified)
++   * @param target the session of the empty resource to write
++   * @throws IllegalArgumentException if the target is not empty or both sessions are the same
++   * @throws SirixIOException if a page cannot be read or written
++   */
++  public static void rewrite(final ResourceSession<?, ?> source, final ResourceSession<?, ?> target) {
++    requireNonNull(source);
++    requireNonNull(target);
++    if (source == target || source.getResourcePath().equals(target.getResourcePath())) {
++      throw new IllegalArgumentException("Source and target of a versioning rewrite must differ");
++    }
++    if (target.getMostRecentRevisionNumber() != 0 || target.getHistoryTimestamps().length != 0) {
++      throw new IllegalArgumentException("The target of a versioning rewrite must be empty");
++    }
++    new ResourceVersioningRewriter(source, target).run();
++  }
++
++  private void run() {
++    final int lastRevision = source.getMostRecentRevisionNumber();
++    final var storageEngineReader = source.createStorageEngineReader(lastRevision);
++    if (!(storageEngineReader instanceof NodeStorageEngineReader nodeReader)) {
++      storageEngineReader.close();
++      throw new IllegalStateException("Unsupported storage engine reader: " + storageEngineReader.getClass());
++    }
++    sourceReader = nodeReader;
++    try {
++      sourcePages = nodeReader.getReader();
++      sourceDatabaseId = nodeReader.getDatabaseId();
++      sourceResourceId = nodeReader.getResourceId();
++      for (revision = 0; revision <= lastRevision; revision++) {
++        rewriteRevision();
++      }
++    } finally {
++      closeRetainedSourcePages();
++      nodeReader.close();
++      sourceReader = null;
++      sourcePages = null;
++    }
++    if (target.getMostRecentRevisionNumber() != lastRevision) {
++      throw new SirixIOException("Versioning rewrite produced " + target.getMostRecentRevisionNumber() + " instead of "
++          + lastRevision + " revisions");
++    }
++  }
++
++  private void rewriteRevision() {
++    final StorageEngineWriter storageEngineWriter = target.createStorageEngineWriter();
++    if (!(storageEngineWriter instanceof NodeStorageEngineWriter nodeWriter)) {
++      storageEngineWriter.close();
++      throw new IllegalStateException("Unsupported storage engine writer: " + storageEngineWriter.getClass());
++    }
++    writer = nodeWriter;
++    try {
++      if (nodeWriter.getRevisionNumber() != revision) {
++        throw new IllegalStateException(
++            "Target writer prepares revision " + nodeWriter.getRevisionNumber() + " instead of " + revision);
++      }
++      targetDatabaseId = nodeWriter.getDatabaseId();
++      targetResourceId = nodeWriter.getResourceId();
++
++      final RevisionRootPage root = requireNonNull(sourcePages).readRevisionRootPage(revision, sourceConfig);
++      if (root.getRevision() != revision) {
++        throw new SirixIOException("Revision root of revision " + revision + " claims revision " + root.getRevision());
++      }
++      root.retainPersistedRevisionTimestamp();
++      PageUtils.forEachExistingReference(root, rootVisitor);
++
++      // The source root replaces the writer's own new revision root as the root this commit writes.
++      // The commit stamps the session's user (and, if given, a message and timestamp) on the writer's
++      // own root only, so the revision keeps its persisted author, commit message and timestamp.
++      final PageReference rootReference =
++          new PageReference().setDatabaseId(targetDatabaseId).setResourceId(targetResourceId);
++      nodeWriter.getLog().put(rootReference, PageContainer.getInstance(root, root));
++      final UberPage uberPage = nodeWriter.getUberPage();
++      uberPage.setRevisionRootPageReference(rootReference);
++      uberPage.setRevisionRootPage(root);
++
++      nodeWriter.commit(null, null, false, false);
++      publishStagedPages();
++    } finally {
++      stagedPages.clear();
++      stagedRecordPages.clear();
++      stagedHOTLeaves.clear();
++      writer = null;
++      try {
++        // Without a commit, closing discards everything staged in the intent log.
++        nodeWriter.close();
++      } finally {
++        closeRetainedSourcePages();
++      }
++    }
++  }
++
++  /**
++   * Point {@code reference} (a reference of a source page that is being copied into the target) at
++   * the target's version of the referenced page, staging that page first if the current revision
++   * wrote it.
++   *
++   * @param reference the reference to rewrite in place
++   * @param context identifies the record trie the reference belongs to
++   */
++  private void rewrite(final PageReference reference, final int context) {
++    final long sourceKey = reference.getKey();
++    if (sourceKey < 0) {
++      // Never persisted (an empty placeholder): nothing to point to.
++      reference.setDatabaseId(targetDatabaseId).setResourceId(targetResourceId);
++      return;
++    }
++    final Target existing = rewritten.get(sourceKey);
++    if (existing != null) {
++      pointTo(reference, existing);
++      return;
++    }
++
++    final Page page = requireNonNull(sourcePages).read(sourceView(reference), sourceConfig);
++    switch (page) {
++      case KeyValueLeafPage recordPage -> {
++        recordPage.close();
++        rewriteRecordPage(reference, sourceCopy(reference), context);
++      }
++      case HOTLeafPage leaf -> {
++        leaf.close();
++        rewriteHOTLeaf(reference, sourceCopy(reference), context);
++      }
++      case RevisionRootPage _,UberPage _ ->
++        throw new SirixIOException("Unexpected root page below a revision root at offset " + sourceKey);
++      default -> {
++        visitChildren(page, context);
++        stage(reference, sourceKey, page);
++      }
++    }
++  }
++
++  private void visitRootReference(final PageReference reference, final int offset) {
++    rewrite(reference, (offset + 1) << 16);
++  }
++
++  /**
++   * Rewrite the child references of {@code page}; the visited page is restored for the caller's
++   * siblings.
++   */
++  private void visitChildren(final Page page, final int context) {
++    final Page outerPage = visitedPage;
++    final int outerContext = visitedContext;
++    visitedPage = page;
++    visitedContext = context;
++    try {
++      PageUtils.forEachExistingReference(page, childVisitor);
++    } finally {
++      visitedPage = outerPage;
++      visitedContext = outerContext;
++    }
++  }
++
++  private void visitChildReference(final PageReference child, final int offset) {
++    rewrite(child, childContext(requireNonNull(visitedPage), visitedContext, offset));
++  }
++
++  private static int childContext(final Page page, final int context, final int offset) {
++    if (page instanceof IndirectPage || page instanceof HOTIndirectPage) {
++      return context;
++    }
++    // An index container (name, path summary, CAS, path, DeweyID ... page): one trie per offset.
++    return (context & 0xFFFF0000) | ((offset + 1) & 0xFFFF);
++  }
++
++  private void stage(final PageReference reference, final long sourceKey, final Page page) {
++    prepareForStaging(reference);
++    requireNonNull(writer).getLog().put(reference, PageContainer.getInstance(page, page));
++    stagedPages.add(new StagedPage(sourceKey, reference));
++  }
++
++  private void rewriteRecordPage(final PageReference reference, final PageReference sourceReference,
++      final int context) {
++    final NodeStorageEngineReader reader = requireNonNull(sourceReader);
++    final NodeStorageEngineWriter nodeWriter = requireNonNull(writer);
++    final KeyValueLeafPage current = reader.readRecordPageFromExactReference(sourceReference);
++    retainedSourcePages.add(current);
++    current.ensureAllChunks();
++    final long pageKey = current.getPageKey();
++    final IndexType indexType = current.getIndexType();
++    final Long2ObjectOpenHashMap<RecordPageVersion> versions =
++        recordPages.computeIfAbsent(context, _ -> new Long2ObjectOpenHashMap<>());
++    final RecordPageVersion previous = versions.get(pageKey);
++
++    final PageContainer container;
++    final int changed;
++    if (previous == null) {
++      changed = collectPresentSlots(current, pageKey);
++      container = NodeStorageEngineWriter.createFreshRecordPage(pageKey, indexType, targetConfig,
++          nodeWriter.getStorageEngineReader().getRevisionNumber());
++      prepareForStaging(reference);
++      nodeWriter.appendLogRecord(reference, container);
++    } else {
++      final KeyValueLeafPage before = reader.readRecordPageFromExactReference(previous.source());
++      try {
++        before.ensureAllChunks();
++        changed = collectChangedSlots(before, current, pageKey);
++      } finally {
++        before.close();
++      }
++      if (changed == 0) {
++        // Rewritten by the source revision without a single record change: share the target's page.
++        pointTo(reference, previous.target());
++        rewritten.put(sourceReference.getKey(), previous.target());
++        versions.put(pageKey, new RecordPageVersion(sourceReference, previous.target()));
++        return;
++      }
++      pointTo(reference, previous.target());
++      container = nodeWriter.dereferenceRecordPageForModification(reference);
++    }
++
++    final KeyValueLeafPage modified = (KeyValueLeafPage) container.getModified();
++    final long firstRecordKey = pageKey << Constants.NDP_NODE_COUNT_EXPONENT;
++    final int deletionRevision = nodeWriter.getStorageEngineReader().getRevisionNumber();
++    for (int i = 0; i < changed; i++) {
++      final long recordKey = firstRecordKey + changedSlots[i];
++      final DataRecord record = reader.getValue(current, recordKey);
++      if (record != null) {
++        modified.setRecord(record);
++      } else {
++        // Present in the previous version only: the source revision removed the record.
++        modified.setRecord(
++            new DeletedNode(new NodeDelegate(recordKey, -1, null, -1, deletionRevision, (SirixDeweyID) null)));
++      }
++    }
++    stagedRecordPages.add(new StagedRecordPage(context, pageKey, sourceReference, reference));
++  }
++
++  /** Collect the slots holding a record (inline, side slot or overflow page) into changedSlots. */
++  private int collectPresentSlots(final KeyValueLeafPage page, final long pageKey) {
++    final long firstRecordKey = pageKey << Constants.NDP_NODE_COUNT_EXPONENT;
++    int count = 0;
++    for (int slot = 0; slot < SLOTS; slot++) {
++      if (page.isSlotSet(slot) || page.hasSideSlot(slot) || page.getPageReference(firstRecordKey + slot) != null) {
++        changedSlots[count++] = slot;
++      }
++    }
++    return count;
++  }
++
++  /** Collect the slots whose record differs between two versions of a page into changedSlots. */
++  private int collectChangedSlots(final KeyValueLeafPage before, final KeyValueLeafPage after, final long pageKey) {
++    final long firstRecordKey = pageKey << Constants.NDP_NODE_COUNT_EXPONENT;
++    int count = 0;
++    for (int slot = 0; slot < SLOTS; slot++) {
++      if (!sameRecord(before, after, slot, firstRecordKey + slot)) {
++        changedSlots[count++] = slot;
++      }
++    }
++    return count;
++  }
++
++  private static boolean sameRecord(final KeyValueLeafPage before, final KeyValueLeafPage after, final int slot,
++      final long recordKey) {
++    final boolean inline = after.isSlotSet(slot);
++    if (inline != before.isSlotSet(slot)) {
++      return false;
++    }
++    if (inline) {
++      if (before.getSlotNodeKindId(slot) != after.getSlotNodeKindId(slot)
++          || !sameBytes(before.getSlot(slot), after.getSlot(slot))
++          || !Arrays.equals(before.getDeweyIdAsByteArray(slot), after.getDeweyIdAsByteArray(slot))) {
++        return false;
++      }
++    }
++    final boolean side = after.hasSideSlot(slot);
++    if (side != before.hasSideSlot(slot)) {
++      return false;
++    }
++    if (side && (before.getSideSlotNodeKindId(slot) != after.getSideSlotNodeKindId(slot)
++        || !sameBytes(before.getSideSlotImage(slot), after.getSideSlotImage(slot)))) {
++      return false;
++    }
++    final PageReference beforeOverflow = before.getPageReference(recordKey);
++    final PageReference afterOverflow = after.getPageReference(recordKey);
++    if (beforeOverflow == null || afterOverflow == null) {
++      return beforeOverflow == afterOverflow;
++    }
++    return beforeOverflow.getKey() >= 0 && beforeOverflow.getKey() == afterOverflow.getKey();
++  }
++
++  private static boolean sameBytes(final @Nullable MemorySegment left, final @Nullable MemorySegment right) {
++    if (left == null || right == null) {
++      return left == right;
++    }
++    return left.byteSize() == right.byteSize() && left.mismatch(right) == -1;
++  }
++
++  private void rewriteHOTLeaf(final PageReference reference, final PageReference sourceReference, final int context) {
++    final long sourceKey = sourceReference.getKey();
++    final HOTLeafPage current = loadCombinedHOTLeaf(requireNonNull(sourceReader), sourceReference, sourceConfig);
++    try {
++      final Long2ObjectOpenHashMap<Target> versions = hotLeaves.get(context);
++      final Target previous = versions == null
++          ? null
++          : versions.get(current.getPageKey());
++      if (previous == null) {
++        // A leaf the target has not written yet starts as a complete image, as the index writer creates it.
++        prepareForStaging(reference);
++        stageHOTLeaf(context, sourceKey, reference, completeHOTLeafImage(current), null);
++        return;
++      }
++
++      pointTo(reference, previous);
++      final NodeStorageEngineWriter nodeWriter = requireNonNull(writer);
++      HOTLeafPage base = loadCombinedHOTLeaf(nodeWriter, reference, targetConfig);
++      try {
++        if (sameHOTLeaf(base, current)) {
++          // Rewritten by the source revision without a single change: share the target's leaf.
++          rewritten.put(sourceKey, previous);
++          return;
++        }
++        // Copy-on-write under the target's versioning: advances the fragment chain and decides
++        // whether this revision emits a delta or a full image, exactly like an index update.
++        final HOTLeafPage modified = targetConfig.versioningType.combineHOTLeafPagesForModification(base,
++            targetConfig.maxNumberOfRevisionsToRestore, nodeWriter, reference);
++        final boolean applied;
++        try {
++          applied = applyChangedEntries(current, modified);
++          if (applied) {
++            syncSideReferences(current, modified);
++          }
++        } catch (final RuntimeException | Error failure) {
++          modified.close();
++          throw failure;
++        }
++        if (applied) {
++          final HOTLeafPage complete = base;
++          base = null;
++          stageHOTLeaf(context, sourceKey, reference, complete, modified);
++        } else {
++          // The source revision split the leaf: like the halves the index writer builds in a split,
++          // the leaf is written as a complete image starting a new fragment chain.
++          modified.close();
++          prepareForStaging(reference);
++          stageHOTLeaf(context, sourceKey, reference, completeHOTLeafImage(current), null);
++        }
++      } finally {
++        if (base != null) {
++          base.close();
++        }
++      }
++    } finally {
++      current.close();
++    }
++  }
++
++  /**
++   * Load the complete image of a HOT leaf from its fragment chain. The returned leaf is owned by the
++   * caller.
++   */
++  private static HOTLeafPage loadCombinedHOTLeaf(final StorageEngineReader engine, final PageReference reference,
++      final ResourceConfiguration config) {
++    final List<HOTLeafPage> fragments = engine.loadHOTLeafFragments(reference);
++    if (fragments.isEmpty()) {
++      throw new SirixIOException("HOT leaf could not be loaded: " + reference);
++    }
++    HOTLeafPage combined = null;
++    try {
++      combined = config.versioningType.combineHOTLeafPages(fragments, config.maxNumberOfRevisionsToRestore, engine);
++    } finally {
++      // The newest fragment stays open when it is the combined leaf itself.
++      engine.releaseHOTLeafFragments(fragments, combined);
++    }
++    return combined;
++  }
++
++  /**
++   * A complete, self-contained image of {@code leaf} for the current revision, with target side
++   * pages.
++   */
++  private HOTLeafPage completeHOTLeafImage(final HOTLeafPage leaf) {
++    final HOTLeafPage image = leaf.copyAsFreshPage(leaf.getPageKey(), revision);
++    try {
++      image.markAllEntriesDirty();
++      image.setCompleteDump(true);
++      for (final Map.Entry<Long, PageReference> side : image.referenceEntrySet()) {
++        image.setPageReference(side.getKey(), rewriteSidePage(side.getValue()));
++      }
++    } catch (final RuntimeException | Error failure) {
++      image.close();
++      throw failure;
++    }
++    return image;
++  }
++
++  /**
++   * Apply every entry of {@code current} that {@code modified} lacks or stores differently, byte for
++   * byte (tombstones included). Each applied entry is marked dirty, so the target's versioning writes
++   * exactly these entries unless it emits a full image anyway.
++   *
++   * @return {@code false} if the leaf lost entries (they moved to another leaf in a split) or an
++   *         entry does not fit, so the leaf must be written as a complete image instead
++   */
++  private static boolean applyChangedEntries(final HOTLeafPage current, final HOTLeafPage modified) {
++    for (int i = 0, count = current.getEntryCount(); i < count; i++) {
++      final byte[] key = requireNonNull(current.getKey(i));
++      final int index = modified.findEntry(key);
++      if (index >= 0) {
++        if (sameBytes(modified.getValueSlice(index), current.getValueSlice(i))) {
++          continue;
++        }
++        final byte[] value = current.copyStoredValue(i);
++        if (!modified.updateValueRange(index, value, 0, value.length)) {
++          return false;
++        }
++      } else if (!modified.put(key, current.copyStoredValue(i))) {
++        return false;
++      }
++    }
++    return modified.getEntryCount() == current.getEntryCount();
++  }
++
++  /**
++   * Make the side-page map of {@code modified} the one of {@code current}, pointing at target pages.
++   * Every fragment serializes its complete side map, so the map must match exactly.
++   */
++  private void syncSideReferences(final HOTLeafPage current, final HOTLeafPage modified) {
++    for (final Map.Entry<Long, PageReference> side : modified.referenceEntrySet()) {
++      if (current.getPageReference(side.getKey()) == null) {
++        modified.removePageReference(side.getKey());
++      }
++    }
++    for (final Map.Entry<Long, PageReference> side : current.referenceEntrySet()) {
++      final long refKey = side.getKey();
++      if (sameSidePage(modified.getPageReference(refKey), side.getValue())) {
++        continue;
++      }
++      modified.setPageReference(refKey, rewriteSidePage(side.getValue()));
++      final int owner = modified.findReferencedPostingOwner(refKey);
++      if (owner >= 0) {
++        modified.markEntryDirty(owner);
++      }
++    }
++  }
++
++  /**
++   * Whether the target leaf {@code base} already holds exactly the entries and side pages of
++   * {@code current}.
++   */
++  private boolean sameHOTLeaf(final HOTLeafPage base, final HOTLeafPage current) {
++    final int count = current.getEntryCount();
++    if (base.getEntryCount() != count || base.segmentRefCount() != current.segmentRefCount()) {
++      return false;
++    }
++    for (int i = 0; i < count; i++) {
++      if (!Arrays.equals(base.getKey(i), current.getKey(i))
++          || !sameBytes(base.getValueSlice(i), current.getValueSlice(i))) {
++        return false;
++      }
++    }
++    for (final Map.Entry<Long, PageReference> side : current.referenceEntrySet()) {
++      if (!sameSidePage(base.getPageReference(side.getKey()), side.getValue())) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  /**
++   * Whether {@code targetSide} is the page the target wrote for the source side page
++   * {@code sourceSide}.
++   */
++  private boolean sameSidePage(final @Nullable PageReference targetSide, final PageReference sourceSide) {
++    if (targetSide == null) {
++      return false;
++    }
++    final Target written = rewritten.get(sourceSide.getKey());
++    return written != null && written.key() == targetSide.getKey();
++  }
++
++  private void stageHOTLeaf(final int context, final long sourceKey, final PageReference reference,
++      final HOTLeafPage complete, final @Nullable HOTLeafPage modified) {
++    final HOTLeafPage written = modified == null
++        ? complete
++        : modified;
++    try {
++      requireNonNull(writer).getLog().put(reference, PageContainer.getInstance(complete, written));
++    } catch (final RuntimeException | Error failure) {
++      if (modified != null) {
++        modified.close();
++      }
++      complete.close();
++      throw failure;
++    }
++    stagedHOTLeaves.add(new StagedHOTLeaf(context, written.getPageKey(), sourceKey, reference));
++  }
++
++  private PageReference rewriteSidePage(final PageReference sourceSide) {
++    final PageReference replacement =
++        new PageReference().setDatabaseId(targetDatabaseId).setResourceId(targetResourceId);
++    final long sourceKey = sourceSide.getKey();
++    if (sourceKey < 0) {
++      throw new SirixIOException("Committed HOT leaf carries an unpersisted side reference: " + sourceSide);
++    }
++    final Target existing = rewritten.get(sourceKey);
++    if (existing != null) {
++      pointTo(replacement, existing);
++    } else {
++      // A side page is written by the commit of its owning leaf (no intent-log entry of its own).
++      replacement.setPage(requireNonNull(sourcePages).read(sourceCopy(sourceSide), sourceConfig));
++      stagedPages.add(new StagedPage(sourceKey, replacement));
++    }
++    return replacement;
++  }
++
++  /** Record the target coordinates of every page written by the commit that just finished. */
++  private void publishStagedPages() {
++    for (int i = 0, size = stagedPages.size(); i < size; i++) {
++      final StagedPage staged = stagedPages.get(i);
++      rewritten.put(staged.sourceKey(), Target.of(staged.target()));
++    }
++    for (int i = 0, size = stagedRecordPages.size(); i < size; i++) {
++      final StagedRecordPage staged = stagedRecordPages.get(i);
++      final Target written = Target.of(staged.target());
++      rewritten.put(staged.source().getKey(), written);
++      recordPages.computeIfAbsent(staged.context(), _ -> new Long2ObjectOpenHashMap<>())
++                 .put(staged.pageKey(), new RecordPageVersion(staged.source(), written));
++    }
++    for (int i = 0, size = stagedHOTLeaves.size(); i < size; i++) {
++      final StagedHOTLeaf staged = stagedHOTLeaves.get(i);
++      final Target written = Target.of(staged.target());
++      rewritten.put(staged.sourceKey(), written);
++      hotLeaves.computeIfAbsent(staged.context(), _ -> new Long2ObjectOpenHashMap<>()).put(staged.pageKey(), written);
++    }
++  }
++
++  private void pointTo(final PageReference reference, final Target existing) {
++    reference.setPage(null);
++    reference.setKey(existing.key());
++    if (existing.hasHash()) {
++      reference.setHash(existing.hash());
++    } else {
++      reference.clearHash();
++    }
++    reference.setPageFragments(existing.fragments().isEmpty()
++        ? Collections.emptyList()
++        : new ArrayList<>(existing.fragments()));
++    reference.setDatabaseId(targetDatabaseId).setResourceId(targetResourceId);
++  }
++
++  private void prepareForStaging(final PageReference reference) {
++    reference.setPage(null);
++    reference.setKey(Constants.NULL_ID_LONG);
++    reference.clearHash();
++    reference.setPageFragments(Collections.emptyList());
++    reference.setDatabaseId(targetDatabaseId).setResourceId(targetResourceId);
++  }
++
++  /**
++   * {@code reference} as a source reference for a read that keeps nothing of it, in the reused
++   * {@link #sourceScratch}; valid until the next call.
++   */
++  private PageReference sourceView(final PageReference reference) {
++    final List<PageFragmentKey> fragments = reference.getPageFragments();
++    sourceScratch.setKey(reference.getKey()).setDatabaseId(sourceDatabaseId).setResourceId(sourceResourceId);
++    sourceScratch.copyHashFrom(reference);
++    sourceScratch.setPageFragments(fragments == null || fragments.isEmpty()
++        ? Collections.emptyList()
++        : fragments);
++    return sourceScratch;
++  }
++
++  /** A detached copy of a source reference, bound to the source resource's cache identity. */
++  private PageReference sourceCopy(final PageReference reference) {
++    final PageReference copy =
++        new PageReference().setKey(reference.getKey()).setDatabaseId(sourceDatabaseId).setResourceId(sourceResourceId);
++    copy.copyHashFrom(reference);
++    final List<PageFragmentKey> fragments = reference.getPageFragments();
++    copy.setPageFragments(fragments == null || fragments.isEmpty()
++        ? Collections.emptyList()
++        : new ArrayList<>(fragments));
++    return copy;
++  }
++
++  private void closeRetainedSourcePages() {
++    for (int i = 0, size = retainedSourcePages.size(); i < size; i++) {
++      retainedSourcePages.get(i).close();
++    }
++    retainedSourcePages.clear();
++  }
++}
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/api/Database.java b/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
+index 8167eef..a44249e 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/api/Database.java
+@@ -25,6 +25,9 @@ import io.sirix.access.DatabaseConfiguration;
+ import io.sirix.access.ResourceConfiguration;
+ import io.sirix.exception.SirixException;
+ import io.sirix.exception.SirixIOException;
++import io.sirix.exception.SirixUsageException;
++import io.sirix.io.StorageType;
++import io.sirix.settings.VersioningType;
+ 
+ import java.nio.file.Path;
+ import java.util.List;
+@@ -101,6 +104,35 @@ public interface Database<T extends ResourceSession<? extends NodeReadOnlyTrx, ?
+    */
+   Database<T> removeResource(String resourceName);
+ 
++  /**
++   * Change the versioning approach and the number of revisions to restore of a resource.
++   *
++   * <p>
++   * All revisions of the resource are rewritten so that they are stored exactly as they would have
++   * been had the resource always used {@code versioning} and {@code revisionsToRestore}. Every
++   * revision keeps its content, node keys and hashes, commit timestamp, author and commit message,
++   * and its path, CAS and name indexes keep answering identically. Afterwards the resource
++   * configuration reports the new settings and every revision committed later uses them.
++   * </p>
++   *
++   * <p>
++   * Supported for JSON and XML resources stored with {@link StorageType#FILE_CHANNEL} or
++   * {@link StorageType#MEMORY_MAPPED} that have no indexes besides path, CAS and name indexes and no
++   * temporal aggregates.
++   * </p>
++   *
++   * @param resourceName the name of the resource
++   * @param versioning the versioning approach to store the resource with
++   * @param revisionsToRestore the number of revisions to restore, at least {@code 1}
++   * @return this database
++   * @throws IllegalArgumentException if {@code revisionsToRestore} is less than {@code 1}
++   * @throws IllegalStateException if the resource is open in a resource session; nothing is changed
++   * @throws NullPointerException if {@code resourceName} or {@code versioning} is {@code null}
++   * @throws SirixUsageException if the resource does not exist or is not supported
++   * @throws SirixIOException if the rewrite fails; the resource is left unchanged
++   */
++  Database<T> changeVersioning(String resourceName, VersioningType versioning, int revisionsToRestore);
++
+   /**
+    * Close this handle and its resource sessions. Other handles at the same canonical database path
+    * retain their sessions and committed view. The last handle closes the shared database and releases
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/page/PageUtils.java b/bundles/sirix-core/src/main/java/io/sirix/page/PageUtils.java
+index cbbf8e8..2d9ba81 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/page/PageUtils.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/page/PageUtils.java
+@@ -17,8 +17,14 @@ import io.sirix.page.delegates.ReferencesPage4;
+ import io.sirix.page.interfaces.Page;
+ import io.sirix.settings.Constants;
+ import io.sirix.settings.Fixed;
++import it.unimi.dsi.fastutil.shorts.ShortList;
++
++import java.util.BitSet;
++import java.util.List;
++import java.util.function.ObjIntConsumer;
+ 
+ import static io.sirix.cache.LinuxMemorySegmentAllocator.SIXTYFOUR_KB;
++import static java.util.Objects.requireNonNull;
+ 
+ /**
+  * Page utilities.
+@@ -34,6 +40,66 @@ public final class PageUtils {
+     throw new AssertionError("May never be instantiated!");
+   }
+ 
++  /**
++   * Visit every reference a structural page already holds, together with its offset, without creating
++   * references for empty offsets (unlike {@link Page#getOrCreateReference(int)}). Forwarding pages
++   * are resolved to their reference delegate. Pages whose references are not addressed by an offset
++   * (for instance HOT interior pages) report the position within {@link Page#getReferences()}
++   * instead. Pages without child references ({@link OverflowPage}) are skipped.
++   *
++   * @param page the page whose references to visit
++   * @param action the action receiving each existing reference and its offset
++   */
++  public static void forEachExistingReference(final Page page, final ObjIntConsumer<PageReference> action) {
++    requireNonNull(page);
++    requireNonNull(action);
++    Page target = page;
++    while (target instanceof AbstractForwardingPage forwardingPage) {
++      target = forwardingPage.delegate();
++    }
++    switch (target) {
++      case OverflowPage _ -> {
++        // No child references.
++      }
++      case BitmapReferencesPage bitmapPage -> {
++        final BitSet bitmap = bitmapPage.getBitmap();
++        for (int offset = bitmap.nextSetBit(0); offset >= 0; offset = bitmap.nextSetBit(offset + 1)) {
++          final PageReference reference = bitmapPage.referenceAtOffset(offset);
++          if (reference != null) {
++            action.accept(reference, offset);
++          }
++        }
++      }
++      case ReferencesPage4 compactPage -> {
++        final ShortList offsets = compactPage.getOffsets();
++        final List<PageReference> references = compactPage.getReferences();
++        for (int i = 0, size = references.size(); i < size; i++) {
++          final PageReference reference = references.get(i);
++          if (reference != null) {
++            action.accept(reference, offsets.getShort(i));
++          }
++        }
++      }
++      case FullReferencesPage fullPage -> {
++        for (int offset = 0, size = fullPage.getReferencesCount(); offset < size; offset++) {
++          final PageReference reference = fullPage.referenceAt(offset);
++          if (reference != null) {
++            action.accept(reference, offset);
++          }
++        }
++      }
++      default -> {
++        final List<PageReference> references = target.getReferences();
++        for (int i = 0, size = references.size(); i < size; i++) {
++          final PageReference reference = references.get(i);
++          if (reference != null) {
++            action.accept(reference, i);
++          }
++        }
++      }
++    }
++  }
++
+   public static Page setReference(Page pageDelegate, int offset, PageReference pageReference) {
+     final var hasToGrow = pageDelegate.setOrCreateReference(offset, pageReference);
+ 
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java b/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
+index 8a43aca..4e0afea 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/page/RevisionRootPage.java
+@@ -511,6 +511,15 @@ public final class RevisionRootPage extends AbstractForwardingPage {
+     this.revisionTimestamp = revisionTimestamp;
+   }
+ 
++  /**
++   * Make the next serialization of this (deserialized) revision root publish its persisted revision
++   * timestamp unchanged instead of the wall-clock time of the write. Used when a committed revision
++   * is rewritten into another storage layout, where the revision must keep its original commit time.
++   */
++  public void retainPersistedRevisionTimestamp() {
++    this.commitTimestamp = Instant.ofEpochMilli(revisionTimestamp);
++  }
++
+   public int getCurrentMaxLevelOfDocumentIndexIndirectPages() {
+     return currentMaxLevelOfDocumentIndexIndirectPages;
+   }
+diff --git a/bundles/sirix-core/src/main/java/io/sirix/settings/VersioningType.java b/bundles/sirix-core/src/main/java/io/sirix/settings/VersioningType.java
+index 16d3acc..66f6f34 100644
+--- a/bundles/sirix-core/src/main/java/io/sirix/settings/VersioningType.java
++++ b/bundles/sirix-core/src/main/java/io/sirix/settings/VersioningType.java
+@@ -465,13 +465,8 @@ public enum VersioningType {
+       assert noFragmentIsLazy(pages);
+       final T firstPage = pages.getFirst();
+       final long recordPageKey = firstPage.getPageKey();
+-      final var previousPageFragmentKeys = new ArrayList<PageFragmentKey>(reference.getPageFragments().size() + 1);
+-      previousPageFragmentKeys.add(new PageFragmentKeyImpl(firstPage.getRevision(), reference.getKey(),
+-          (int) storageEngineReader.getDatabaseId(), (int) storageEngineReader.getResourceId()));
+-      for (int i = 0, previousRefKeysSize = reference.getPageFragments().size(); i < previousRefKeysSize
+-          && previousPageFragmentKeys.size() < revToRestore - 1; i++) {
+-        previousPageFragmentKeys.add(reference.getPageFragments().get(i));
+-      }
++      final List<PageFragmentKey> previousPageFragmentKeys =
++          previousRecordPageFragmentKeys(firstPage, revToRestore, storageEngineReader, reference);
+ 
+       // Update pageFragments on original reference.
+       // NOTE (F7, re-deferred 2026-06-10): resetting this chain to empty on a full dump
+@@ -731,13 +726,8 @@ public enum VersioningType {
+       assert noFragmentIsLazy(pages);
+       final T firstPage = pages.getFirst();
+       final long recordPageKey = firstPage.getPageKey();
+-      final var previousPageFragmentKeys = new ArrayList<PageFragmentKey>(reference.getPageFragments().size() + 1);
+-      previousPageFragmentKeys.add(new PageFragmentKeyImpl(firstPage.getRevision(), reference.getKey(),
+-          (int) storageEngineReader.getDatabaseId(), (int) storageEngineReader.getResourceId()));
+-      for (int i = 0, previousRefKeysSize = reference.getPageFragments().size(); i < previousRefKeysSize
+-          && previousPageFragmentKeys.size() < revToRestore - 1; i++) {
+-        previousPageFragmentKeys.add(reference.getPageFragments().get(i));
+-      }
++      final List<PageFragmentKey> previousPageFragmentKeys =
++          previousRecordPageFragmentKeys(firstPage, revToRestore, storageEngineReader, reference);
+ 
+       // Update pageFragments on original reference
+       reference.setPageFragments(previousPageFragmentKeys);
+@@ -1682,6 +1672,38 @@ public enum VersioningType {
+     }
+   }
+ 
++  /**
++   * The fragment chain of a record page before its next copy-on-write under INCREMENTAL or
++   * SLIDING_SNAPSHOT: the newest on-disk fragment followed by the older chain, at most
++   * {@code revToRestore - 1} keys in all, like {@link #bumpHOTPageFragmentChain}.
++   *
++   * <p>
++   * A window of one keeps no chain, so every write of the page is a complete image.
++   * </p>
++   *
++   * @param newestFragment the newest on-disk fragment of the page
++   * @param revToRestore the versioning window
++   * @param storageEngineReader the reader providing the database and resource ids
++   * @param reference the page reference whose current chain is extended
++   * @return the new chain, newest first
++   */
++  private static List<PageFragmentKey> previousRecordPageFragmentKeys(final KeyValuePage<?> newestFragment,
++      final int revToRestore, final StorageEngineReader storageEngineReader, final PageReference reference) {
++    final int chainCap = Math.max(0, revToRestore - 1);
++    if (chainCap == 0) {
++      return new ArrayList<>(0);
++    }
++    final List<PageFragmentKey> existing = reference.getPageFragments();
++    final int existingSize = existing.size();
++    final List<PageFragmentKey> keys = new ArrayList<>(Math.min(existingSize + 1, chainCap));
++    keys.add(new PageFragmentKeyImpl(newestFragment.getRevision(), reference.getKey(),
++        (int) storageEngineReader.getDatabaseId(), (int) storageEngineReader.getResourceId()));
++    for (int i = 0; i < existingSize && keys.size() < chainCap; i++) {
++      keys.add(existing.get(i));
++    }
++    return keys;
++  }
++
+   /**
+    * Update the fragment chain on {@code reference} prior to the next CoW write of a HOT leaf. Mirrors
+    * KVLP's chain bump at {@link #combineRecordPagesForModification} lines 254-259 / 458-470 /

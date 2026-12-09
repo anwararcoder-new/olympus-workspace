@@ -1,0 +1,11 @@
+Run ID: rd79p6afvk160t9by2jgyh8t0h8kgdk2
+Solver: Vega
+Run: Vega #2
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 621892.0
+Compacted: no
+Re-eval round: 
+Created: 2026-12-05 13:20 UTC
+Summary: The agent delivered a substantial implementation that passes all 967 graded baseline tests and 12 of 14 new tests. Two new tests fail because nested binary-resource path conflicts return different errors in memory than on disk. The prompt explicitly requires error parity. Optional API integration validation was separately blocked by missing offline dependencies, but that does not explain these core failures.

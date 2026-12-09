@@ -1,0 +1,3516 @@
+diff --git a/bundles/sirix-core/src/test/java/io/sirix/access/ForkResourceC0dbcceTest.java b/bundles/sirix-core/src/test/java/io/sirix/access/ForkResourceC0dbcceTest.java
+new file mode 100644
+index 0000000..61b2580
+--- /dev/null
++++ b/bundles/sirix-core/src/test/java/io/sirix/access/ForkResourceC0dbcceTest.java
+@@ -0,0 +1,1713 @@
++package io.sirix.access;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import io.brackit.query.atomic.QNm;
++import io.brackit.query.atomic.Str;
++import io.brackit.query.jdm.Type;
++import io.sirix.access.trx.node.HashType;
++import io.sirix.api.Database;
++import io.sirix.api.NodeCursor;
++import io.sirix.api.NodeReadOnlyTrx;
++import io.sirix.api.ResourceSession;
++import io.sirix.api.RevisionInfo;
++import io.sirix.api.json.JsonNodeReadOnlyTrx;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.api.xml.XmlNodeReadOnlyTrx;
++import io.sirix.api.xml.XmlNodeTrx;
++import io.sirix.api.xml.XmlResourceSession;
++import io.sirix.axis.DescendantAxis;
++import io.sirix.axis.IncludeSelf;
++import io.sirix.diff.DiffDepth;
++import io.sirix.diff.DiffFactory;
++import io.sirix.diff.DiffObserver;
++import io.sirix.index.IndexDef;
++import io.sirix.index.IndexDefs;
++import io.sirix.index.IndexType;
++import io.sirix.index.SearchMode;
++import io.sirix.index.path.json.JsonPCRCollector;
++import io.sirix.index.path.summary.PathSummaryReader;
++import io.sirix.index.path.xml.XmlPCRCollector;
++import io.sirix.index.redblacktree.keyvalue.NodeReferences;
++import io.sirix.io.StorageType;
++import io.sirix.io.bytepipe.ByteHandler;
++import io.sirix.exception.SirixRevisionPrunedException;
++import io.sirix.io.IOStorage;
++import io.sirix.io.bytepipe.ByteHandlerPipeline;
++import io.sirix.io.bytepipe.DeflateCompressor;
++import io.sirix.io.bytepipe.Encryptor;
++import io.sirix.service.json.shredder.JsonShredder;
++import io.sirix.settings.RegionCompressionType;
++import io.sirix.settings.StringCompressionType;
++import io.sirix.settings.VersioningType;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.Timeout;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.Arguments;
++import org.junit.jupiter.params.provider.EnumSource;
++import org.junit.jupiter.params.provider.MethodSource;
++import org.junit.jupiter.params.provider.ValueSource;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.lang.reflect.InvocationTargetException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Random;
++import java.util.Set;
++import java.util.TreeSet;
++import java.util.UUID;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.concurrent.locks.LockSupport;
++import java.util.stream.Stream;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
++
++/**
++ * {@code Database.forkResource(String, int, String)}.
++ *
++ * <p>
++ * A fork's revisions up to the fork point read like the original's: content with node keys and
++ * hashes, commit timestamp, message and author, path summary, index answers, item histories and
++ * diffs. The original reads the same afterwards, in the same process and whatever is done with the
++ * fork, and commits on either resource stay out of the other.
++ * </p>
++ */
++final class ForkResourceC0dbcceTest {
++
++  private static final Instant FIRST_COMMIT = Instant.parse("2020-01-01T00:00:00Z");
++
++  private static final User AUTHOR = new User("ada", UUID.fromString("00000000-0000-0000-0000-00000000ada1"));
++
++  /** Revisions of the built JSON histories. */
++  private static final int LAST = 10;
++
++  /** The revision that adds a name and a CAS index. */
++  private static final int INDEXED_AT = 7;
++
++  /** The revision that adds a path index, after the fork points used here. */
++  private static final int PATH_INDEXED_AT = 9;
++
++  /** The values the CAS lookups ask for. */
++  private static final List<String> PROBED_VALUES = List.of("v1-1", "v8-8", "v14-7", "fork", "none");
++
++  /** How long the test waits for the forking thread and for the fork. */
++  private static final long WAIT_SECONDS = 60;
++
++  /** How long the test waits between two looks at the forking thread. */
++  private static final long POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
++
++  /** Strings of the array the original's writer keeps rewriting while forks are made. */
++  private static final int WRITTEN_SIZE = 20_000;
++
++  /** How long the writer keeps committing on the original; the forks are made meanwhile. */
++  private static final long WRITING_MILLIS = 1_000;
++
++  /** The most forks made while the original is being written. */
++  private static final int MOST_FORKS = 40;
++
++  @TempDir
++  Path directory;
++
++  // ===== fixtures
++
++  private static Instant commitTime(final int revision) {
++    return FIRST_COMMIT.plusSeconds(revision);
++  }
++
++  private static ResourceConfiguration.Builder config(final String name, final VersioningType type) {
++    return ResourceConfiguration.newBuilder(name)
++                                .versioningApproach(type)
++                                .maxNumberOfRevisionsToRestore(3)
++                                .customCommitTimestamps(true)
++                                .storeNodeHistory(true);
++  }
++
++  private Path databasePath(final String name) {
++    final Path path = directory.resolve(name);
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    return path;
++  }
++
++  /**
++   * An array of 40 strings. Revision k rewrites every string whose index is k modulo 7, every third
++   * revision appends a string, revision {@value #INDEXED_AT} adds a name and a CAS index and revision
++   * {@value #PATH_INDEXED_AT} a path index.
++   */
++  private static void build(final Database<JsonResourceSession> db, final ResourceConfiguration config,
++      final int last) {
++    db.createResource(config);
++    try (final JsonResourceSession session = db.beginResourceSession(config.getName());
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertArrayAsFirstChild();
++      wtx.insertStringValueAsFirstChild("v0-1");
++      for (int i = 1; i < 40; i++) {
++        wtx.insertStringValueAsRightSibling("v" + i + "-1");
++      }
++      wtx.commit("c1", commitTime(1));
++      for (int revision = 2; revision <= last; revision++) {
++        if (revision == INDEXED_AT) {
++          session.getWtxIndexController(wtx.getRevisionNumber())
++                 .createIndexes(Set.of(IndexDefs.createNameIdxDef(1, IndexDef.DbType.JSON),
++                     IndexDefs.createCASIdxDef(false, Type.STR, Set.of(), 2, IndexDef.DbType.JSON)), wtx);
++        }
++        if (revision == PATH_INDEXED_AT) {
++          session.getWtxIndexController(wtx.getRevisionNumber())
++                 .createIndexes(Set.of(IndexDefs.createPathIdxDef(Set.of(), 0, IndexDef.DbType.JSON)), wtx);
++        }
++        rewrite(wtx, revision, "v");
++        if (revision % 3 == 0) {
++          wtx.moveToParent();
++          wtx.moveToLastChild();
++          wtx.insertStringValueAsRightSibling("a" + revision);
++        }
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  /** Rewrites every string of the array whose index is {@code revision} modulo 7. */
++  private static void rewrite(final JsonNodeTrx wtx, final int revision, final String prefix) {
++    wtx.moveToDocumentRoot();
++    wtx.moveToFirstChild();
++    wtx.moveToFirstChild();
++    int index = 0;
++    do {
++      if (index % 7 == revision % 7) {
++        wtx.setStringValue(prefix + index + "-" + revision);
++      }
++      index++;
++    } while (wtx.moveToRightSibling());
++  }
++
++  /**
++   * Forks through {@code Database.forkResource} and closes whatever it hands back: the method may
++   * return a session of the new resource, which then belongs to the caller.
++   */
++  static void fork(final Database<?> db, final String resource, final int revision, final String newResource) {
++    final Object forked;
++    try {
++      forked = Database.class.getMethod("forkResource", String.class, int.class, String.class)
++                             .invoke(db, resource, revision, newResource);
++    } catch (final InvocationTargetException e) {
++      if (e.getCause() instanceof RuntimeException runtime) {
++        throw runtime;
++      }
++      if (e.getCause() instanceof Error error) {
++        throw error;
++      }
++      throw new IllegalStateException(e.getCause());
++    } catch (final ReflectiveOperationException e) {
++      throw new IllegalStateException(e);
++    }
++    if (forked instanceof AutoCloseable closeable) {
++      try {
++        closeable.close();
++      } catch (final Exception e) {
++        throw new IllegalStateException(e);
++      }
++    }
++  }
++
++  // ===== fingerprints
++
++  /** The array's values with node keys and hashes. */
++  private static String content(final JsonNodeReadOnlyTrx rtx) {
++    final StringBuilder sb = new StringBuilder();
++    rtx.moveToDocumentRoot();
++    sb.append("hash=").append(rtx.getHash()).append(' ');
++    rtx.moveToFirstChild();
++    if (rtx.moveToFirstChild()) {
++      do {
++        sb.append(rtx.getNodeKey()).append('#').append(rtx.getHash()).append('=').append(rtx.getValue()).append(',');
++      } while (rtx.moveToRightSibling());
++    }
++    return sb.toString();
++  }
++
++  private static String metadata(final ResourceSession<?, ?> session, final int revision) {
++    for (final RevisionInfo info : session.getHistory()) {
++      if (info.getRevision() == revision) {
++        return revision + "@" + info.getRevisionTimestamp().toEpochMilli() + "/" + info.getCommitMessage().orElse("-")
++            + "/" + info.getUser().getName();
++      }
++    }
++    return revision + " missing from the history";
++  }
++
++  private static String pathSummary(final ResourceSession<?, ?> session, final int revision) {
++    final StringBuilder sb = new StringBuilder();
++    try (final PathSummaryReader reader = session.openPathSummary(revision)) {
++      for (long key = 1; key <= reader.getMaxNodeKey(); key++) {
++        if (reader.moveTo(key)) {
++          sb.append(key).append(':').append(reader.getReferences()).append(',');
++        }
++      }
++    }
++    return sb.toString();
++  }
++
++  private static TreeSet<Long> keys(final Iterator<NodeReferences> references) {
++    final TreeSet<Long> keys = new TreeSet<>();
++    while (references.hasNext()) {
++      final var iterator = references.next().getNodeKeys().getLongIterator();
++      while (iterator.hasNext()) {
++        keys.add(iterator.next());
++      }
++    }
++    return keys;
++  }
++
++  /** The defined indexes of {@code revision} and the answers of its name and CAS indexes. */
++  private static String indexes(final JsonResourceSession session, final int revision) {
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final var controller = session.getRtxIndexController(revision);
++      final var storage = rtx.getStorageEngineReader();
++      final TreeSet<String> definitions = new TreeSet<>();
++      for (final IndexDef definition : controller.getIndexes().getIndexDefs()) {
++        definitions.add(definition.getType() + "#" + definition.getID());
++      }
++      final StringBuilder sb = new StringBuilder(definitions.toString());
++      final IndexDef name = controller.getIndexes().getIndexDef(1, IndexType.NAME);
++      if (name != null) {
++        sb.append(" name=")
++          .append(keys(controller.openNameIndex(storage, name, controller.createNameFilter(Set.of()))));
++      }
++      final IndexDef cas = controller.getIndexes().getIndexDef(2, IndexType.CAS);
++      if (cas != null) {
++        for (final String value : PROBED_VALUES) {
++          sb.append(' ')
++            .append(value)
++            .append('=')
++            .append(keys(controller.openCASIndex(storage, cas,
++                controller.createCASFilter(Set.of(), new Str(value), SearchMode.EQUAL, new JsonPCRCollector(rtx)))));
++        }
++      }
++      final IndexDef path = controller.getIndexes().getIndexDef(0, IndexType.PATH);
++      if (path != null) {
++        sb.append(" path=")
++          .append(keys(controller.openPathIndex(storage, path, controller.createPathFilter(Set.of(), rtx))).size());
++      }
++      return sb.toString();
++    }
++  }
++
++  /**
++   * The revisions up to {@code upTo} in which each array member of {@code revision} changed, as
++   * recorded by the item history.
++   */
++  private static String itemHistories(final JsonResourceSession session, final int revision, final int upTo) {
++    final StringBuilder sb = new StringBuilder();
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      rtx.moveToDocumentRoot();
++      rtx.moveToFirstChild();
++      if (rtx.moveToFirstChild()) {
++        do {
++          final int[] changes = session.getRecordChangeRevisions(rtx.getNodeKey());
++          sb.append(rtx.getNodeKey()).append(Arrays.toString(Arrays.stream(changes).filter(r -> r <= upTo).toArray()));
++        } while (rtx.moveToRightSibling());
++      }
++    }
++    return sb.toString();
++  }
++
++  /** The update operations that lead to {@code revision}. */
++  private static String diff(final JsonResourceSession session, final int revision) {
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      return rtx.getUpdateOperations().toString();
++    }
++  }
++
++  /** Every fingerprint of revisions {@code from} to {@code to}. */
++  private static List<String> fingerprints(final JsonResourceSession session, final int from, final int to) {
++    final List<String> fingerprints = new ArrayList<>();
++    for (int revision = from; revision <= to; revision++) {
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++        fingerprints.add(metadata(session, revision) + " " + content(rtx) + " paths=" + pathSummary(session, revision)
++            + " indexes=" + indexes(session, revision));
++      }
++    }
++    return fingerprints;
++  }
++
++  private static List<Integer> history(final ResourceSession<?, ?> session) {
++    final List<Integer> revisions = new ArrayList<>();
++    for (final RevisionInfo info : session.getHistory()) {
++      revisions.add(info.getRevision());
++    }
++    return revisions;
++  }
++
++  private static List<Integer> descending(final int from, final int to) {
++    final List<Integer> revisions = new ArrayList<>();
++    for (int revision = to; revision >= from; revision--) {
++      revisions.add(revision);
++    }
++    return revisions;
++  }
++
++  private static void assertNotARevision(final ResourceSession<?, ?> session, final int revision) {
++    assertThrows(IllegalArgumentException.class, () -> {
++      try (final var rtx = session.beginNodeReadOnlyTrx(revision)) {
++        fail("revision " + revision + " opens as " + rtx.getRevisionNumber());
++      }
++    }, "revision " + revision);
++  }
++
++  private static long size(final Path path) throws IOException {
++    try (final Stream<Path> files = Files.walk(path)) {
++      return files.filter(Files::isRegularFile).mapToLong(file -> file.toFile().length()).sum();
++    }
++  }
++
++  private static List<String> resourceNames(final Database<?> db) {
++    final List<String> names = new ArrayList<>();
++    for (final Path resource : db.listResources()) {
++      names.add(resource.getFileName().toString());
++    }
++    names.sort(null);
++    return names;
++  }
++
++  // ===== the revisions up to the fork
++
++  /**
++   * The fork's revisions 1 to 8 read like the original's: content with node keys and hashes, commit
++   * timestamp, message and author, path summary, indexes, item histories and diffs. It has no later
++   * revision, and the path index the original added in revision 9 is not one of its indexes.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void revisionsUpToTheForkReadLikeTheOriginals(final VersioningType type) {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", type).build(), LAST);
++      fork(db, "r", 8, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(8, fork.getMostRecentRevisionNumber(), "most recent revision of the fork");
++        assertEquals(descending(1, 8), history(fork), "history of the fork");
++        assertEquals(fingerprints(original, 1, 8), fingerprints(fork, 1, 8));
++        for (int revision = 1; revision <= 8; revision++) {
++          assertEquals(itemHistories(original, revision, 8), itemHistories(fork, revision, Integer.MAX_VALUE),
++              "item histories of revision " + revision);
++          assertEquals(diff(original, revision), diff(fork, revision), "diff to revision " + revision);
++        }
++        assertNotARevision(fork, 9);
++        try (final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++          rewrite(wtx, 9, "fork");
++          wtx.commit("f9", commitTime(9));
++        }
++        assertEquals(indexes(fork, 8).replaceAll(" .*", ""), indexes(fork, 9).replaceAll(" .*", ""),
++            "indexes defined in the fork's own revision 9");
++      }
++    }
++  }
++
++  /**
++   * Diff sidecars an earlier release wrote, without the integrity fields this build writes, and ones
++   * damaged since (empty, cut short, with their first bytes overwritten or not UTF-8 any more) are a
++   * cache miss and not an error: the original still answers its diffs, a fork of it is made, and the
++   * fork's diffs read like the original's.
++   */
++  @Test
++  void aForkIsMadeWhenTheOriginalHasDiffsAnEarlierReleaseWroteOrThatAreDamaged() throws IOException {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.INCREMENTAL).build(), LAST);
++      final Path diffs = path.resolve("resources").resolve("r").resolve("update-operations");
++      for (final int revision : List.of(2, 5)) {
++        final Path sidecar = diffs.resolve("diffFromRev" + (revision - 1) + "toRev" + revision + ".json");
++        assertTrue(Files.exists(sidecar), () -> "the diff to revision " + revision + " is stored");
++        final JsonObject document = JsonParser.parseString(Files.readString(sidecar)).getAsJsonObject();
++        for (final String field : List.of("sirix-diff-format", "operation-count", "operations-sha256")) {
++          assertTrue(document.remove(field) != null, () -> field + " is written by this build");
++        }
++        Files.writeString(sidecar, document.toString());
++      }
++      // Damaged since: the diff to revision 3 is empty, the one to revision 4 cut short, the first bytes
++      // of the one to revision 6 overwritten, and a byte of the one to revision 7 flipped, so that it is
++      // not even UTF-8 any more.
++      for (final int revision : List.of(3, 4, 6, 7)) {
++        final Path damaged = diffs.resolve("diffFromRev" + (revision - 1) + "toRev" + revision + ".json");
++        final byte[] bytes = Files.readAllBytes(damaged);
++        assertTrue(bytes.length > 100, () -> "the diff to revision " + revision + " is stored");
++        switch (revision) {
++          case 3 -> Files.write(damaged, new byte[0]);
++          case 4 -> Files.write(damaged, Arrays.copyOf(bytes, bytes.length / 2));
++          case 6 -> {
++            Arrays.fill(bytes, 0, 8, (byte) '#');
++            Files.write(damaged, bytes);
++          }
++          default -> {
++            bytes[100] = (byte) 0xFF;
++            Files.write(damaged, bytes);
++          }
++        }
++      }
++      final List<String> before = new ArrayList<>();
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        for (int revision = 1; revision <= 8; revision++) {
++          before.add(diff(original, revision));
++        }
++      }
++      fork(db, "r", 8, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(8, fork.getMostRecentRevisionNumber(), "most recent revision of the fork");
++        for (int revision = 1; revision <= 8; revision++) {
++          assertEquals(before.get(revision - 1), diff(original, revision), "the original's diff to revision " + revision);
++          assertEquals(before.get(revision - 1), diff(fork, revision), "the fork's diff to revision " + revision);
++        }
++      }
++    }
++  }
++
++  /**
++   * Forking revision 1, the oldest revision, gives a resource whose only revision is the original's
++   * first one.
++   */
++  @Test
++  void forkingTheFirstRevisionKeepsOnlyIt() {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.INCREMENTAL).build(), LAST);
++      fork(db, "r", 1, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(List.of(1), history(fork));
++        assertEquals(fingerprints(original, 1, 1), fingerprints(fork, 1, 1));
++        assertNotARevision(fork, 2);
++      }
++    }
++  }
++
++  /** Forking the most recent revision keeps the whole history. */
++  @Test
++  void forkingTheMostRecentRevisionKeepsEveryRevision() {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), LAST);
++      fork(db, "r", LAST, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(history(original), history(fork));
++        assertEquals(fingerprints(original, 1, LAST), fingerprints(fork, 1, LAST));
++      }
++    }
++  }
++
++  /** A fork of a fork reads like the first original up to its own fork point. */
++  @Test
++  void aForkOfAForkReadsLikeTheFirstOriginal() {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.INCREMENTAL).build(), LAST);
++      fork(db, "r", 8, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f"); final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++        rewrite(wtx, 9, "fork");
++        wtx.commit("f9", commitTime(9));
++      }
++      fork(db, "f", 5, "g");
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession second = db.beginResourceSession("g")) {
++        assertEquals(descending(1, 5), history(second));
++        assertEquals(fingerprints(original, 1, 5), fingerprints(second, 1, 5));
++      }
++      final Set<Long> ids = new TreeSet<>(List.of(db.getResourceID("r"), db.getResourceID("f"), db.getResourceID("g")));
++      assertEquals(3, ids.size(), "resource IDs " + ids);
++    }
++  }
++
++  // ===== independence
++
++  static Stream<Arguments> versioningAndStorage() {
++    return Stream.of(VersioningType.values())
++                 .flatMap(type -> Stream.of(StorageType.FILE_CHANNEL, StorageType.MEMORY_MAPPED)
++                                        .map(storage -> Arguments.of(type, storage)));
++  }
++
++  /**
++   * The original reads the same as before the fork, in the same process, while the fork is read and
++   * changed; commits on the original do not show up in the fork, and the fork's revisions are its
++   * own.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("versioningAndStorage")
++  void theOriginalReadsAsBeforeWhateverIsDoneWithTheFork(final VersioningType type, final StorageType storage) {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", type).storageType(storage).build(), LAST);
++      final List<String> before;
++      final List<String> beforeHistories;
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        before = fingerprints(original, 1, LAST);
++        beforeHistories = new ArrayList<>();
++        for (int revision = 1; revision <= LAST; revision++) {
++          beforeHistories.add(itemHistories(original, revision, Integer.MAX_VALUE));
++        }
++      }
++      fork(db, "r", 5, "f");
++      final List<String> forkBefore;
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        forkBefore = fingerprints(fork, 1, 5);
++        try (final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++          for (int revision = 6; revision <= 8; revision++) {
++            rewrite(wtx, revision, "fork");
++            wtx.commit("f" + revision, commitTime(100 + revision));
++          }
++        }
++        // Read the fork, its own revisions included, before the original is read again.
++        fingerprints(fork, 1, 8);
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        assertEquals(before, fingerprints(original, 1, LAST), "the original after the fork's commits");
++        final List<String> histories = new ArrayList<>();
++        for (int revision = 1; revision <= LAST; revision++) {
++          histories.add(itemHistories(original, revision, Integer.MAX_VALUE));
++        }
++        assertEquals(beforeHistories, histories, "item histories of the original");
++        try (final JsonNodeTrx wtx = original.beginNodeTrx()) {
++          rewrite(wtx, 11, "original");
++          wtx.commit("c11", commitTime(200));
++        }
++      }
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(descending(1, 8), history(fork), "history of the fork after the original's commit");
++        assertEquals(forkBefore, fingerprints(fork, 1, 5), "the fork's first revisions");
++        try (final JsonNodeReadOnlyTrx rtx = fork.beginNodeReadOnlyTrx(8)) {
++          assertTrue(content(rtx).contains("=fork"), "the fork's own revision 8: " + content(rtx));
++          assertFalse(content(rtx).contains("=original"), "the original's revision 11 in the fork: " + content(rtx));
++        }
++        assertEquals("8@" + commitTime(108).toEpochMilli() + "/f8/ada", metadata(fork, 8));
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession original = db.beginResourceSession("r");
++        final JsonResourceSession fork = db.beginResourceSession("f")) {
++      assertEquals(descending(1, 11), history(original), "history of the original after reopening");
++      assertEquals(descending(1, 8), history(fork), "history of the fork after reopening");
++    }
++  }
++
++  /** The original reads the same whichever of the two resources is read first after the fork. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void theOriginalReadsAsBeforeWhenTheForkIsReadFirst(final VersioningType type) {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", type).build(), LAST);
++      fork(db, "r", 4, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f"); final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++        for (int revision = 5; revision <= LAST; revision++) {
++          rewrite(wtx, revision, "fork");
++          wtx.commit("f" + revision, commitTime(100 + revision));
++        }
++      }
++    }
++    Databases.clearGlobalCaches();
++    final List<String> forkFirst;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        // Read the fork first, so the original is read after the fork in this process.
++        fingerprints(fork, 1, LAST);
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        forkFirst = fingerprints(original, 1, LAST);
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession original = db.beginResourceSession("r")) {
++      assertEquals(fingerprints(original, 1, LAST), forkFirst, "the original read after the fork");
++    }
++  }
++
++  // ===== index lookups per resource
++
++  private static String casLookup(final JsonResourceSession session, final int revision) {
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final var controller = session.getRtxIndexController(revision);
++      final IndexDef cas = controller.getIndexes().getIndexDef(0, IndexType.CAS);
++      return keys(controller.openCASIndex(rtx.getStorageEngineReader(), cas, controller.createCASFilter(Set.of("/[]/k"),
++          new Str("v"), SearchMode.EQUAL, new JsonPCRCollector(rtx)))).toString();
++    }
++  }
++
++  private static void appendObject(final JsonNodeTrx wtx, final String json) {
++    wtx.moveToDocumentRoot();
++    wtx.moveToFirstChild();
++    wtx.insertSubtreeAsLastChild(JsonShredder.createStringReader(json), JsonNodeTrx.Commit.NO);
++  }
++
++  /**
++   * After the fork both resources add an object in revision 4, one under {@code k}, the other under
++   * {@code q}: a lookup restricted to the path {@code /[]/k} finds the original's object in the
++   * original and nothing in the fork, whichever resource is asked first.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @ValueSource(booleans = {true, false})
++  void pathRestrictedLookupsAnswerForTheirOwnResource(final boolean forkFirst) {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("r").versioningApproach(VersioningType.INCREMENTAL).build());
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = original.beginNodeTrx()) {
++        original.getWtxIndexController(wtx.getRevisionNumber())
++                .createIndexes(Set.of(IndexDefs.createCASIdxDef(false, Type.STR, Set.of(), 0, IndexDef.DbType.JSON)),
++                    wtx);
++        wtx.insertSubtreeAsFirstChild(JsonShredder.createStringReader("[{\"z\":\"v\"}]"), JsonNodeTrx.Commit.NO);
++        wtx.commit("c1");
++        appendObject(wtx, "{\"z\":\"v\"}");
++        wtx.commit("c2");
++        appendObject(wtx, "{\"z\":\"v\"}");
++        wtx.commit("c3");
++        appendObject(wtx, "{\"k\":\"v\"}");
++        wtx.commit("c4");
++      }
++      final String expected;
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        expected = casLookup(original, 4);
++      }
++      assertNotEquals("[]", expected, "the original's lookup before the fork");
++      fork(db, "r", 3, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f"); final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++        appendObject(wtx, "{\"q\":\"v\"}");
++        wtx.commit("f4");
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        final String forkAnswer;
++        final String originalAnswer;
++        if (forkFirst) {
++          forkAnswer = casLookup(fork, 4);
++          originalAnswer = casLookup(original, 4);
++        } else {
++          originalAnswer = casLookup(original, 4);
++          forkAnswer = casLookup(fork, 4);
++        }
++        assertEquals(expected, originalAnswer, "the original's /[]/k lookup in revision 4");
++        assertEquals("[]", forkAnswer, "the fork's /[]/k lookup in revision 4");
++      }
++    }
++  }
++
++  // ===== a resource of its own
++
++  /**
++   * The fork is a resource of its own: it has its own ID and name, it is listed, and it keeps working
++   * after the original is removed, as the original does after the fork is removed.
++   */
++  @Test
++  void theForkIsAResourceOfItsOwn() {
++    final Path path = databasePath("db");
++    final List<String> forkFingerprints;
++    final List<String> originalFingerprints;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.DIFFERENTIAL).build(), LAST);
++      build(db, config("s", VersioningType.DIFFERENTIAL).build(), 4);
++      fork(db, "r", 6, "f");
++      fork(db, "s", 3, "g");
++      final long original = db.getResourceID("r");
++      final long fork = db.getResourceID("f");
++      assertNotEquals(original, fork, "resource IDs");
++      assertEquals("r", db.getResourceName(original));
++      assertEquals("f", db.getResourceName(fork));
++      assertEquals(List.of("f", "g", "r", "s"), resourceNames(db));
++      try (final JsonResourceSession session = db.beginResourceSession("f")) {
++        forkFingerprints = fingerprints(session, 1, 6);
++      }
++      try (final JsonResourceSession session = db.beginResourceSession("s")) {
++        originalFingerprints = fingerprints(session, 1, 4);
++      }
++      db.removeResource("r");
++      db.removeResource("g");
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      assertEquals(List.of("f", "s"), resourceNames(db));
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(forkFingerprints, fingerprints(fork, 1, 6), "the fork after the original was removed");
++        try (final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++          rewrite(wtx, 7, "fork");
++          wtx.commit("f7", commitTime(107));
++        }
++        assertEquals(descending(1, 7), history(fork));
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("s")) {
++        assertEquals(originalFingerprints, fingerprints(original, 1, 4), "the original after the fork was removed");
++      }
++    }
++  }
++
++  /**
++   * A fork of a resource whose history has revisions retention pruned keeps them pruned, with their
++   * timestamps, while the revisions around them read like the original's; for an encrypted original as
++   * well, whose fork is written under a key of its own.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] encrypted={0}")
++  @ValueSource(booleans = {false, true})
++  void aForkKeepsTheOriginalsPrunedRevisionsPruned(final boolean encrypted) throws IOException {
++    final Path path = databasePath("db").toRealPath();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      final ResourceConfiguration.Builder builder =
++          config("e", VersioningType.INCREMENTAL).storageType(StorageType.FILE_CHANNEL);
++      if (encrypted) {
++        builder.byteHandlerPipeline(new ByteHandlerPipeline(new Encryptor(path.resolve("resources").resolve("e"))));
++      }
++      build(db, builder.build(), LAST);
++    }
++    final Path revisions = path.resolve("resources").resolve("e").resolve("data").resolve(IOStorage.REVISIONS_FILENAME);
++    for (final int pruned : PRUNED) {
++      final ByteBuffer record = ByteBuffer.allocate(IOStorage.REVISIONS_FILE_RECORD_SIZE);
++      IOStorage.writePrunedRevisionRecord(record, commitTime(pruned).toEpochMilli());
++      record.flip();
++      try (final FileChannel channel = FileChannel.open(revisions, StandardOpenOption.WRITE)) {
++        long offset = IOStorage.revisionsFileOffset(pruned);
++        while (record.hasRemaining()) {
++          offset += channel.write(record, offset);
++        }
++        channel.force(false);
++      }
++    }
++    Databases.clearGlobalCaches();
++    final List<String> expected;
++    final long[] timestamps;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      try (final JsonResourceSession original = db.beginResourceSession("e")) {
++        assertPruned(original);
++        expected = readableFingerprints(original);
++        timestamps = original.getHistoryTimestamps(1, 8);
++      }
++      fork(db, "e", 8, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(8, fork.getMostRecentRevisionNumber(), "most recent revision of the fork");
++        assertPruned(fork);
++        assertEquals(expected, readableFingerprints(fork));
++        assertArrayEquals(timestamps, fork.getHistoryTimestamps(), "timestamps of the fork's revisions");
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession fork = db.beginResourceSession("f")) {
++      assertPruned(fork);
++      assertEquals(expected, readableFingerprints(fork), "the fork after reopening");
++    }
++  }
++
++  /** The revisions {@link #aForkKeepsTheOriginalsPrunedRevisionsPruned} prunes in the original. */
++  private static final List<Integer> PRUNED = List.of(3, 4);
++
++  private static void assertPruned(final JsonResourceSession session) {
++    for (final int pruned : PRUNED) {
++      assertThrows(SirixRevisionPrunedException.class, () -> {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(pruned)) {
++          rtx.getNodeKey();
++        }
++      }, () -> "revision " + pruned + " is pruned");
++    }
++  }
++
++  /**
++   * Of revisions 1 to 8 that are not pruned: commit timestamp, message and author, content with node
++   * keys and hashes, path summary and indexes. The metadata is the revision's own, as the history of
++   * a resource with pruned revisions has none for those.
++   */
++  private static List<String> readableFingerprints(final JsonResourceSession session) {
++    final List<String> fingerprints = new ArrayList<>();
++    for (int revision = 1; revision <= 8; revision++) {
++      if (!PRUNED.contains(revision)) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          fingerprints.add(revision + "@" + rtx.getRevisionTimestamp().toEpochMilli() + "/"
++              + rtx.getCommitCredentials().getMessage() + "/" + rtx.getCommitCredentials().getUser().getName() + " "
++              + content(rtx) + " paths=" + pathSummary(session, revision) + " indexes=" + indexes(session, revision));
++        }
++      }
++    }
++    return fingerprints;
++  }
++
++  /**
++   * An original whose pages are both compressed and encrypted, in either order of the two, is forked like
++   * one that is only encrypted: the fork's revisions read like the original's, also after reopening.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] compressedFirst={0}")
++  @ValueSource(booleans = {false, true})
++  void anOriginalThatIsCompressedAndEncryptedIsForked(final boolean compressedFirst) throws IOException {
++    final Path path = databasePath("db").toRealPath();
++    final Encryptor encryptor = new Encryptor(path.resolve("resources").resolve("e"));
++    final ByteHandlerPipeline pipeline = compressedFirst
++        ? new ByteHandlerPipeline(new DeflateCompressor(), encryptor)
++        : new ByteHandlerPipeline(encryptor, new DeflateCompressor());
++    final List<String> expected;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("e", VersioningType.INCREMENTAL).storageType(StorageType.FILE_CHANNEL)
++                                                      .byteHandlerPipeline(pipeline)
++                                                      .build(), 8);
++      try (final JsonResourceSession original = db.beginResourceSession("e")) {
++        expected = fingerprints(original, 1, 6);
++      }
++      fork(db, "e", 6, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(6, fork.getMostRecentRevisionNumber(), "most recent revision of the fork");
++        assertEquals(expected, fingerprints(fork, 1, 6));
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession fork = db.beginResourceSession("f")) {
++      assertEquals(expected, fingerprints(fork, 1, 6), "the fork after reopening");
++    }
++  }
++
++  /** An encrypted resource's fork keeps working after the original is removed. */
++  @Test
++  void anEncryptedForkKeepsWorkingAfterTheOriginalIsRemoved() throws IOException {
++    final Path path = databasePath("db").toRealPath();
++    final List<String> expected;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db,
++          config("e", VersioningType.INCREMENTAL).storageType(StorageType.FILE_CHANNEL)
++                                                 .byteHandlerPipeline(new ByteHandlerPipeline(
++                                                     new Encryptor(path.resolve("resources").resolve("e"))))
++                                                 .build(),
++          8);
++      try (final JsonResourceSession original = db.beginResourceSession("e")) {
++        expected = fingerprints(original, 1, 6);
++      }
++      fork(db, "e", 6, "f");
++      db.removeResource("e");
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession fork = db.beginResourceSession("f")) {
++      assertEquals(expected, fingerprints(fork, 1, 6));
++      try (final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++        rewrite(wtx, 7, "fork");
++        wtx.commit("f7", commitTime(107));
++      }
++      try (final JsonNodeReadOnlyTrx rtx = fork.beginNodeReadOnlyTrx(7)) {
++        assertTrue(content(rtx).contains("=fork"), content(rtx));
++      }
++    }
++  }
++
++  /**
++   * An encrypted original's fork keeps the original's settings but has a key of its own instead of a
++   * copy: its revisions read like the original's, and neither key reads anything of the other resource.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("versioningAndStorage")
++  void anEncryptedOriginalsForkHasAKeyOfItsOwn(final VersioningType type, final StorageType storage)
++      throws IOException {
++    final Path path = databasePath("db").toRealPath();
++    final List<String> expected;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db,
++          config("e", type).storageType(storage)
++                           .byteHandlerPipeline(new ByteHandlerPipeline(new Encryptor(path.resolve("resources").resolve("e"))))
++                           .build(),
++          LAST);
++      fork(db, "e", 8, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("e");
++          final JsonResourceSession fork = db.beginResourceSession("f")) {
++        expected = fingerprints(original, 1, 8);
++        assertEquals(expected, fingerprints(fork, 1, 8), "the fork's revisions");
++        for (int revision = 1; revision <= 8; revision++) {
++          assertEquals(itemHistories(original, revision, 8), itemHistories(fork, revision, Integer.MAX_VALUE),
++              "item histories of revision " + revision);
++          assertEquals(diff(original, revision), diff(fork, revision), "diff to revision " + revision);
++        }
++        assertEquals(settings(original), settings(fork), "the fork's settings");
++      }
++    }
++    assertNotEquals(Files.readString(keyFile(path, "e")), Files.readString(keyFile(path, "f")), "the fork's key");
++    assertEachUnreadableWithTheOthersKey(path, "e", "f");
++
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      db.removeResource("e");
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++        final JsonResourceSession fork = db.beginResourceSession("f")) {
++      assertEquals(expected, fingerprints(fork, 1, 8), "the fork without the original");
++      try (final JsonNodeTrx wtx = fork.beginNodeTrx()) {
++        rewrite(wtx, 9, "fork");
++        wtx.commit("f9", commitTime(109));
++      }
++      try (final JsonNodeReadOnlyTrx rtx = fork.beginNodeReadOnlyTrx(9)) {
++        assertTrue(content(rtx).contains("=fork"), content(rtx));
++      }
++    }
++  }
++
++  /** An encrypted XML original's fork has a key of its own as well. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void anEncryptedXmlOriginalsForkHasAKeyOfItsOwn(final VersioningType type) throws IOException {
++    final Path path = directory.resolve("x");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    final Path real = path.toRealPath();
++    final List<String> before;
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(real, AUTHOR)) {
++      db.createResource(config("e", type).byteHandlerPipeline(
++          new ByteHandlerPipeline(new Encryptor(real.resolve("resources").resolve("e")))).build());
++      try (final XmlResourceSession original = db.beginResourceSession("e");
++          final XmlNodeTrx wtx = original.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("root"));
++        wtx.insertElementAsFirstChild(new QNm("i"));
++        wtx.insertTextAsFirstChild("t0-1");
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= 6; revision++) {
++          setFirstText(wtx, "t0-" + revision);
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++        before = xmlRevisions(original, 1, 4);
++      }
++      fork(db, "e", 4, "f");
++      try (final XmlResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(before, xmlRevisions(fork, 1, 4), "the fork's revisions");
++      }
++    }
++    assertNotEquals(Files.readString(keyFile(real, "e")), Files.readString(keyFile(real, "f")), "the fork's key");
++    Files.copy(keyFile(real, "e"), keyFile(real, "f"), StandardCopyOption.REPLACE_EXISTING);
++    Databases.clearGlobalCaches();
++    assertThrows(RuntimeException.class, () -> {
++      try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(real, AUTHOR);
++          final XmlResourceSession fork = db.beginResourceSession("f")) {
++        xmlRevisions(fork, 1, 1);
++      }
++    }, "the fork read with the original's key");
++  }
++
++  /**
++   * A fork keeps settings an original was created with that are not the defaults, Dewey IDs, no
++   * path summary and no child counts included: each node of revisions 1 to 4 has the Dewey ID, hash
++   * and child count it has in the original, and nodes the fork inserts get a Dewey ID too. The
++   * encrypted case is forked under a new key.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] encrypted={0}")
++  @ValueSource(booleans = {false, true})
++  void aForkKeepsSettingsThatAreNotTheDefaults(final boolean encrypted) throws IOException {
++    final Path path = directory.resolve("x");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    final Path real = path.toRealPath();
++    final ResourceConfiguration.Builder builder = config("e", VersioningType.SLIDING_SNAPSHOT).useDeweyIDs(true)
++                                                                                           .deweyIdSiblingDistance(4)
++                                                                                           .hashKind(HashType.POSTORDER)
++                                                                                           .useTextCompression(true)
++                                                                                           .verifyChecksumsOnRead(false)
++                                                                                           .storeDiffs(true)
++                                                                                           .buildPathSummary(false)
++                                                                                           .storeChildCount(false)
++                                                                                           .repairBulkInsertHashes(true)
++                                                                                           .stringCompressionType(StringCompressionType.FSST)
++                                                                                           .regionCompressionType(RegionCompressionType.NONE)
++                                                                                           .saltRecordPages(false);
++    if (encrypted) {
++      builder.byteHandlerPipeline(new ByteHandlerPipeline(new Encryptor(real.resolve("resources").resolve("e"))));
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(real, AUTHOR)) {
++      db.createResource(builder.build());
++      final List<String> before = new ArrayList<>();
++      try (final XmlResourceSession original = db.beginResourceSession("e");
++          final XmlNodeTrx wtx = original.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("root"));
++        wtx.insertElementAsFirstChild(new QNm("i0"));
++        wtx.insertTextAsFirstChild("t0");
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= 6; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.insertElementAsRightSibling(new QNm("i" + revision));
++          wtx.insertTextAsFirstChild("t" + revision);
++          wtx.moveToParent();
++          wtx.insertElementAsFirstChild(new QNm("n" + revision));
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++        for (int revision = 1; revision <= 4; revision++) {
++          before.add(deweyIDs(original, revision));
++        }
++      }
++      fork(db, "e", 4, "f");
++      try (final XmlResourceSession original = db.beginResourceSession("e");
++          final XmlResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(settings(original), settings(fork), "the fork's settings");
++        assertTrue(fork.getResourceConfig().areDeweyIDsStored, "the fork stores Dewey IDs");
++        assertEquals(4, fork.getResourceConfig().deweyIdSiblingDistance, "the fork's Dewey ID sibling distance");
++        for (int revision = 1; revision <= 4; revision++) {
++          assertEquals(before.get(revision - 1), deweyIDs(fork, revision), "the Dewey IDs of revision " + revision);
++        }
++        try (final XmlNodeTrx wtx = fork.beginNodeTrx()) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToLastChild();
++          wtx.insertElementAsRightSibling(new QNm("forked"));
++          assertNotNull(wtx.getDeweyID(), "the Dewey ID of a node the fork inserts");
++          wtx.commit("f5", commitTime(50));
++        }
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(real, AUTHOR);
++        final XmlResourceSession fork = db.beginResourceSession("f");
++        final XmlNodeReadOnlyTrx rtx = fork.beginNodeReadOnlyTrx(5)) {
++      rtx.moveToDocumentRoot();
++      rtx.moveToFirstChild();
++      rtx.moveToLastChild();
++      assertEquals("forked", rtx.getName().getLocalName());
++      assertNotNull(rtx.getDeweyID(), "the Dewey ID of the fork's node after reopening");
++    }
++  }
++
++  /** Each node of a revision in document order, with its key, Dewey ID, hash and child count. */
++  private static String deweyIDs(final XmlResourceSession session, final int revision) {
++    try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final StringBuilder sb = new StringBuilder();
++      rtx.moveToDocumentRoot();
++      appendSubtree(rtx, sb);
++      return sb.toString();
++    }
++  }
++
++  private static <T extends NodeCursor & NodeReadOnlyTrx> void appendSubtree(final T rtx, final StringBuilder sb) {
++    sb.append(rtx.getNodeKey()).append('@').append(rtx.getDeweyID()).append('#').append(rtx.getHash()).append('/')
++      .append(rtx.getChildCount()).append(',');
++    if (rtx.moveToFirstChild()) {
++      do {
++        appendSubtree(rtx, sb);
++      } while (rtx.moveToRightSibling());
++      rtx.moveToParent();
++    }
++  }
++
++  /**
++   * A JSON fork keeps settings that are not the defaults as well, path statistics, valid time paths,
++   * no child counts, no item history, no stored diffs, no hashes, no custom commit times and a window
++   * of 8 revisions to restore included. Its revisions 1 to 11 read node for node like the original's, and a commit
++   * on the fork gives what the same commit gives on a resource created with the original's settings
++   * and the same first 11 revisions.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] encrypted={0}")
++  @ValueSource(booleans = {false, true})
++  void aJsonForkKeepsSettingsThatAreNotTheDefaults(final boolean encrypted) throws IOException {
++    final Path real = databasePath("j").toRealPath();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(real, AUTHOR)) {
++      for (final String name : List.of("e", "c")) {
++        final ResourceConfiguration.Builder builder =
++            config(name, VersioningType.INCREMENTAL).maxNumberOfRevisionsToRestore(8)
++                                                    .storeNodeHistory(false)
++                                                    .buildPathStatistics(true)
++                                                    .useConventionalValidTimePaths()
++                                                    .storeChildCount(false)
++                                                    .useDeweyIDs(true)
++                                                    .repairBulkInsertHashes(true)
++                                                    .stringCompressionType(StringCompressionType.FSST)
++                                                    .regionCompressionType(RegionCompressionType.NONE)
++                                                    .saltRecordPages(false)
++                                                    .storeDiffs(false)
++                                                    .hashKind(HashType.NONE)
++                                                    .customCommitTimestamps(false);
++        if (encrypted) {
++          builder.byteHandlerPipeline(new ByteHandlerPipeline(new Encryptor(real.resolve("resources").resolve(name))));
++        }
++        db.createResource(builder.build());
++        try (final JsonResourceSession session = db.beginResourceSession(name);
++            final JsonNodeTrx wtx = session.beginNodeTrx()) {
++          wtx.insertArrayAsFirstChild();
++          wtx.insertStringValueAsFirstChild("v1");
++          wtx.commit("c1");
++          final int last = name.equals("e") ? 13 : 11;
++          for (int revision = 2; revision <= last; revision++) {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.insertArrayAsLastChild();
++            wtx.insertStringValueAsFirstChild("v" + revision);
++            wtx.commit("c" + revision);
++          }
++        }
++      }
++      fork(db, "e", 11, "f");
++      try (final JsonResourceSession original = db.beginResourceSession("e");
++          final JsonResourceSession fork = db.beginResourceSession("f");
++          final JsonResourceSession control = db.beginResourceSession("c")) {
++        assertEquals(settings(original), settings(fork), "the fork's settings");
++        for (int revision = 1; revision <= 11; revision++) {
++          assertEquals(nodes(original, revision), nodes(fork, revision), "the nodes of revision " + revision);
++        }
++        for (final JsonResourceSession session : List.of(fork, control)) {
++          try (final JsonNodeTrx wtx = session.beginNodeTrx()) {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.insertStringValueAsLastChild("added");
++            wtx.commit("c12");
++          }
++        }
++        assertEquals(nodes(control, 12), nodes(fork, 12), "a commit on the fork");
++      }
++    }
++  }
++
++  /** Each node of a JSON revision in document order, with its key, Dewey ID, hash and child count. */
++  private static String nodes(final JsonResourceSession session, final int revision) {
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final StringBuilder sb = new StringBuilder();
++      rtx.moveToDocumentRoot();
++      appendSubtree(rtx, sb);
++      return sb.toString();
++    }
++  }
++
++  /** The key file an encrypted resource's {@link Encryptor} reads, in the resource's encryption folder. */
++  private static Path keyFile(final Path database, final String resource) {
++    return database.resolve("resources")
++                   .resolve(resource)
++                   .resolve(ResourceConfiguration.ResourcePaths.ENCRYPTION_KEY.getPath())
++                   .resolve("encryptionKey.json");
++  }
++
++  /** The settings of a resource that are not about its identity (its name, ID and UUID). */
++  private static String settings(final ResourceSession<?, ?> session) {
++    final ResourceConfiguration config = session.getResourceConfig();
++    final StringBuilder handlers = new StringBuilder();
++    for (final ByteHandler handler : config.byteHandlePipeline.getComponents()) {
++      handlers.append(handler.getClass().getSimpleName()).append(',');
++    }
++    return config.versioningType + "/" + config.maxNumberOfRevisionsToRestore + "/" + config.storageType + "/"
++        + config.hashType + "/" + config.hashAlgorithm + "/" + config.verifyChecksumsOnRead + "/"
++        + config.areDeweyIDsStored + "/" + config.withPathSummary + "/" + config.storeDiffs() + "/"
++        + config.storeNodeHistory() + "/" + config.customCommitTimestamps() + "/" + config.useTextCompression + "/"
++        + config.deweyIdSiblingDistance + "/" + config.withPathStatistics + "/" + config.repairBulkInsertHashes + "/"
++        + config.storeChildCount() + "/" + config.aggregateKernel() + "/" + config.getBinaryEncodingVersion() + "/"
++        + config.stringCompressionType + "/" + config.regionCompressionType + "/" + config.saltRecordPages + "/"
++        + config.validTimeConfig + "/" + handlers;
++  }
++
++  /**
++   * Each of the two encrypted resources is opened with the other's key in place of its own: reading
++   * its first revision fails. The keys are put back afterwards.
++   */
++  private static void assertEachUnreadableWithTheOthersKey(final Path path, final String first, final String second)
++      throws IOException {
++    final byte[] firstKey = Files.readAllBytes(keyFile(path, first));
++    final byte[] secondKey = Files.readAllBytes(keyFile(path, second));
++    Files.write(keyFile(path, first), secondKey);
++    Files.write(keyFile(path, second), firstKey);
++    try {
++      for (final String name : List.of(first, second)) {
++        Databases.clearGlobalCaches();
++        assertThrows(RuntimeException.class, () -> {
++          try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR);
++              final JsonResourceSession session = db.beginResourceSession(name)) {
++            fingerprints(session, 1, 1);
++          }
++        }, name + " read with the other resource's key");
++      }
++    } finally {
++      Files.write(keyFile(path, first), firstKey);
++      Files.write(keyFile(path, second), secondKey);
++      Databases.clearGlobalCaches();
++    }
++  }
++
++  private static void createHolding(final Database<JsonResourceSession> db, final String name, final String value) {
++    db.createResource(config(name, VersioningType.FULL).build());
++    try (final JsonResourceSession session = db.beginResourceSession(name);
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertArrayAsFirstChild();
++      wtx.insertStringValueAsFirstChild(value);
++      wtx.commit("c1", commitTime(1));
++    }
++  }
++
++  private static String firstValue(final Database<JsonResourceSession> db, final String name) {
++    try (final JsonResourceSession session = db.beginResourceSession(name);
++        final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx()) {
++      rtx.moveToFirstChild();
++      rtx.moveToFirstChild();
++      return rtx.getValue();
++    }
++  }
++
++  /**
++   * Resources created after a fork, once the database is opened again, get IDs no other resource has
++   * and hold only what was written to them.
++   */
++  @Test
++  void resourcesCreatedAfterAForkAreSeparateFromIt() {
++    final Path path = databasePath("db");
++    final List<String> forkFingerprints;
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.FULL).build(), 4);
++      fork(db, "r", 2, "f");
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        forkFingerprints = fingerprints(fork, 1, 2);
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      createHolding(db, "n", "made after reopening");
++      createHolding(db, "m", "made next");
++      assertEquals("made after reopening", firstValue(db, "n"));
++      assertEquals("made next", firstValue(db, "m"));
++      final Set<Long> ids = new TreeSet<>();
++      for (final String name : List.of("r", "f", "m", "n")) {
++        try (final JsonResourceSession session = db.beginResourceSession(name)) {
++          ids.add(session.getResourceConfig().getID());
++        }
++      }
++      assertEquals(4, ids.size(), "resource IDs " + ids);
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(forkFingerprints, fingerprints(fork, 1, 2), "the fork");
++      }
++    }
++  }
++
++  // ===== nothing of the later revisions
++
++  /**
++   * A fork of revision 3 holds nothing of the original's later revisions, each of which adds a large
++   * value: it stays smaller than a tenth of the original.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void aForkHoldsNothingOfTheLaterRevisions(final VersioningType type) throws IOException {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      build(db, config("r", type).build(), 3);
++      final Random random = new Random(5);
++      try (final JsonResourceSession original = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = original.beginNodeTrx()) {
++        for (int revision = 4; revision <= 8; revision++) {
++          final StringBuilder large = new StringBuilder(200_000);
++          for (int i = 0; i < 200_000; i++) {
++            large.append((char) ('a' + random.nextInt(26)));
++          }
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.insertStringValueAsFirstChild(large.toString());
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++      }
++      fork(db, "r", 3, "f");
++    }
++    final Path resources = path.resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile());
++    final long original = size(resources.resolve("r"));
++    final long fork = size(resources.resolve("f"));
++    assertTrue(fork * 10 < original, "the fork takes " + fork + " bytes, the original " + original);
++  }
++
++  // ===== XML
++
++  private static String xml(final XmlResourceSession session, final int revision) {
++    try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final StringBuilder sb = new StringBuilder(metadata(session, revision)).append(' ');
++      rtx.moveToDocumentRoot();
++      sb.append(rtx.getHash()).append(' ');
++      rtx.moveToFirstChild();
++      if (rtx.moveToFirstChild()) {
++        do {
++          sb.append(rtx.getNodeKey()).append('<').append(rtx.getName().getLocalName()).append('>');
++          if (rtx.moveToFirstChild()) {
++            sb.append(rtx.getNodeKey()).append('=').append(rtx.getValue());
++            rtx.moveToParent();
++          }
++          sb.append(',');
++        } while (rtx.moveToRightSibling());
++      }
++      return sb.toString();
++    }
++  }
++
++  private static List<String> xmlRevisions(final XmlResourceSession session, final int from, final int to) {
++    final List<String> revisions = new ArrayList<>();
++    for (int revision = from; revision <= to; revision++) {
++      revisions.add(xml(session, revision));
++    }
++    return revisions;
++  }
++
++  /** The revision of the XML histories that adds a name and a CAS index, before the fork point. */
++  private static final int XML_INDEXED_AT = 4;
++
++  /** The text values the XML CAS lookups ask for. */
++  private static final List<String> PROBED_TEXTS = List.of("t0-1", "t0-4", "t0-5", "t7-1", "none");
++
++  /**
++   * Of each of revisions 1 to 5: the path summary, the index definitions with the answers of the name
++   * index and of CAS lookups, the revisions up to {@code upTo} in which each node changed, and the
++   * full diff from the revision before.
++   */
++  private static List<String> xmlDetails(final XmlResourceSession session, final int upTo) {
++    final List<String> details = new ArrayList<>();
++    for (int revision = 1; revision <= 5; revision++) {
++      details.add(revision + " paths=" + pathSummary(session, revision) + " indexes=" + xmlIndexes(session, revision)
++          + " histories=" + xmlItemHistories(session, revision, upTo) + " diff=" + xmlDiff(session, revision));
++    }
++    return details;
++  }
++
++  private static String xmlIndexes(final XmlResourceSession session, final int revision) {
++    try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final var controller = session.getRtxIndexController(revision);
++      final var storage = rtx.getStorageEngineReader();
++      final TreeSet<String> definitions = new TreeSet<>();
++      for (final IndexDef definition : controller.getIndexes().getIndexDefs()) {
++        definitions.add(definition.getType() + "#" + definition.getID());
++      }
++      final StringBuilder sb = new StringBuilder(definitions.toString());
++      final IndexDef name = controller.getIndexes().getIndexDef(1, IndexType.NAME);
++      if (name != null) {
++        sb.append(" name=")
++          .append(keys(controller.openNameIndex(storage, name, controller.createNameFilter(Set.of()))));
++      }
++      final IndexDef cas = controller.getIndexes().getIndexDef(2, IndexType.CAS);
++      if (cas != null) {
++        for (final String value : PROBED_TEXTS) {
++          sb.append(' ')
++            .append(value)
++            .append('=')
++            .append(keys(controller.openCASIndex(storage, cas,
++                controller.createCASFilter(Set.of(), new Str(value), SearchMode.EQUAL, new XmlPCRCollector(rtx)))));
++        }
++      }
++      return sb.toString();
++    }
++  }
++
++  /** For each node of {@code revision} in document order, the revisions up to {@code upTo} in which it changed. */
++  private static String xmlItemHistories(final XmlResourceSession session, final int revision, final int upTo) {
++    final StringBuilder sb = new StringBuilder();
++    try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      for (final var axis = new DescendantAxis(rtx, IncludeSelf.YES); axis.hasNext(); ) {
++        final long key = axis.nextLong();
++        final int[] changes = session.getRecordChangeRevisions(key);
++        sb.append(key).append(Arrays.toString(Arrays.stream(changes).filter(r -> r <= upTo).toArray()));
++      }
++    }
++    return sb.toString();
++  }
++
++  /** The full diff from the revision before {@code revision} to it, without the nodes that are the same. */
++  private static String xmlDiff(final XmlResourceSession session, final int revision) {
++    if (revision < 2) {
++      return "-";
++    }
++    final List<String> changes = new ArrayList<>();
++    DiffFactory.invokeFullXmlDiff(new DiffFactory.Builder<>(session, revision, revision - 1,
++        DiffFactory.DiffOptimized.NO, Set.of(new DiffObserver() {
++          @Override
++          public void diffListener(final DiffFactory.DiffType type, final long newNodeKey, final long oldNodeKey,
++              final DiffDepth depth) {
++            if (type != DiffFactory.DiffType.SAME && type != DiffFactory.DiffType.SAMEHASH) {
++              changes.add(type + ":" + newNodeKey + "/" + oldNodeKey);
++            }
++          }
++
++          @Override
++          public void diffDone() {
++          }
++        })));
++    return changes.toString();
++  }
++
++  private static void setFirstText(final XmlNodeTrx wtx, final String value) {
++    wtx.moveToDocumentRoot();
++    wtx.moveToFirstChild();
++    wtx.moveToFirstChild();
++    wtx.moveToFirstChild();
++    wtx.setValue(value);
++  }
++
++  /**
++   * An XML resource's fork reads like the original up to the fork point, and the original reads as
++   * before while the fork is changed; commits on either stay out of the other.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("versioningAndStorage")
++  void xmlResources(final VersioningType type, final StorageType storage) {
++    final Path path = directory.resolve("x");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path, AUTHOR)) {
++      db.createResource(config("r", type).storageType(storage).build());
++      try (final XmlResourceSession original = db.beginResourceSession("r");
++          final XmlNodeTrx wtx = original.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("root"));
++        wtx.insertElementAsFirstChild(new QNm("i"));
++        wtx.insertTextAsFirstChild("t0-1");
++        wtx.moveToParent();
++        for (int i = 1; i < 20; i++) {
++          wtx.insertElementAsRightSibling(new QNm("i"));
++          wtx.insertTextAsFirstChild("t" + i + "-1");
++          wtx.moveToParent();
++        }
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= LAST; revision++) {
++          if (revision == XML_INDEXED_AT) {
++            original.getWtxIndexController(wtx.getRevisionNumber())
++                    .createIndexes(Set.of(IndexDefs.createNameIdxDef(1, IndexDef.DbType.XML),
++                        IndexDefs.createCASIdxDef(false, Type.STR, Set.of(), 2, IndexDef.DbType.XML)), wtx);
++          }
++          setFirstText(wtx, "t0-" + revision);
++          if (revision % 3 == 0) {
++            wtx.moveToParent();
++            wtx.moveToParent();
++            wtx.moveToLastChild();
++            wtx.insertElementAsRightSibling(new QNm("n" + revision));
++          }
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++      }
++      final List<String> before;
++      final List<String> details;
++      try (final XmlResourceSession original = db.beginResourceSession("r")) {
++        before = xmlRevisions(original, 1, LAST);
++        details = xmlDetails(original, 5);
++      }
++      fork(db, "r", 5, "f");
++      try (final XmlResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(descending(1, 5), history(fork));
++        assertEquals(before.subList(0, 5), xmlRevisions(fork, 1, 5), "the fork's revisions");
++        assertEquals(details, xmlDetails(fork, Integer.MAX_VALUE),
++            "the fork's path summaries, indexes, item histories and diffs");
++        try (final XmlNodeTrx wtx = fork.beginNodeTrx()) {
++          setFirstText(wtx, "fork-6");
++          wtx.commit("f6", commitTime(106));
++        }
++        assertTrue(xml(fork, 6).contains("=fork-6"), xml(fork, 6));
++      }
++      try (final XmlResourceSession original = db.beginResourceSession("r")) {
++        assertEquals(before, xmlRevisions(original, 1, LAST), "the original after the fork's commit");
++        try (final XmlNodeTrx wtx = original.beginNodeTrx()) {
++          setFirstText(wtx, "original-11");
++          wtx.commit("c11", commitTime(200));
++        }
++      }
++      try (final XmlResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(descending(1, 6), history(fork), "the fork after the original's commit");
++      }
++    }
++  }
++
++  // ===== a fork and a running writer
++
++  /**
++   * A fork asked for while a write transaction with uncommitted changes runs on the original succeeds
++   * with the requested revisions, also when the writer commits and its session is closed meanwhile.
++   */
++  @Test
++  @Timeout(value = 2 * WAIT_SECONDS, unit = TimeUnit.SECONDS)
++  void aForkMadeWhileAWriterRunsHasTheRequestedRevisions() throws InterruptedException {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      build(db, config("r", VersioningType.INCREMENTAL).build(), 3);
++      final List<String> expected;
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        expected = fingerprints(original, 1, 2);
++      }
++      final JsonResourceSession session = db.beginResourceSession("r");
++      final JsonNodeTrx wtx = session.beginNodeTrx();
++      rewrite(wtx, 4, "writer");
++      final AtomicReference<Throwable> failure = new AtomicReference<>();
++      final Thread forking = new Thread(() -> {
++        try {
++          fork(db, "r", 2, "f");
++        } catch (final Throwable t) {
++          failure.set(t);
++        }
++      }, "fork");
++      forking.start();
++      try {
++        // Once the fork's thread has finished or waits, the writer commits and its session is
++        // closed.
++        while (forking.isAlive() && forking.getState() == Thread.State.RUNNABLE) {
++          LockSupport.parkNanos(POLL_NANOS);
++        }
++        try {
++          wtx.commit("c4", commitTime(4));
++        } finally {
++          wtx.close();
++          session.close();
++        }
++        forking.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
++        assertFalse(forking.isAlive(), "the fork did not finish");
++      } finally {
++        forking.interrupt();
++        forking.join();
++      }
++      assertNull(failure.get(), () -> "the fork failed: " + failure.get());
++      try (final JsonResourceSession fork = db.beginResourceSession("f")) {
++        assertEquals(descending(1, 2), history(fork));
++        assertEquals(expected, fingerprints(fork, 1, 2));
++      }
++    }
++  }
++
++  /**
++   * Forks asked for while another thread keeps committing on the original are all made, and each
++   * holds the requested revisions as the original has them.
++   */
++  @Test
++  @Timeout(value = 2 * WAIT_SECONDS, unit = TimeUnit.SECONDS)
++  void forksAreMadeWhileTheOriginalIsBeingWritten() throws InterruptedException {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path, AUTHOR)) {
++      db.createResource(config("r", VersioningType.INCREMENTAL).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("v0");
++        for (int i = 1; i < WRITTEN_SIZE; i++) {
++          wtx.insertStringValueAsRightSibling("v" + i);
++        }
++        wtx.commit("c1", commitTime(1));
++        rewriteEvery(wtx, 3, "b");
++        wtx.commit("c2", commitTime(2));
++      }
++      final List<String> expected;
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        expected = List.of(sample(original, 1), sample(original, 2));
++      }
++
++      final CountDownLatch writing = new CountDownLatch(1);
++      final AtomicBoolean written = new AtomicBoolean();
++      final AtomicInteger commits = new AtomicInteger();
++      final AtomicReference<Throwable> writerFailure = new AtomicReference<>();
++      final Thread writer = new Thread(() -> {
++        try (final JsonResourceSession session = db.beginResourceSession("r");
++            final JsonNodeTrx wtx = session.beginNodeTrx()) {
++          writing.countDown();
++          final long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WRITING_MILLIS);
++          do {
++            final int revision = 3 + commits.get();
++            rewriteEvery(wtx, 2, "w" + revision + "-");
++            wtx.commit("c" + revision, commitTime(revision));
++            commits.incrementAndGet();
++          } while (System.nanoTime() < until);
++        } catch (final Throwable t) {
++          writerFailure.set(t);
++        } finally {
++          written.set(true);
++          writing.countDown();
++        }
++      }, "writer");
++      writer.start();
++      final List<String> refused = new ArrayList<>();
++      int forks = 0;
++      try {
++        writing.await();
++        do {
++          try {
++            fork(db, "r", 2, "f" + forks);
++          } catch (final RuntimeException e) {
++            refused.add("f" + forks + ": " + e);
++          }
++          forks++;
++        } while (!written.get() && forks < MOST_FORKS);
++      } finally {
++        writer.join();
++      }
++
++      assertNull(writerFailure.get(), () -> "the writer failed: " + writerFailure.get());
++      assertEquals(List.of(), refused, "forks asked for while the original was being written");
++      for (int i = 0; i < forks; i++) {
++        try (final JsonResourceSession fork = db.beginResourceSession("f" + i)) {
++          assertEquals(descending(1, 2), history(fork), "history of f" + i);
++          assertEquals(expected, List.of(sample(fork, 1), sample(fork, 2)), "f" + i);
++        }
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("r")) {
++        assertEquals(2 + commits.get(), original.getMostRecentRevisionNumber(), "revisions of the original");
++        assertEquals(expected, List.of(sample(original, 1), sample(original, 2)), "the original");
++      }
++    }
++  }
++
++  /** Rewrites every {@code step}-th string of the array. */
++  private static void rewriteEvery(final JsonNodeTrx wtx, final int step, final String prefix) {
++    wtx.moveToDocumentRoot();
++    wtx.moveToFirstChild();
++    wtx.moveToFirstChild();
++    int index = 0;
++    do {
++      if (index % step == 0) {
++        wtx.setStringValue(prefix + index);
++      }
++      index++;
++    } while (wtx.moveToRightSibling());
++  }
++
++  /** The root hash, the most recent node key and every 97th array member with its node key. */
++  private static String sample(final JsonResourceSession session, final int revision) {
++    final StringBuilder sb = new StringBuilder();
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      sb.append(rtx.getMaxNodeKey()).append(' ');
++      rtx.moveToDocumentRoot();
++      sb.append("hash=").append(rtx.getHash()).append(' ');
++      rtx.moveToFirstChild();
++      rtx.moveToFirstChild();
++      int index = 0;
++      do {
++        if (index++ % 97 == 0) {
++          sb.append(rtx.getNodeKey()).append('=').append(rtx.getValue()).append(',');
++        }
++      } while (rtx.moveToRightSibling());
++    }
++    return sb.toString();
++  }
++
++  // ===== refusals
++
++  /**
++   * A revision outside 1 to the most recent one, an unknown resource and a name already taken are
++   * refused with an IllegalArgumentException, and nothing is created.
++   */
++  @Test
++  void refusalsCreateNothing() {
++    final Path path = databasePath("db");
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      build(db, config("r", VersioningType.FULL).build(), 4);
++      db.createResource(config("taken", VersioningType.FULL).build());
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "r", 0, "a"), "revision 0");
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "r", -1, "b"), "revision -1");
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "r", 5, "c"), "revision 5 of 4");
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "missing", 1, "d"), "unknown resource");
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "r", 2, "taken"), "taken name");
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "r", 2, "r"), "the original's own name");
++      assertEquals(List.of("r", "taken"), resourceNames(db));
++      try (final JsonResourceSession taken = db.beginResourceSession("taken")) {
++        assertEquals(0, taken.getMostRecentRevisionNumber(), "the taken resource");
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.createResource(config("empty", VersioningType.FULL).build());
++      final List<String> before = resourceNames(db);
++      assertThrows(IllegalArgumentException.class, () -> fork(db, "empty", 1, "e"),
++          "revision 1 of a resource without commits");
++      assertEquals(before, resourceNames(db));
++    }
++  }
++}
+diff --git a/bundles/sirix-core/src/test/java/io/sirix/index/aggregate/ForkResourceAggregatesC0dbcceTest.java b/bundles/sirix-core/src/test/java/io/sirix/index/aggregate/ForkResourceAggregatesC0dbcceTest.java
+new file mode 100644
+index 0000000..dd99bfb
+--- /dev/null
++++ b/bundles/sirix-core/src/test/java/io/sirix/index/aggregate/ForkResourceAggregatesC0dbcceTest.java
+@@ -0,0 +1,242 @@
++package io.sirix.index.aggregate;
++
++import io.brackit.query.atomic.QNm;
++import io.brackit.query.jdm.Type;
++import io.brackit.query.util.path.Path;
++import io.brackit.query.util.path.PathParser;
++import io.sirix.access.DatabaseConfiguration;
++import io.sirix.access.Databases;
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.api.Database;
++import io.sirix.api.StorageEngineReader;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.index.IndexDef;
++import io.sirix.index.IndexDefs;
++import io.sirix.index.IndexType;
++import io.sirix.io.StorageType;
++import io.sirix.io.bytepipe.ByteHandlerPipeline;
++import io.sirix.io.bytepipe.Encryptor;
++import io.sirix.service.json.shredder.JsonShredder;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++import java.io.File;
++import java.io.IOException;
++import java.lang.reflect.InvocationTargetException;
++import java.nio.file.Files;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++
++/**
++ * {@code Database.forkResource(String, int, String)} on a resource with a temporal aggregate: the
++ * fork answers the aggregate for every one of its revisions, and the original keeps answering as
++ * before.
++ *
++ * <p>
++ * The single record's {@code n} is the revision number in revisions 1 to 6; the aggregate is
++ * {@code sum(n)} at 2024-06-01.
++ * </p>
++ */
++final class ForkResourceAggregatesC0dbcceTest {
++
++  private static final Instant PROBED_TIME = Instant.parse("2024-06-01T00:00:00Z");
++
++  private static final int LAST = 6;
++
++  private static final int FORK_POINT = 3;
++
++  @TempDir
++  File directory;
++
++  private static Path<QNm> field(final String name) {
++    return Path.parse("/[]/" + name, PathParser.Type.JSON);
++  }
++
++  private static void setNumber(final JsonNodeTrx writer, final long value) {
++    writer.moveToDocumentRoot();
++    writer.moveToFirstChild();
++    writer.moveToFirstChild();
++    writer.moveToFirstChild();
++    while (!"n".equals(writer.getName().getLocalName())) {
++      writer.moveToRightSibling();
++    }
++    writer.moveToFirstChild();
++    writer.setNumberValue(value);
++  }
++
++  /**
++   * The sums of every group at {@link #PROBED_TIME} in {@code revision}, or what kept them from being
++   * read.
++   */
++  private static String sums(final JsonResourceSession session, final int revision) {
++    try (final StorageEngineReader source = session.createStorageEngineReader(revision)) {
++      final StorageEngineReader derived = source.getDerivedIndexReader();
++      if (derived == null) {
++        return revision + ":no aggregate";
++      }
++      final IndexDef definition =
++          session.getRtxIndexController(revision).getIndexes().getIndexDef(0, IndexType.TEMPORAL_AGGREGATE);
++      final TemporalAggregateDomain domain = new TemporalAggregateDomain();
++      final TemporalAggregateParts parts =
++          new TemporalAggregateParts(definition.getTemporalAggregateSpec(), domain.height());
++      final List<String> sums = new ArrayList<>();
++      try (final TemporalAggregateStorage.Reader storage = new TemporalAggregateStorage.Reader(derived, 0)) {
++        storage.groups(1, (key, group) -> sums.add(
++            parts.point(storage.parts(), group.parts(), domain.point(PROBED_TIME)).sum(0).toString()));
++      }
++      return revision + ":" + sums;
++    } catch (final RuntimeException failure) {
++      return revision + ":" + failure;
++    }
++  }
++
++  /**
++   * Forks through {@code Database.forkResource} and closes whatever it hands back: the method may
++   * return a session of the new resource, which then belongs to the caller.
++   */
++  static void fork(final Database<?> db, final String resource, final int revision, final String newResource) {
++    final Object forked;
++    try {
++      forked = Database.class.getMethod("forkResource", String.class, int.class, String.class)
++                             .invoke(db, resource, revision, newResource);
++    } catch (final InvocationTargetException e) {
++      if (e.getCause() instanceof RuntimeException runtime) {
++        throw runtime;
++      }
++      if (e.getCause() instanceof Error error) {
++        throw error;
++      }
++      throw new IllegalStateException(e.getCause());
++    } catch (final ReflectiveOperationException e) {
++      throw new IllegalStateException(e);
++    }
++    if (forked instanceof AutoCloseable closeable) {
++      try {
++        closeable.close();
++      } catch (final Exception e) {
++        throw new IllegalStateException(e);
++      }
++    }
++  }
++
++  /**
++   * Every revision of {@code session} up to {@code to} whose aggregate snapshot is there answers
++   * {@code expected}; a snapshot may be missing for a revision that is not the newest one, as the
++   * derived resource keeps exact snapshots only where its maintenance stopped, and queries catch up
++   * from the source for the others. The newest revision must answer.
++   */
++  private static void assertAggregates(final JsonResourceSession session, final List<String> expected, final String what) {
++    final List<String> actual = allSums(session, expected.size());
++    for (int i = 0; i < expected.size(); i++) {
++      final boolean newest = i == expected.size() - 1;
++      if (!newest && actual.get(i).endsWith(":no aggregate")) {
++        continue;
++      }
++      assertEquals(expected.get(i), actual.get(i), what + ": " + actual);
++    }
++  }
++
++  private static List<String> allSums(final JsonResourceSession session, final int to) {
++    final List<String> all = new ArrayList<>();
++    for (int revision = 1; revision <= to; revision++) {
++      all.add(sums(session, revision));
++    }
++    return all;
++  }
++
++  private static List<String> expected(final long... values) {
++    final List<String> expected = new ArrayList<>();
++    for (int i = 0; i < values.length; i++) {
++      expected.add((i + 1) + ":[" + values[i] + "]");
++    }
++    return expected;
++  }
++
++  /**
++   * Builds "records" with a sum(n) aggregate over six revisions, forks revision 3 as "fork", commits
++   * n = 100 as the fork's revision 4, and checks both resources, again after reopening the database
++   * and, for the fork, after the original is removed.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] encrypted={0}")
++  @ValueSource(booleans = {false, true})
++  void aggregatesAnswerForBothResources(final boolean encrypted) throws IOException {
++    final var path = directory.toPath().toRealPath().resolve("db");
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      final ResourceConfiguration.Builder config = ResourceConfiguration.newBuilder("records")
++                                                                        .storageType(StorageType.FILE_CHANNEL)
++                                                                        .validTimePaths("lo", "hi")
++                                                                        .storeDiffs(false);
++      if (encrypted) {
++        config.byteHandlerPipeline(
++            new ByteHandlerPipeline(new Encryptor(path.resolve("resources").resolve("records"))));
++      }
++      db.createResource(config.build());
++      try (final JsonResourceSession session = db.beginResourceSession("records");
++          final JsonNodeTrx writer = session.beginNodeTrx()) {
++        writer.insertSubtreeAsFirstChild(
++            JsonShredder.createStringReader(
++                "[{\"g\":1,\"n\":1,\"lo\":\"2024-01-01T00:00:00Z\",\"hi\":\"2024-12-01T00:00:00Z\"}]"),
++            JsonNodeTrx.Commit.NO);
++        final IndexDef projection = IndexDefs.createProjectionIdxDef(Path.parse("/[]", PathParser.Type.JSON),
++            List.of(field("g"), field("n"), field("lo"), field("hi")), List.of(Type.LON, Type.LON, Type.STR, Type.STR),
++            0, IndexDef.DbType.JSON);
++        session.getWtxIndexController(writer.getRevisionNumber()).createIndexes(Set.of(projection), writer);
++        TemporalAggregateDeclarations.declare(session.getWtxIndexController(writer.getRevisionNumber()), writer, "/[]",
++            List.of("g"), List.of("sum(n)"));
++        // Each revision is maintained before the next commit, so every revision has its own aggregate
++        // snapshot: a batch of several revisions only keeps one for its newest revision.
++        writer.commit();
++        DerivedIndexTestSupport.await(session);
++        for (int revision = 2; revision <= LAST; revision++) {
++          setNumber(writer, revision);
++          writer.commit();
++          DerivedIndexTestSupport.await(session);
++        }
++        assertEquals(expected(1, 2, 3, 4, 5, 6), allSums(session, LAST), "the original before the fork");
++      }
++
++      fork(db, "records", FORK_POINT, "fork");
++      if (encrypted) {
++        // The fork of an encrypted original has a key of its own, not a copy.
++        final var keys = path.resolve("resources");
++        final var key = ResourceConfiguration.ResourcePaths.ENCRYPTION_KEY.getPath().resolve("encryptionKey.json");
++        assertNotEquals(Files.readString(keys.resolve("records").resolve(key)),
++            Files.readString(keys.resolve("fork").resolve(key)), "the fork's key");
++      }
++      try (final JsonResourceSession fork = db.beginResourceSession("fork")) {
++        try (final JsonNodeTrx writer = fork.beginNodeTrx()) {
++          setNumber(writer, 100);
++          writer.commit();
++        }
++        DerivedIndexTestSupport.await(fork);
++        assertAggregates(fork, expected(1, 2, 3, 100), "the fork");
++      }
++      try (final JsonResourceSession original = db.beginResourceSession("records")) {
++        DerivedIndexTestSupport.await(original);
++        assertEquals(expected(1, 2, 3, 4, 5, 6), allSums(original, LAST), "the original after the fork's commit");
++      }
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      try (final JsonResourceSession original = db.beginResourceSession("records")) {
++        DerivedIndexTestSupport.await(original);
++        assertEquals(expected(1, 2, 3, 4, 5, 6), allSums(original, LAST), "the original after reopening");
++      }
++      db.removeResource("records");
++    }
++    Databases.clearGlobalCaches();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession fork = db.beginResourceSession("fork")) {
++      DerivedIndexTestSupport.await(fork);
++      assertAggregates(fork, expected(1, 2, 3, 100), "the fork after the original was removed");
++    }
++  }
++}
+diff --git a/bundles/sirix-mcp/src/test/java/io/sirix/mcp/ForkResourceMcpC0dbcceTest.java b/bundles/sirix-mcp/src/test/java/io/sirix/mcp/ForkResourceMcpC0dbcceTest.java
+new file mode 100644
+index 0000000..3f939d4
+--- /dev/null
++++ b/bundles/sirix-mcp/src/test/java/io/sirix/mcp/ForkResourceMcpC0dbcceTest.java
+@@ -0,0 +1,377 @@
++package io.sirix.mcp;
++
++import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
++import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
++import io.modelcontextprotocol.spec.McpSchema.TextContent;
++import io.brackit.query.atomic.QNm;
++import io.sirix.api.xml.XmlNodeReadOnlyTrx;
++import io.sirix.api.xml.XmlNodeTrx;
++import io.sirix.api.xml.XmlResourceSession;
++import io.sirix.access.DatabaseConfiguration;
++import io.sirix.access.Databases;
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.api.Database;
++import io.sirix.api.json.JsonNodeReadOnlyTrx;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.Timeout;
++import org.junit.jupiter.api.io.TempDir;
++import tools.jackson.core.type.TypeReference;
++import tools.jackson.databind.JsonNode;
++import tools.jackson.databind.json.JsonMapper;
++
++import java.io.BufferedReader;
++import java.io.BufferedWriter;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStreamWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++import java.util.concurrent.TimeUnit;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/**
++ * Forking through the MCP server: {@code sirix_create_resource} with {@code fork_from} and a
++ * revision or snapshot gives the same resource {@code Database.forkResource} gives, plus the
++ * original's snapshot labels up to that revision.
++ *
++ * <p>
++ * The original "r" has six revisions; revision k holds the array {@code ["v<k>"]}, and the labels
++ * "two" and "five" point at revisions 2 and 5.
++ * </p>
++ */
++final class ForkResourceMcpC0dbcceTest {
++
++  private static final JsonMapper MAPPER = JsonMapper.builder().build();
++
++  @TempDir
++  Path directory;
++
++  private ToolHandlers handlers(final boolean readOnly) throws IOException {
++    return handlers(readOnly, Map.of());
++  }
++
++  private ToolHandlers handlers(final boolean readOnly, final Map<String, List<String>> allowedResources)
++      throws IOException {
++    final var config = new McpServerConfig("test", "1", "stdio", directory.toString(), readOnly, List.of(), List.of(),
++        allowedResources, 100, 4096, false, false, false, null);
++    return new ToolHandlers(config, new AccessControl(config), new OutputSanitizer(config),
++        new SnapshotRegistry(new AccessControl(config)), AuditLog.create(config));
++  }
++
++  private static CallToolRequest request(final Map<String, Object> parameters) {
++    final var args = new LinkedHashMap<String, Object>();
++    args.put("database", "db");
++    args.putAll(parameters);
++    return new CallToolRequest("test", args);
++  }
++
++  private static String text(final CallToolResult result) {
++    return ((TextContent) result.content().getFirst()).text();
++  }
++
++  @BeforeEach
++  void createTheOriginal() throws IOException {
++    final Path path = directory.resolve("db");
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("r").build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("v1");
++        wtx.commit("c1");
++        for (int revision = 2; revision <= 6; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("v" + revision);
++          wtx.commit("c" + revision);
++        }
++      }
++    }
++    final ToolHandlers handlers = handlers(false);
++    for (final Map.Entry<String, Integer> label : Map.of("two", 2, "five", 5).entrySet()) {
++      final CallToolResult created = handlers.createSnapshot(null,
++          request(Map.of("resource", "r", "name", label.getKey(), "revision", label.getValue())));
++      assertFalse(created.isError(), () -> text(created));
++    }
++  }
++
++  /**
++   * The values of revisions 1 to the most recent one of {@code resource}, or an empty list if it does
++   * not exist.
++   */
++  private List<String> revisions(final String resource) {
++    final List<String> values = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(directory.resolve("db"))) {
++      if (!db.existsResource(resource)) {
++        return values;
++      }
++      try (final JsonResourceSession session = db.beginResourceSession(resource)) {
++        for (int revision = 1; revision <= session.getMostRecentRevisionNumber(); revision++) {
++          try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            rtx.moveToFirstChild();
++            rtx.moveToFirstChild();
++            values.add(rtx.getValue() + "@"
++                + session.getHistory(revision, revision).getFirst().getCommitMessage().orElse("-"));
++          }
++        }
++      }
++    }
++    return values;
++  }
++
++  private Map<String, Integer> labels(final ToolHandlers handlers, final String resource) {
++    final CallToolResult listed = handlers.listSnapshots(null, request(Map.of("resource", resource)));
++    assertFalse(listed.isError(), () -> text(listed));
++    return new TreeMap<>(MAPPER.readValue(text(listed), new TypeReference<Map<String, Integer>>() {}));
++  }
++
++  /**
++   * A fork by revision number has the original's revisions up to it and the labels that point at
++   * them.
++   */
++  @Test
++  void forkingByRevisionKeepsTheLabelsUpToIt() throws IOException {
++    final ToolHandlers handlers = handlers(false);
++    final CallToolResult forked =
++        handlers.createResource(null, request(Map.of("resource", "f", "fork_from", "r", "revision", 3)));
++    assertFalse(forked.isError(), () -> text(forked));
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3"), revisions("f"));
++    assertEquals(Map.of("two", 2), labels(handlers, "f"), "labels of the fork");
++    assertEquals(new TreeMap<>(Map.of("two", 2, "five", 5)), labels(handlers, "r"), "labels of the original");
++    assertEquals(6, revisions("r").size(), "revisions of the original");
++  }
++
++  /**
++   * A fork by snapshot label keeps the revisions up to the label's revision and every label up to it.
++   */
++  @Test
++  void forkingBySnapshotKeepsItsRevisionAndTheLabelsUpToIt() throws IOException {
++    final ToolHandlers handlers = handlers(false);
++    final CallToolResult forked =
++        handlers.createResource(null, request(Map.of("resource", "f", "fork_from", "r", "snapshot", "five")));
++    assertFalse(forked.isError(), () -> text(forked));
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3", "v4@c4", "v5@c5"), revisions("f"));
++    assertEquals(new TreeMap<>(Map.of("two", 2, "five", 5)), labels(handlers, "f"), "labels of the fork");
++  }
++
++  /**
++   * A revision outside the original's history, an unknown original and a name already taken are
++   * errors and create nothing; a server in read-only mode does not fork either. A fork refused because
++   * its name is another resource's leaves that resource and its labels as they were. The same fork
++   * with a revision of the history is made.
++   */
++  @Test
++  void refusedForksCreateNothing() throws IOException {
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(directory.resolve("db"))) {
++      db.createResource(ResourceConfiguration.newBuilder("taken").build());
++      try (final JsonResourceSession session = db.beginResourceSession("taken");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("t1");
++        wtx.commit("t1");
++      }
++    }
++    final ToolHandlers handlers = handlers(false);
++    for (final Map<String, Object> refused : List.of(
++        Map.<String, Object>of("resource", "f", "fork_from", "r", "revision", 7),
++        Map.<String, Object>of("resource", "f", "fork_from", "r", "revision", 0),
++        Map.<String, Object>of("resource", "f", "fork_from", "missing", "revision", 1),
++        Map.<String, Object>of("resource", "f", "fork_from", "r", "snapshot", "no-such-label"),
++        Map.<String, Object>of("resource", "a/b", "fork_from", "r", "revision", 2),
++        Map.<String, Object>of("resource", "r", "fork_from", "r", "revision", 2),
++        Map.<String, Object>of("resource", "taken", "fork_from", "r", "revision", 5),
++        Map.<String, Object>of("resource", "taken", "fork_from", "r", "snapshot", "five"))) {
++      final CallToolResult result = handlers.createResource(null, request(refused));
++      assertTrue(result.isError(), () -> refused + " was accepted: " + text(result));
++    }
++    assertEquals(List.of(), revisions("f"), "the refused fork");
++    assertEquals(6, revisions("r").size(), "revisions of the original");
++    assertEquals(List.of("t1@t1"), revisions("taken"), "the resource whose name a fork was refused");
++    assertEquals(Map.of(), labels(handlers, "taken"), "labels of the resource whose name a fork was refused");
++    assertEquals(new TreeMap<>(Map.of("two", 2, "five", 5)), labels(handlers, "r"), "labels of the original");
++
++    final CallToolResult unknownDatabase = handlers.createResource(null,
++        new CallToolRequest("test", Map.of("database", "missing", "resource", "f", "fork_from", "r", "revision", 1)));
++    assertTrue(unknownDatabase.isError(), () -> "a database that does not exist was forked: " + text(unknownDatabase));
++    assertFalse(Databases.existsDatabase(directory.resolve("missing")), "a database that did not exist");
++
++    final CallToolResult readOnly =
++        handlers(true).createResource(null, request(Map.of("resource", "f", "fork_from", "r", "revision", 3)));
++    assertTrue(readOnly.isError(), () -> "a read-only server forked: " + text(readOnly));
++    assertEquals(List.of(), revisions("f"), "the fork of a read-only server");
++
++    final CallToolResult forked =
++        handlers.createResource(null, request(Map.of("resource", "f", "fork_from", "r", "revision", 3)));
++    assertFalse(forked.isError(), () -> text(forked));
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3"), revisions("f"));
++  }
++
++  /** A resource of an XML database is forked the same way. */
++  @Test
++  void resourcesOfAnXmlDatabaseAreForkedTheSameWay() throws IOException {
++    final Path path = directory.resolve("xdb");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("x").build());
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("o"));
++        wtx.insertTextAsFirstChild("t1");
++        wtx.commit("c1");
++        for (int revision = 2; revision <= 4; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setValue("t" + revision);
++          wtx.commit("c" + revision);
++        }
++      }
++    }
++    final CallToolResult forked = handlers(false).createResource(null,
++        new CallToolRequest("test", Map.of("database", "xdb", "resource", "fx", "fork_from", "x", "revision", 2)));
++    assertFalse(forked.isError(), () -> text(forked));
++    final List<String> values = new ArrayList<>();
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path);
++        final XmlResourceSession session = db.beginResourceSession("fx")) {
++      for (int revision = 1; revision <= session.getMostRecentRevisionNumber(); revision++) {
++        try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          rtx.moveToFirstChild();
++          rtx.moveToFirstChild();
++          values.add(rtx.getValue());
++        }
++      }
++    }
++    assertEquals(List.of("t1", "t2"), values);
++  }
++
++  /**
++   * A server that may only touch the new resource does not fork a resource it may not read: the copy
++   * would hand out the original's whole history. A server that may touch both makes the fork.
++   */
++  @Test
++  void forkingAResourceTheServerMayNotReadIsRefused() throws IOException {
++    final CallToolResult result = handlers(false, Map.of("db", List.of("f"))).createResource(null,
++        request(Map.of("resource", "f", "fork_from", "r", "revision", 3)));
++    assertTrue(result.isError(), () -> "a resource outside the allowed ones was forked: " + text(result));
++    assertEquals(List.of(), revisions("f"), "the refused fork");
++
++    final CallToolResult allowed = handlers(false, Map.of("db", List.of("r", "f"))).createResource(null,
++        request(Map.of("resource", "f", "fork_from", "r", "revision", 3)));
++    assertFalse(allowed.isError(), () -> text(allowed));
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3"), revisions("f"));
++  }
++
++  /**
++   * An MCP client forks through the server itself: {@code tools/list} offers {@code fork_from},
++   * {@code revision} and {@code snapshot} for {@code sirix_create_resource} and does not require
++   * {@code data}, and {@code tools/call} with {@code fork_from} and a revision or a snapshot but no
++   * data makes the fork.
++   */
++  @Test
++  @Timeout(120)
++  void anMcpClientForksThroughTheServer() throws Exception {
++    try (final ProtocolServer server = new ProtocolServer(directory)) {
++      JsonNode createResource = null;
++      for (final JsonNode tool : server.rpc("tools/list", Map.of()).get("tools")) {
++        if (tool.get("name").asText().equals("sirix_create_resource")) {
++          createResource = tool;
++        }
++      }
++      assertTrue(createResource != null, "sirix_create_resource is listed");
++      final JsonNode schema = createResource.get("inputSchema");
++      for (final String parameter : List.of("fork_from", "revision", "snapshot")) {
++        assertTrue(schema.get("properties").has(parameter), () -> parameter + " is offered: " + schema);
++      }
++      final List<String> required = new ArrayList<>();
++      schema.path("required").forEach(name -> required.add(name.asText()));
++      assertFalse(required.contains("data"), () -> "data is required: " + schema);
++
++      final JsonNode byRevision = server.call(Map.of("resource", "f", "fork_from", "r", "revision", 3));
++      assertFalse(byRevision.path("isError").asBoolean(), byRevision::toString);
++      final JsonNode bySnapshot = server.call(Map.of("resource", "g", "fork_from", "r", "snapshot", "five"));
++      assertFalse(bySnapshot.path("isError").asBoolean(), bySnapshot::toString);
++    }
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3"), revisions("f"), "the fork by revision");
++    assertEquals(List.of("v1@c1", "v2@c2", "v3@c3", "v4@c4", "v5@c5"), revisions("g"), "the fork by snapshot");
++    assertEquals(6, revisions("r").size(), "revisions of the original");
++  }
++
++  /** The MCP server started as its own JVM, spoken to over stdio JSON-RPC like McpStdioContractTest does. */
++  private static final class ProtocolServer implements AutoCloseable {
++    private final Process process;
++    private final BufferedReader output;
++    private final BufferedWriter input;
++    private int nextId;
++
++    private ProtocolServer(final Path directory) throws IOException {
++      final String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
++      process = new ProcessBuilder(java, "-Xmx512m", "--enable-preview", "--add-modules", "jdk.incubator.vector",
++          "--enable-native-access=ALL-UNNAMED", "--add-opens", "java.base/java.io=ALL-UNNAMED", "--add-opens",
++          "java.base/java.nio=ALL-UNNAMED", "-cp", System.getProperty("sirix.mcp.runtimeClasspath"),
++          SirixMcpServer.class.getName(), "--database-path", directory.toString(), "--read-write").redirectError(
++              ProcessBuilder.Redirect.INHERIT).start();
++      output = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
++      input = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
++      try {
++        rpc("initialize", Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(), "clientInfo",
++            Map.of("name", "sirix-fork-test", "version", "1")));
++        send(Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));
++      } catch (final IOException | RuntimeException exception) {
++        process.destroyForcibly();
++        throw exception;
++      }
++    }
++
++    private JsonNode call(final Map<String, Object> parameters) throws IOException {
++      final var args = new LinkedHashMap<String, Object>();
++      args.put("database", "db");
++      args.putAll(parameters);
++      return rpc("tools/call", Map.of("name", "sirix_create_resource", "arguments", args));
++    }
++
++    private JsonNode rpc(final String method, final Map<String, Object> parameters) throws IOException {
++      final int id = ++nextId;
++      send(Map.of("jsonrpc", "2.0", "id", id, "method", method, "params", parameters));
++      String line;
++      while ((line = output.readLine()) != null) {
++        final JsonNode message = MAPPER.readTree(line);
++        if (message.has("id") && message.get("id").asInt() == id) {
++          final String received = line;
++          assertFalse(message.has("error"), () -> method + " was answered with " + received);
++          return message.get("result");
++        }
++      }
++      throw new IOException("MCP server exited before responding to " + method);
++    }
++
++    private void send(final Map<String, Object> message) throws IOException {
++      input.write(MAPPER.writeValueAsString(message));
++      input.newLine();
++      input.flush();
++    }
++
++    @Override
++    public void close() throws Exception {
++      input.close();
++      process.toHandle().destroy();
++      if (!process.waitFor(10, TimeUnit.SECONDS)) {
++        process.toHandle().destroyForcibly();
++        process.waitFor();
++      }
++      output.close();
++    }
++  }
++}
+diff --git a/bundles/sirix-query/src/test/java/io/sirix/query/ForkResourceQueryC0dbcceTest.java b/bundles/sirix-query/src/test/java/io/sirix/query/ForkResourceQueryC0dbcceTest.java
+new file mode 100644
+index 0000000..4547175
+--- /dev/null
++++ b/bundles/sirix-query/src/test/java/io/sirix/query/ForkResourceQueryC0dbcceTest.java
+@@ -0,0 +1,208 @@
++package io.sirix.query;
++
++import io.brackit.query.Query;
++import io.brackit.query.QueryException;
++import io.brackit.query.atomic.QNm;
++import io.sirix.access.DatabaseConfiguration;
++import io.sirix.access.Databases;
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.access.trx.node.json.objectvalue.StringValue;
++import io.sirix.api.Database;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.api.xml.XmlNodeTrx;
++import io.sirix.api.xml.XmlResourceSession;
++import io.sirix.query.json.BasicJsonDBStore;
++import io.sirix.query.node.BasicXmlDBStore;
++import io.sirix.settings.VersioningType;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.function.Executable;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.EnumSource;
++
++import java.io.ByteArrayOutputStream;
++import java.io.PrintStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/**
++ * {@code jn:fork-resource($database, $resource, $revision, $new-resource)}.
++ *
++ * <p>
++ * The object's field {@code v} is {@code v<revision>} in each of six revisions, field {@code u} is
++ * only written in revision 1.
++ * </p>
++ */
++final class ForkResourceQueryC0dbcceTest {
++
++  @TempDir
++  Path directory;
++
++  private static String run(final SirixCompileChain chain, final SirixQueryContext ctx, final String query) {
++    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++    try (final PrintStream print = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
++      new Query(chain, query).serialize(ctx, print);
++    }
++    return bytes.toString(StandardCharsets.UTF_8).trim();
++  }
++
++  /**
++   * The query is refused with the IllegalArgumentException of {@code Database.forkResource}, either
++   * as it is or as the query error it surfaces as.
++   */
++  private static void assertRefused(final Executable query, final String what) {
++    final RuntimeException refused = assertThrows(RuntimeException.class, query, what);
++    assertTrue(refused instanceof QueryException || refused instanceof IllegalArgumentException,
++        () -> what + " was refused with " + refused);
++  }
++
++  private static List<String> tokens(final String serialized) {
++    final List<String> tokens = new ArrayList<>();
++    for (final String token : serialized.split("\\s+")) {
++      if (!token.isEmpty()) {
++        tokens.add(token.replace("\"", ""));
++      }
++    }
++    return tokens;
++  }
++
++  private void create(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("r").versioningApproach(type).storeNodeHistory(true).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("v", new StringValue("v1"));
++        wtx.moveToParent();
++        wtx.insertObjectRecordAsLastChild("u", new StringValue("u1"));
++        wtx.commit("c1");
++        for (int revision = 2; revision <= 6; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("v" + revision);
++          wtx.commit("c" + revision);
++        }
++      }
++    }
++  }
++
++  /**
++   * A fork made in a query reads like the original up to the fork point, in queries too; its later
++   * revisions and the original's stay apart.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void aForkMadeInAQueryReadsLikeTheOriginalUpToTheForkPoint(final VersioningType type) {
++    create(type);
++    try (final BasicJsonDBStore store = BasicJsonDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithJsonStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithJsonStore(store)) {
++      new Query(chain, "jn:fork-resource('db','r',4,'f')").evaluate(ctx);
++      assertEquals(List.of("4"), tokens(run(chain, ctx, "sdb:most-recent-revision(jn:doc('db','f'))")));
++      new Query(chain, "jn:fork-resource('db','r',1,'first')").evaluate(ctx);
++      assertEquals(List.of("1"), tokens(run(chain, ctx, "sdb:most-recent-revision(jn:doc('db','first'))")));
++      assertEquals(List.of("v1"), tokens(run(chain, ctx, "jn:doc('db','first',1).v")));
++      assertEquals(List.of("1", "2", "3", "4"),
++          tokens(run(chain, ctx, "for $i in jn:all-times(jn:doc('db','f')) return sdb:revision($i)")));
++      assertEquals(List.of("v1", "v2", "v3", "v4"),
++          tokens(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','f').v) return $i")));
++      assertEquals(List.of("u1"), tokens(run(chain, ctx, "jn:doc('db','f',4).u")));
++      assertEquals(tokens(run(chain, ctx, "sdb:timestamp(jn:doc('db','r',2))")),
++          tokens(run(chain, ctx, "sdb:timestamp(jn:doc('db','f',2))")), "commit timestamp of revision 2");
++      assertEquals(List.of("v6"), tokens(run(chain, ctx, "jn:doc('db','r').v")));
++      assertEquals(List.of("v1", "v2", "v3", "v4", "v5", "v6"),
++          tokens(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','r').v) return $i")));
++    }
++  }
++
++  /**
++   * A revision outside the original's history is refused, and no resource is created; the same fork
++   * with a revision of the history is made.
++   */
++  @Test
++  void aRevisionOutsideTheHistoryIsRefused() {
++    create(VersioningType.INCREMENTAL);
++    try (final BasicJsonDBStore store = BasicJsonDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithJsonStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithJsonStore(store)) {
++      for (final String revision : List.of("0", "7", "2147483648", "4294967296", "4294967297", "4294967298",
++          "100000000000000000001", "18446744073709551617", "-18446744073709551615")) {
++        assertRefused(() -> new Query(chain, "jn:fork-resource('db','r'," + revision + ",'g')").evaluate(ctx),
++            revision);
++        assertEquals(List.of("false"), tokens(run(chain, ctx, "jn:exists-resource('db','g')")), revision);
++      }
++      assertRefused(() -> new Query(chain, "jn:fork-resource('missing','r',1,'g')").evaluate(ctx),
++          "a database that does not exist");
++      // 'a/b' is refused by the resource-name validation, which the query surfaces as it is.
++      assertThrows(RuntimeException.class, () -> new Query(chain, "jn:fork-resource('db','r',1,'a/b')").evaluate(ctx),
++          "a name that is no resource name");
++
++      run(chain, ctx, "jn:fork-resource('db','r',2,'g')");
++      assertEquals(List.of("2"), tokens(run(chain, ctx, "sdb:most-recent-revision(jn:doc('db','g'))")));
++    }
++    assertFalse(Databases.existsDatabase(directory.resolve("missing")), "a database that did not exist");
++  }
++
++  /**
++   * {@code xn:fork-resource} forks an XML resource like {@code jn:fork-resource} forks a JSON one.
++   * The XML resource is {@code <o><v>v<k></v></o>} in each of its five revisions.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void xmlResourcesAreForkedTheSameWay(final VersioningType type) {
++    final Path path = directory.resolve("xdb");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("x").versioningApproach(type).build());
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("o"));
++        wtx.insertElementAsFirstChild(new QNm("v"));
++        wtx.insertTextAsFirstChild("v1");
++        wtx.commit("c1");
++        for (int revision = 2; revision <= 5; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setValue("v" + revision);
++          wtx.commit("c" + revision);
++        }
++      }
++    }
++    try (final BasicXmlDBStore store = BasicXmlDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithNodeStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithNodeStore(store)) {
++      new Query(chain, "xn:fork-resource('xdb','x',3,'fx')").evaluate(ctx);
++      assertEquals(List.of("3"), tokens(run(chain, ctx, "sdb:most-recent-revision(xn:doc('xdb','fx'))")));
++      for (int revision = 1; revision <= 3; revision++) {
++        assertEquals(List.of("v" + revision),
++            tokens(run(chain, ctx, "string(xn:doc('xdb','fx'," + revision + ")/o/v/text())")), "revision " + revision);
++      }
++      assertEquals(List.of("v5"), tokens(run(chain, ctx, "string(xn:doc('xdb','x')/o/v/text())")));
++      for (final String revision : List.of("0", "6", "2147483648", "4294967296", "4294967297", "4294967298",
++          "100000000000000000001", "18446744073709551617", "-18446744073709551615")) {
++        assertRefused(() -> new Query(chain, "xn:fork-resource('xdb','x'," + revision + ",'gx')").evaluate(ctx),
++            revision);
++      }
++      assertRefused(() -> new Query(chain, "xn:fork-resource('missing','x',1,'gx')").evaluate(ctx),
++          "a database that does not exist");
++    }
++    assertFalse(Databases.existsDatabase(directory.resolve("missing")), "a database that did not exist");
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      assertFalse(db.existsResource("gx"), "the refused fork exists");
++    }
++  }
++}
+diff --git a/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/ForkResourceRestC0dbcceTest.kt b/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/ForkResourceRestC0dbcceTest.kt
+new file mode 100644
+index 0000000..c82f68a
+--- /dev/null
++++ b/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/ForkResourceRestC0dbcceTest.kt
+@@ -0,0 +1,514 @@
++package io.sirix.rest
++
++import io.sirix.access.DatabaseConfiguration
++import io.sirix.access.Databases
++import io.brackit.query.atomic.QNm
++import io.sirix.access.ResourceConfiguration
++import io.vertx.core.DeploymentOptions
++import io.vertx.core.Vertx
++import io.vertx.core.buffer.Buffer
++import io.vertx.core.http.HttpHeaders
++import io.vertx.core.json.JsonObject
++import io.vertx.ext.web.client.HttpResponse
++import io.vertx.ext.web.client.WebClient
++import io.vertx.junit5.Timeout
++import io.vertx.junit5.VertxExtension
++import io.vertx.junit5.VertxTestContext
++import io.vertx.kotlin.coroutines.coAwait
++import io.vertx.kotlin.coroutines.dispatcher
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.launch
++import org.junit.jupiter.api.AfterEach
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertFalse
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.jupiter.api.BeforeEach
++import org.junit.jupiter.api.Tag
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.extension.ExtendWith
++import org.junit.jupiter.api.io.TempDir
++import java.net.BindException
++import java.net.ServerSocket
++import java.nio.file.Path
++import java.time.Instant
++import java.util.concurrent.ExecutionException
++import java.util.concurrent.TimeUnit
++
++/**
++ * `POST /{database}/{resource}/fork?revision=N&name=new` forks a resource the way
++ * `Database.forkResource(String, int, String)` does. The original [ORIGINAL] has [NEWEST] revisions;
++ * revision k adds the string "v<k>" in front of the array.
++ */
++@Tag("offline")
++@ExtendWith(VertxExtension::class)
++class ForkResourceRestC0dbcceTest {
++
++    private companion object {
++        const val DATABASE = "database"
++        const val ORIGINAL = "original"
++        const val XML_DATABASE = "xml-database"
++        const val NEWEST = 5
++        const val DEPLOY_ATTEMPTS = 5
++        const val DEPLOY_TIMEOUT_SECONDS = 60L
++        val FIRST_COMMIT: Instant = Instant.parse("2020-01-01T00:00:00Z")
++
++        fun commitTime(revision: Int): Instant = FIRST_COMMIT.plusSeconds(revision * 60L)
++    }
++
++    @TempDir
++    lateinit var home: Path
++
++    private var port = 0
++
++    private lateinit var client: WebClient
++
++    private lateinit var userHome: String
++
++    @BeforeEach
++    fun deploy(vertx: Vertx, testContext: VertxTestContext) {
++        // The server keeps its databases in `<user.home>/sirix-data`: it is the test's directory until
++        // the test is over.
++        userHome = System.getProperty("user.home")
++        System.setProperty("user.home", home.toString())
++        val path = home.resolve("sirix-data").resolve(DATABASE)
++        Databases.createJsonDatabase(DatabaseConfiguration(path))
++        Databases.openJsonDatabase(path).use { database ->
++            database.createResource(ResourceConfiguration.newBuilder(ORIGINAL).customCommitTimestamps(true).build())
++            database.beginResourceSession(ORIGINAL).use { session ->
++                session.beginNodeTrx().use { wtx ->
++                    wtx.insertArrayAsFirstChild()
++                    wtx.insertStringValueAsFirstChild("v1")
++                    wtx.commit("c1", commitTime(1))
++                    for (revision in 2..NEWEST) {
++                        wtx.moveToDocumentRoot()
++                        wtx.moveToFirstChild()
++                        wtx.insertStringValueAsFirstChild("v$revision")
++                        wtx.commit("c$revision", commitTime(revision))
++                    }
++                }
++            }
++        }
++        port = deployOnAFreePort(vertx)
++        client = WebClient.create(vertx)
++        testContext.completeNow()
++    }
++
++    @AfterEach
++    fun restoreUserHome() {
++        System.setProperty("user.home", userHome)
++    }
++
++    /**
++     * Deploys the server on a free port. The port is only reserved until the server binds it, so if
++     * another process took it in between the server is deployed again on another free port.
++     */
++    private fun deployOnAFreePort(vertx: Vertx): Int {
++        var attempt = 1
++        while (true) {
++            val candidate = ServerSocket(0).use { it.localPort }
++            val config = JsonObject().put("port", candidate).put("use.http", true).put("auth.mode", "none")
++            try {
++                vertx.deployVerticle(SirixVerticle(), DeploymentOptions().setConfig(config))
++                    .toCompletionStage()
++                    .toCompletableFuture()
++                    .get(DEPLOY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
++                return candidate
++            } catch (e: ExecutionException) {
++                val portTaken = generateSequence<Throwable>(e) { it.cause }.any { it is BindException }
++                if (!portTaken || attempt >= DEPLOY_ATTEMPTS) {
++                    throw e
++                }
++                attempt++
++            }
++        }
++    }
++
++    /**
++     * A fork of revision 3 reads like the original's revisions 1 to 3, has a history of three revisions with
++     * the original's timestamps and messages, and has no revision 4.
++     */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun aForkReadsLikeTheOriginalUpToItsRevision(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val forked = fork(ORIGINAL, "revision" to "3", "name" to "fork")
++            assertEquals(201, forked.statusCode(), forked.bodyAsString())
++            for (revision in 1..3) {
++                val original = get("/$DATABASE/$ORIGINAL", "revision" to "$revision")
++                val fork = get("/$DATABASE/fork", "revision" to "$revision")
++                assertEquals(200, original.statusCode(), original.bodyAsString())
++                assertEquals(200, fork.statusCode(), fork.bodyAsString())
++                assertEquals(original.bodyAsString(), fork.bodyAsString(), "revision $revision")
++            }
++            val history = get("/$DATABASE/fork/history")
++            val originalHistory = get("/$DATABASE/$ORIGINAL/history", "startRevision" to "1", "endRevision" to "3")
++            assertEquals(200, history.statusCode(), history.bodyAsString())
++            assertEquals(originalHistory.bodyAsJsonObject(), history.bodyAsJsonObject())
++            assertEquals(400, get("/$DATABASE/fork", "revision" to "4").statusCode(), "revision 4 of the fork")
++            val newest = get("/$DATABASE/$ORIGINAL")
++            assertEquals(200, newest.statusCode(), newest.bodyAsString())
++            assertTrue(newest.bodyAsString().contains("v$NEWEST"), newest.bodyAsString())
++        }
++
++    /**
++     * A revision outside the original's history, a revision that is no number, a name already taken and an
++     * unknown resource are client errors, and no resource is created; the same fork with a revision of the
++     * history is made.
++     */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun refusedForksCreateNothing(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val refusals = listOf(
++                Triple(ORIGINAL, "0", "fork"),
++                Triple(ORIGINAL, "${NEWEST + 1}", "fork"),
++                Triple(ORIGINAL, "three", "fork"),
++                Triple(ORIGINAL, "4294967297", "fork"),
++                Triple(ORIGINAL, "2", ORIGINAL),
++                Triple("missing", "1", "fork")
++            )
++            for ((resource, revision, name) in refusals) {
++                val response = fork(resource, "revision" to revision, "name" to name)
++                assertTrue(response.statusCode() in 400..499, "$resource $revision $name: ${response.statusCode()}")
++            }
++            for (invalidName in listOf("a/b", "..")) {
++                val response = fork(ORIGINAL, "revision" to "2", "name" to invalidName)
++                assertTrue(response.statusCode() in 400..499, "name $invalidName: ${response.statusCode()}")
++            }
++            for (incomplete in listOf(arrayOf("revision" to "2"), arrayOf("name" to "fork"))) {
++                val response = fork(ORIGINAL, *incomplete)
++                val request = incomplete.joinToString("&") { "${it.first}=${it.second}" }
++                assertTrue(response.statusCode() in 400..499, "$request: ${response.statusCode()}")
++            }
++            val unknownDatabase = fork(ORIGINAL, "revision" to "1", "name" to "fork", database = "missing-database")
++            assertTrue(unknownDatabase.statusCode() in 400..499, "a database that does not exist: ${unknownDatabase.statusCode()}")
++            assertFalse(
++                Databases.existsDatabase(home.resolve("sirix-data").resolve("missing-database")),
++                "a database that did not exist"
++            )
++            Databases.openJsonDatabase(home.resolve("sirix-data").resolve(DATABASE)).use { database ->
++                assertFalse(database.existsResource("fork"), "the refused fork exists")
++                database.beginResourceSession(ORIGINAL).use { session ->
++                    assertEquals(NEWEST, session.mostRecentRevisionNumber, "revisions of the original")
++                }
++            }
++            val accepted = fork(ORIGINAL, "revision" to "2", "name" to "fork")
++            assertEquals(201, accepted.statusCode(), accepted.bodyAsString())
++        }
++
++    /** A resource of an XML database is forked the same way; the fork's revisions read like the original's. */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun xmlResourcesAreForkedTheSameWay(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val path = createXmlOriginal()
++            val forked = fork(ORIGINAL, "revision" to "2", "name" to "fork", database = XML_DATABASE)
++            assertEquals(201, forked.statusCode(), forked.bodyAsString())
++            for (revision in 1..2) {
++                val original = get("/$XML_DATABASE/$ORIGINAL", "revision" to "$revision", accept = "application/xml")
++                val fork = get("/$XML_DATABASE/fork", "revision" to "$revision", accept = "application/xml")
++                assertEquals(200, original.statusCode(), original.bodyAsString())
++                assertEquals(200, fork.statusCode(), fork.bodyAsString())
++                assertEquals(original.bodyAsString(), fork.bodyAsString(), "revision $revision")
++            }
++            Databases.openXmlDatabase(path).use { database ->
++                database.beginResourceSession("fork").use { session ->
++                    assertEquals(2, session.mostRecentRevisionNumber, "revisions of the fork")
++                }
++            }
++        }
++
++    /**
++     * The OpenAPI document the server publishes, the repository's route and parameter baseline, describes the
++     * fork route: a `post` operation on `/{database}/{resource}/fork` taking the `revision` and `name` parameters.
++     */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun theServedOpenApiDocumentDescribesTheForkRoute(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val response = get("/openapi.yaml", accept = "*/*")
++            assertEquals(200, response.statusCode(), response.bodyAsString())
++            val document = OpenApiOutline(response.bodyAsString())
++            val paths = document.child(-1, "paths")
++            assertTrue(paths != null, "the document has no paths")
++            val route = document.child(paths!!, "/{database}/{resource}/fork")
++            assertTrue(route != null, "the paths have no /{database}/{resource}/fork entry")
++            val post = document.child(route!!, "post")
++            assertTrue(post != null, "the fork route has no post operation:\n${document.text(route)}")
++            val names = document.parameterNames(route) + document.parameterNames(post!!)
++            for (parameter in listOf("revision", "name")) {
++                assertTrue(parameter in names, "the fork route has no $parameter parameter, it has $names")
++            }
++        }
++
++    /**
++     * Just enough of a YAML block-mapping reader to find an OpenAPI operation and the names of its parameters,
++     * inline or referenced from `components/parameters` with `$ref`. A node is the index of its key line, -1 the
++     * document itself.
++     */
++    private class OpenApiOutline(text: String) {
++        private val lines = text.lines().filter { it.isNotBlank() && !it.trimStart().startsWith("#") }
++
++        private fun indent(index: Int) = if (index < 0) -1 else lines[index].length - lines[index].trimStart().length
++
++        /** The lines below [node], up to the next line that is not indented deeper. */
++        private fun body(node: Int): IntRange {
++            var end = node + 1
++            while (end < lines.size && indent(end) > indent(node)) {
++                end++
++            }
++            return node + 1 until end
++        }
++
++        fun text(node: Int) = (listOf(node) + body(node)).joinToString("\n") { lines[it] }
++
++        private fun key(index: Int): String? {
++            val content = lines[index].trimStart().removePrefix("- ").trimStart()
++            val quoted = Regex("^(['\"])(.*?)\\1\\s*:(\\s|$)").find(content)
++            if (quoted != null) {
++                return quoted.groupValues[2]
++            }
++            val colon = Regex(":(\\s|$)").find(content) ?: return null
++            return content.substring(0, colon.range.first).trim()
++        }
++
++        /** The direct child of [node] with the key [name]. */
++        fun child(node: Int, name: String): Int? {
++            val body = body(node)
++            if (body.isEmpty()) {
++                return null
++            }
++            val childIndent = body.minOf { indent(it) }
++            return body.firstOrNull { indent(it) == childIndent && !lines[it].trimStart().startsWith("- ") && key(it) == name }
++        }
++
++        /** The names of the parameters listed under [node]'s `parameters`, references resolved. */
++        fun parameterNames(node: Int): Set<String> {
++            val parameters = child(node, "parameters") ?: return emptySet()
++            val items = body(parameters).filter { lines[it].trimStart().startsWith("- ") }
++            val itemIndent = items.minOfOrNull { indent(it) } ?: return emptySet()
++            val names = HashSet<String>()
++            for (item in items.filter { indent(it) == itemIndent }) {
++                val entry = (listOf(item) + body(item).filter { indent(it) == itemIndent + 2 }).joinToString("\n") {
++                    lines[it].trimStart().removePrefix("- ")
++                }
++                val reference = Regex("\\\$ref:\\s*['\"]?#/components/parameters/([^'\"\\s,}]+)").find(entry)
++                val name = if (reference != null) {
++                    val component = child(-1, "components")?.let { child(it, "parameters") }?.let {
++                        child(it, reference.groupValues[1])
++                    }
++                    component?.let { nameIn(ownEntry(it)) }
++                } else {
++                    nameIn(entry)
++                }
++                if (name != null) {
++                    names.add(name)
++                }
++            }
++            return names
++        }
++
++        /** A mapping's value written inline after its key, then its direct child lines. */
++        private fun ownEntry(node: Int): String {
++            val content = lines[node].trimStart()
++            val inline = content.substring(content.indexOf(':') + 1).trim()
++            val children = body(node)
++            if (children.isEmpty()) {
++                return inline
++            }
++            val childIndent = children.minOf { indent(it) }
++            return (listOf(inline) + children.filter { indent(it) == childIndent }.map { lines[it].trim() })
++                .joinToString("\n")
++        }
++
++        private fun nameIn(entry: String) =
++            Regex("(?:^|[{,]\\s*|\\n)name:\\s*['\"]?([^'\",}\\s]+)").find(entry)?.groupValues?.get(1)
++    }
++
++    /**
++     * With Keycloak authentication a user who may only view the database is refused the fork (403) and no
++     * resource is created, while a user who may view, create and modify resources gets the fork. The server is
++     * the real one; only the identity provider is a stand-in on localhost.
++     */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun forkingNeedsAWriteRole(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val identityProvider = IdentityProviderStandInC0dbcce.start(vertx)
++            try {
++                val securedPort = deploySecured(vertx, identityProvider.site)
++
++                val refused = forkAs(securedPort, identityProvider.token("view"), "viewed")
++                assertEquals(403, refused.statusCode(), refused.bodyAsString())
++                Databases.openJsonDatabase(home.resolve("sirix-data").resolve(DATABASE)).use { database ->
++                    assertFalse(database.existsResource("viewed"), "a fork made by a user who may only view")
++                }
++
++                val created = forkAs(securedPort, identityProvider.token("view", "create", "modify"), "edited")
++                assertEquals(201, created.statusCode(), created.bodyAsString())
++            } finally {
++                identityProvider.close()
++            }
++        }
++
++    /**
++     * The query endpoint needs only the view role, but a user who may only view must not create a resource
++     * through an updating query either (spec/REST-api.md), so jn:fork-resource and xn:fork-resource sent by
++     * that user are refused and create nothing, while a user who may also modify gets the fork.
++     */
++    @Test
++    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
++    fun forkingThroughAQueryNeedsAWriteRole(vertx: Vertx, testContext: VertxTestContext) =
++        verify(vertx, testContext) {
++            val identityProvider = IdentityProviderStandInC0dbcce.start(vertx)
++            try {
++                val securedPort = deploySecured(vertx, identityProvider.site)
++
++                val refused = queryAs(securedPort, identityProvider.token("view"), "queried-by-viewer")
++                assertTrue(refused.statusCode() >= 400, "${refused.statusCode()} ${refused.bodyAsString()}")
++                Databases.openJsonDatabase(home.resolve("sirix-data").resolve(DATABASE)).use { database ->
++                    assertFalse(
++                        database.existsResource("queried-by-viewer"),
++                        "a fork made through a query by a user who may only view"
++                    )
++                }
++
++                val created = queryAs(securedPort, identityProvider.token("view", "create", "modify"), "queried")
++                assertEquals(200, created.statusCode(), created.bodyAsString())
++                Databases.openJsonDatabase(home.resolve("sirix-data").resolve(DATABASE)).use { database ->
++                    assertTrue(database.existsResource("queried"), "a fork made through a query")
++                    database.beginResourceSession("queried").use { session ->
++                        assertEquals(2, session.mostRecentRevisionNumber)
++                    }
++                }
++
++                val xmlPath = createXmlOriginal()
++                val xmlRefused = queryAs(securedPort, identityProvider.token("view"), "xml-queried-by-viewer", "xn")
++                assertTrue(xmlRefused.statusCode() >= 400, "${xmlRefused.statusCode()} ${xmlRefused.bodyAsString()}")
++                Databases.openXmlDatabase(xmlPath).use { database ->
++                    assertFalse(
++                        database.existsResource("xml-queried-by-viewer"),
++                        "an XML fork made through a query by a user who may only view"
++                    )
++                }
++
++                val xmlCreated =
++                    queryAs(securedPort, identityProvider.token("view", "create", "modify"), "xml-queried", "xn")
++                assertEquals(200, xmlCreated.statusCode(), xmlCreated.bodyAsString())
++                Databases.openXmlDatabase(xmlPath).use { database ->
++                    assertTrue(database.existsResource("xml-queried"), "an XML fork made through a query")
++                    database.beginResourceSession("xml-queried").use { session ->
++                        assertEquals(2, session.mostRecentRevisionNumber)
++                    }
++                }
++            } finally {
++                identityProvider.close()
++            }
++        }
++
++    /** Sends `<prefix>:fork-resource` of revision 2 of [ORIGINAL] as a query; "xn" forks in [XML_DATABASE]. */
++    private suspend fun queryAs(
++        securedPort: Int,
++        token: String,
++        name: String,
++        prefix: String = "jn"
++    ): HttpResponse<Buffer> {
++        val database = if (prefix == "xn") XML_DATABASE else DATABASE
++        // Whatever the function returns is asked for in the database's own format, so only the outcome counts.
++        val accept = if (prefix == "xn") "application/xml" else "application/json"
++        return client.post(securedPort, "localhost", "/")
++            .putHeader(HttpHeaders.AUTHORIZATION.toString(), "Bearer $token")
++            .putHeader(HttpHeaders.CONTENT_TYPE.toString(), "application/json")
++            .putHeader(HttpHeaders.ACCEPT.toString(), accept)
++            .sendJsonObject(JsonObject().put("query", "$prefix:fork-resource('$database','$ORIGINAL',2,'$name')"))
++            .coAwait()
++    }
++
++    /** Creates [XML_DATABASE] with [ORIGINAL]; revision k adds the element "v<k>" in front of the others. */
++    private fun createXmlOriginal(): Path {
++        val path = home.resolve("sirix-data").resolve(XML_DATABASE)
++        Databases.createXmlDatabase(DatabaseConfiguration(path))
++        Databases.openXmlDatabase(path).use { database ->
++            database.createResource(ResourceConfiguration.newBuilder(ORIGINAL).build())
++            database.beginResourceSession(ORIGINAL).use { session ->
++                session.beginNodeTrx().use { wtx ->
++                    wtx.insertElementAsFirstChild(QNm("o"))
++                    wtx.insertElementAsFirstChild(QNm("v1"))
++                    wtx.commit("c1")
++                    for (revision in 2..NEWEST) {
++                        wtx.moveToDocumentRoot()
++                        wtx.moveToFirstChild()
++                        wtx.insertElementAsFirstChild(QNm("v$revision"))
++                        wtx.commit("c$revision")
++                    }
++                }
++            }
++        }
++        return path
++    }
++
++    private suspend fun forkAs(securedPort: Int, token: String, name: String): HttpResponse<Buffer> =
++        client.post(securedPort, "localhost", "/$DATABASE/$ORIGINAL/fork")
++            .putHeader(HttpHeaders.AUTHORIZATION.toString(), "Bearer $token")
++            .addQueryParam("revision", "2")
++            .addQueryParam("name", name)
++            .send()
++            .coAwait()
++
++    /** Deploys a second server that authenticates against the identity provider at [site]. */
++    private suspend fun deploySecured(vertx: Vertx, site: String): Int {
++        var attempt = 1
++        while (true) {
++            val candidate = ServerSocket(0).use { it.localPort }
++            val config = JsonObject().put("port", candidate).put("use.http", true).put("auth.mode", "keycloak")
++                .put("keycloak.url", site).put("client.id", IdentityProviderStandInC0dbcce.CLIENT)
++                .put("client.secret", "secret")
++            try {
++                vertx.deployVerticle(SirixVerticle(), DeploymentOptions().setConfig(config)).coAwait()
++                return candidate
++            } catch (e: Exception) {
++                val portTaken = generateSequence<Throwable>(e) { it.cause }.any { it is BindException }
++                if (!portTaken || attempt >= DEPLOY_ATTEMPTS) {
++                    throw e
++                }
++                attempt++
++            }
++        }
++    }
++
++    private suspend fun fork(
++        resource: String,
++        vararg query: Pair<String, String>,
++        database: String = DATABASE
++    ): HttpResponse<Buffer> {
++        val request = client.post(port, "localhost", "/$database/$resource/fork")
++            .putHeader(HttpHeaders.ACCEPT.toString(), "application/json")
++        for ((name, value) in query) {
++            request.addQueryParam(name, value)
++        }
++        return request.send().coAwait()
++    }
++
++    private suspend fun get(
++        path: String,
++        vararg query: Pair<String, String>,
++        accept: String = "application/json"
++    ): HttpResponse<Buffer> {
++        val request = client.get(port, "localhost", path).putHeader(HttpHeaders.ACCEPT.toString(), accept)
++        for ((name, value) in query) {
++            request.addQueryParam(name, value)
++        }
++        return request.send().coAwait()
++    }
++
++    private fun verify(vertx: Vertx, testContext: VertxTestContext, block: suspend () -> Unit) {
++        CoroutineScope(vertx.dispatcher()).launch {
++            try {
++                block()
++                testContext.completeNow()
++            } catch (failure: Throwable) {
++                testContext.failNow(failure)
++            }
++        }
++    }
++}
+diff --git a/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/IdentityProviderStandInC0dbcce.kt b/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/IdentityProviderStandInC0dbcce.kt
+new file mode 100644
+index 0000000..5b9a495
+--- /dev/null
++++ b/bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/IdentityProviderStandInC0dbcce.kt
+@@ -0,0 +1,101 @@
++package io.sirix.rest
++
++import io.vertx.core.Vertx
++import io.vertx.core.http.HttpHeaders
++import io.vertx.core.http.HttpServer
++import io.vertx.core.json.JsonArray
++import io.vertx.core.json.JsonObject
++import io.vertx.kotlin.coroutines.coAwait
++import java.math.BigInteger
++import java.security.KeyPair
++import java.security.KeyPairGenerator
++import java.security.Signature
++import java.security.interfaces.RSAPublicKey
++import java.time.Instant
++import java.util.Base64
++import java.util.UUID
++
++/**
++ * A stand-in for Keycloak on localhost, for offline tests of routes behind Keycloak authentication. It
++ * publishes the OpenID Connect discovery document and the public key of a key pair it made, and signs
++ * access tokens with that key, so the real server's authentication and role checks run unchanged.
++ */
++class IdentityProviderStandInC0dbcce private constructor(
++    private val keys: KeyPair,
++    private val server: HttpServer,
++    /** The realm URL to configure the server with as `keycloak.url`. */
++    val site: String
++) {
++
++    companion object {
++        /** The client the tokens are issued to; configure the server with it as `client.id`. */
++        const val CLIENT = "sirix"
++
++        private const val REALM = "/realms/sirixdb"
++        private const val KEY_ID = "stand-in-key"
++        private const val TOKEN_SECONDS = 600L
++
++        /** Starts the stand-in on a free port of localhost. */
++        suspend fun start(vertx: Vertx): IdentityProviderStandInC0dbcce {
++            val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.genKeyPair()
++            val server = vertx.createHttpServer().requestHandler { request ->
++                val site = "http://localhost:${request.localAddress().port()}$REALM"
++                val body = when (request.path()) {
++                    "$REALM/.well-known/openid-configuration" -> JsonObject()
++                        .put("issuer", site)
++                        .put("authorization_endpoint", "$site/protocol/openid-connect/auth")
++                        .put("token_endpoint", "$site/protocol/openid-connect/token")
++                        .put("userinfo_endpoint", "$site/protocol/openid-connect/userinfo")
++                        .put("jwks_uri", "$site/protocol/openid-connect/certs")
++                    "$REALM/protocol/openid-connect/certs" ->
++                        JsonObject().put("keys", JsonArray().add(publicJwk(keys.public as RSAPublicKey)))
++                    else -> null
++                }
++                if (body == null) {
++                    request.response().setStatusCode(404).end()
++                } else {
++                    request.response().putHeader(HttpHeaders.CONTENT_TYPE, "application/json").end(body.encode())
++                }
++            }.listen(0).coAwait()
++            return IdentityProviderStandInC0dbcce(keys, server, "http://localhost:${server.actualPort()}$REALM")
++        }
++
++        private fun publicJwk(key: RSAPublicKey): JsonObject =
++            JsonObject().put("kty", "RSA").put("kid", KEY_ID).put("use", "sig").put("alg", "RS256")
++                .put("n", base64Url(unsigned(key.modulus))).put("e", base64Url(unsigned(key.publicExponent)))
++
++        private fun unsigned(value: BigInteger): ByteArray {
++            val bytes = value.toByteArray()
++            return if (bytes.size > 1 && bytes[0] == 0.toByte()) bytes.copyOfRange(1, bytes.size) else bytes
++        }
++
++        private fun base64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
++    }
++
++    /** An access token for a user whose realm roles are [roles]. */
++    fun token(vararg roles: String): String {
++        val now = Instant.now().epochSecond
++        val name = "user-" + roles.joinToString("-")
++        val header = JsonObject().put("alg", "RS256").put("typ", "JWT").put("kid", KEY_ID)
++        val claims = JsonObject()
++            .put("iss", site)
++            .put("aud", JsonArray().add("account").add(CLIENT))
++            .put("azp", CLIENT)
++            .put("sub", UUID.nameUUIDFromBytes(name.toByteArray()).toString())
++            .put("preferred_username", name)
++            .put("typ", "Bearer")
++            .put("iat", now)
++            .put("exp", now + TOKEN_SECONDS)
++            .put("realm_access", JsonObject().put("roles", JsonArray(roles.toList())))
++        val unsigned = "${base64Url(header.encode().toByteArray())}.${base64Url(claims.encode().toByteArray())}"
++        val signature = Signature.getInstance("SHA256withRSA").apply {
++            initSign(keys.private)
++            update(unsigned.toByteArray())
++        }.sign()
++        return "$unsigned.${base64Url(signature)}"
++    }
++
++    suspend fun close() {
++        server.close().coAwait()
++    }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..06b9174
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,319 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++# Hidden tests of this change, one per module.
++NEW_TEST_FILES="bundles/sirix-core/src/test/java/io/sirix/access/ForkResourceC0dbcceTest.java
++bundles/sirix-core/src/test/java/io/sirix/index/aggregate/ForkResourceAggregatesC0dbcceTest.java
++bundles/sirix-query/src/test/java/io/sirix/query/ForkResourceQueryC0dbcceTest.java
++bundles/sirix-mcp/src/test/java/io/sirix/mcp/ForkResourceMcpC0dbcceTest.java
++bundles/sirix-rest-api/src/test/kotlin/io/sirix/rest/ForkResourceRestC0dbcceTest.kt"
++NEW_CORE_CLASS="io.sirix.access.ForkResourceC0dbcceTest"
++NEW_AGGREGATE_CLASS="io.sirix.index.aggregate.ForkResourceAggregatesC0dbcceTest"
++NEW_QUERY_CLASS="io.sirix.query.ForkResourceQueryC0dbcceTest"
++NEW_MCP_CLASS="io.sirix.mcp.ForkResourceMcpC0dbcceTest"
++NEW_REST_CLASS="io.sirix.rest.ForkResourceRestC0dbcceTest"
++# The REST API's own test task needs Keycloak in Docker; its "offline" task runs the tests that need neither.
++# Only the new run builds the REST API: compiling it would push the baseline past the runner's time limit.
++REPORT_DIRS="bundles/sirix-core/build/test-results/test bundles/sirix-query/build/test-results/test
++bundles/sirix-mcp/build/test-results/test"
++REST_REPORT_DIR="bundles/sirix-rest-api/build/test-results/offlineTest"
++
++# The baseline: the packages the change reaches, plus every work-budget suite docs/VERIFICATION.md lists.
++BASE_CORE_SELECTION=(--tests "io.sirix.access.*" --tests "io.sirix.io.*" --tests "io.sirix.cache.*"
++  --tests "io.sirix.index.aggregate.*" --tests "io.sirix.diff.*" --tests "io.sirix.budget.*")
++BASE_QUERY_SELECTION=(--tests "io.sirix.query.function.jn.*" --tests "io.sirix.query.function.xml.*"
++  --tests "io.sirix.query.json.*")
++BASE_MCP_SELECTION=(--tests "io.sirix.mcp.McpContractTest" --tests "io.sirix.mcp.McpServerE2ETest"
++  --tests "io.sirix.mcp.McpStdioContractTest" --tests "io.sirix.mcp.ToolHandlersIntegrationTest")
++
++# A selection that stops matching still exits zero, so check counts and named roots, not the status.
++MIN_CASES_BASE=1000
++NEW_REQUIRED_ROOTS="ForkResourceC0dbcceTest,ForkResourceAggregatesC0dbcceTest,ForkResourceQueryC0dbcceTest,ForkResourceMcpC0dbcceTest,ForkResourceRestC0dbcceTest"
++BASE_REQUIRED_ROOTS="io.sirix.access.,io.sirix.io.,io.sirix.cache.,io.sirix.index.aggregate.,io.sirix.diff.,io.sirix.budget.,io.sirix.query.function.jn.,io.sirix.query.json.,io.sirix.mcp."
++
++usage() {
++  echo "usage: test.sh --output_path <junitxml> {base|new}" >&2
++  exit 2
++}
++
++OUTPUT_PATH=""
++MODE=""
++MODE_COUNT=0
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path | --output-path)
++      [ $# -ge 2 ] || usage
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    --output_path=* | --output-path=*)
++      OUTPUT_PATH="${1#*=}"
++      shift
++      ;;
++    base | new)
++      MODE="$1"
++      MODE_COUNT=$((MODE_COUNT + 1))
++      shift
++      ;;
++    *)
++      usage
++      ;;
++  esac
++done
++[ -n "$OUTPUT_PATH" ] || usage
++[ "$MODE_COUNT" -eq 1 ] || usage
++
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$REPO_ROOT"
++
++export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
++
++escape_xml() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++LOG="$(mktemp)"
++STASHED=""
++
++restore_stashed() {
++  if [ -n "$STASHED" ]; then
++    for source in $NEW_TEST_FILES; do
++      [ -f "$source.stashed" ] && mv "$source.stashed" "$source"
++    done
++    STASHED=""
++  fi
++}
++trap restore_stashed EXIT
++
++[ "$MODE" = "new" ] && REPORT_DIRS="$REPORT_DIRS $REST_REPORT_DIR"
++rm -rf $REPORT_DIRS $REST_REPORT_DIR
++
++GRADLE=(./gradlew --no-daemon --offline --continue -q -PexcludeHeavyTests=true)
++
++if [ "$MODE" = "new" ]; then
++  "${GRADLE[@]}" :sirix-core:test --tests "$NEW_CORE_CLASS" --tests "$NEW_AGGREGATE_CLASS" \
++    :sirix-query:test --tests "$NEW_QUERY_CLASS" :sirix-mcp:test --tests "$NEW_MCP_CLASS" \
++    :sirix-rest-api:offlineTest --tests "$NEW_REST_CLASS" >>"$LOG" 2>&1 </dev/null
++  GRADLE_STATUS=$?
++else
++  # The hidden sources name an API the baseline lacks and are compiled before anything is selected,
++  # so set them aside for the baseline run.
++  for source in $NEW_TEST_FILES; do
++    if [ -f "$source" ]; then
++      mv "$source" "$source.stashed"
++      STASHED="yes"
++    fi
++  done
++  # The cross-process ownership suite, the use-after-free stress test, the tree-diff algorithms and the JSON
++  # identity-epoch suites do not reach what a fork changes and are much of the baseline's time, so they are
++  # left out to keep the baseline well inside the runner's time limit. The other node-transaction and page
++  # internals (io.sirix.access.trx) stay: a fork may change commit paths, storage-engine readers and writers
++  # and the in-memory storage.
++  # LoadIntegrationTest fails at the base commit already (XPTY0004 on its typed sequence). Only the main
++  # test task is filtered: sirix-core's isolated test tasks, which it depends on, select their own classes.
++  EXCLUDE_INIT="$(mktemp --suffix=.gradle)"
++  printf '%s\n' 'allprojects {' '  tasks.withType(Test).matching { it.name == "test" }.configureEach {' '    filter {' \
++\
++    '      excludeTestsMatching "io.sirix.access.trx.node.json.JsonIdentity*"'     '      excludeTestsMatching "io.sirix.access.trx.node.json.JsonStructuralEpochRegressionTest"'     '      excludeTestsMatching "io.sirix.access.trx.node.json.JsonAnonymousArrayPathMutationTest"'     '      excludeTestsMatching "io.sirix.access.DatabaseOwnershipTest"' \
++    '      excludeTestsMatching "io.sirix.access.MixedReadWriteUafStressTest"' \
++    '      excludeTestsMatching "io.sirix.diff.algorithm.*"' \
++    '      excludeTestsMatching "io.sirix.query.function.jn.io.LoadIntegrationTest"' \
++    '    }' '  }' '}' \
++    >"$EXCLUDE_INIT"
++  "${GRADLE[@]}" -I "$EXCLUDE_INIT" :sirix-core:test "${BASE_CORE_SELECTION[@]}" \
++    :sirix-query:test "${BASE_QUERY_SELECTION[@]}" :sirix-mcp:test "${BASE_MCP_SELECTION[@]}" >>"$LOG" 2>&1 </dev/null
++  GRADLE_STATUS=$?
++  rm -f "$EXCLUDE_INIT"
++  restore_stashed
++fi
++cat "$LOG"
++# The end of the build output, attached to the failures this script reports for a run that broke off.
++TAIL_TEXT="$(tail -c 3000 "$LOG" | escape_xml)"
++# Tasks that failed for another reason than failing tests: a build, test collection or test worker failure.
++BROKEN_TASKS="$(python3 - "$LOG" <<'PY'
++import re
++import sys
++
++with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
++    text = log.read()
++broken = set()
++for match in re.finditer(r"Execution failed for task '([^']+)'\.\s*\n>\s*([^\n]*)", text):
++    if not match.group(2).startswith("There were failing tests"):
++        broken.add(match.group(1))
++print(" ".join(sorted(broken)))
++PY
++)"
++# A module whose test task wrote no report did not build or collect its tests.
++for reports in $REPORT_DIRS; do
++  module="${reports#bundles/}"
++  compgen -G "$reports/TEST-*.xml" >/dev/null || BROKEN_TASKS="$BROKEN_TASKS :${module%%/*}:${reports##*/}"
++done
++read -r -a BROKEN_LIST <<<"$BROKEN_TASKS"
++BROKEN_TASKS="${BROKEN_LIST[*]}"
++
++# Merge every report the run produced.
++{
++  echo '<?xml version="1.0" encoding="UTF-8"?>'
++  echo '<testsuites>'
++  for reports in $REPORT_DIRS; do
++    for report in "$reports"/TEST-*.xml; do
++      [ -f "$report" ] || continue
++      sed -e '/^<?xml/d' "$report"
++    done
++  done
++} >"$OUTPUT_PATH.tmp"
++
++# Some parameterized tests show object identities (FileChannelStorage@286cd3ad) in their display names,
++# which change on every run. Drop the identity hash so the same case has the same name in every run;
++# cases that then share a name are numbered in execution order, which JUnit keeps stable.
++python3 - "$OUTPUT_PATH.tmp" <<'PY'
++import re
++import sys
++
++path = sys.argv[1]
++with open(path, encoding="utf-8") as report:
++    text = report.read()
++identity = re.compile(r"@[0-9a-f]{4,}")
++name_attribute = re.compile(r'\bname="([^"]*)"')
++class_attribute = re.compile(r'\bclassname="([^"]*)"')
++seen = {}
++
++
++def stable(match):
++    tag = match.group(0)
++    name = name_attribute.search(tag)
++    if name is None or identity.search(name.group(1)) is None:
++        return tag
++    classname = class_attribute.search(tag)
++    base = identity.sub("", name.group(1))
++    key = (classname.group(1) if classname else "", base)
++    seen[key] = seen.get(key, 0) + 1
++    replacement = base if seen[key] == 1 else "%s #%d" % (base, seen[key])
++    return tag[:name.start(1)] + replacement + tag[name.end(1):]
++
++
++with open(path, "w", encoding="utf-8") as report:
++    report.write(re.sub(r"<testcase\b[^>]*>", stable, text))
++PY
++
++# A hidden class without a report did not compile or did not run: fail each of its test methods so the
++# run reports what was not verified instead of reading as an empty pass.
++if [ "$MODE" = "new" ]; then
++  for source in $NEW_TEST_FILES; do
++    [ -f "$source" ] || continue
++    simple="$(basename "$source")"
++    simple="${simple%.*}"
++    package="$(sed -n 's/^package \([^;]*\);*$/\1/p' "$source" | head -1)"
++    fqn="$package.$simple"
++    compgen -G "$(dirname "$source" | sed 's#src/test/.*##')build/test-results/*/TEST-$fqn.xml" >/dev/null && continue
++    names="$(grep -A2 -E '^\s*@(Test|ParameterizedTest)' "$source" | grep -oE '(void|fun) [A-Za-z0-9_]+\(' \
++      | sed -e 's/^void //' -e 's/^fun //' -e 's/($//')"
++    count="$(printf '%s\n' "$names" | grep -c .)"
++    {
++      echo "<testsuite name=\"$fqn\" tests=\"$count\" failures=\"$count\" errors=\"0\" skipped=\"0\">"
++      while IFS= read -r name; do
++        [ -n "$name" ] || continue
++        echo "<testcase name=\"$name\" classname=\"$fqn\"><failure message=\"$simple did not compile or run\">$TAIL_TEXT</failure></testcase>"
++      done <<<"$names"
++      echo '</testsuite>'
++    } >>"$OUTPUT_PATH.tmp"
++  done
++fi
++echo '</testsuites>' >>"$OUTPUT_PATH.tmp"
++
++# Report each hidden test method once, under its method name, whether it ran (its parameterized cases
++# are named "<method>(<types>) [<index>] ...") or did not compile (the entries above), so every run names
++# the same cases. A method fails if any of its cases failed.
++python3 - "$OUTPUT_PATH.tmp" "$NEW_CORE_CLASS" "$NEW_AGGREGATE_CLASS" "$NEW_QUERY_CLASS" "$NEW_MCP_CLASS" \
++  "$NEW_REST_CLASS" <<'PY'
++import sys
++import xml.etree.ElementTree as ET
++
++path = sys.argv[1]
++hidden = set(sys.argv[2:])
++tree = ET.parse(path)
++for suite in tree.getroot().iter("testsuite"):
++    if suite.get("name") not in hidden:
++        continue
++    methods = {}
++    for case in suite.findall("testcase"):
++        methods.setdefault(case.get("name", "").split("(", 1)[0].strip(), []).append(case)
++        suite.remove(case)
++    failed = skipped = 0
++    for method, cases in methods.items():
++        seconds = sum(float(case.get("time") or 0) for case in cases)
++        merged = ET.SubElement(suite, "testcase",
++                               {"name": method, "classname": suite.get("name"), "time": "%.3f" % seconds})
++        problems = [(case, child) for case in cases for child in case if child.tag in ("failure", "error")]
++        if problems:
++            failed += 1
++            failing = "; ".join(case.get("name", "") for case, _ in problems)
++            failure = ET.SubElement(merged, "failure",
++                                    {"message": "%d of %d case(s) failed: %s" % (len(problems), len(cases), failing)})
++            # Every failing case keeps its name and message; only each stack trace is bounded.
++            failure.text = "\n\n".join("%s: %s\n%s" % (case.get("name"), child.get("message") or "",
++                                                       (child.text or "")[:4000])
++                                       for case, child in problems)
++        elif all(any(child.tag == "skipped" for child in case) for case in cases):
++            skipped += 1
++            ET.SubElement(merged, "skipped")
++    suite.set("tests", str(len(methods)))
++    suite.set("failures", str(failed))
++    suite.set("errors", "0")
++    suite.set("skipped", str(skipped))
++tree.write(path, encoding="utf-8", xml_declaration=True)
++PY
++mv "$OUTPUT_PATH.tmp" "$OUTPUT_PATH"
++rm -f "$LOG"
++
++append_harness_failure() {
++  local name="$1" message="$2" details="${3:-}"
++  sed -i -e '$ d' "$OUTPUT_PATH"
++  {
++    echo '<testsuite name="test_runner" tests="1" failures="1" errors="0" skipped="0">'
++    echo "<testcase name=\"$name\" classname=\"test_runner\"><failure message=\"$(printf '%s' "$message" | escape_xml)\">$details</failure></testcase>"
++    echo '</testsuite>'
++    echo '</testsuites>'
++  } >>"$OUTPUT_PATH"
++}
++
++if [ "$MODE" = "new" ]; then
++  FLOOR=0
++  ROOTS="$NEW_REQUIRED_ROOTS"
++else
++  FLOOR="$MIN_CASES_BASE"
++  ROOTS="$BASE_REQUIRED_ROOTS"
++  # A failing baseline test already reports itself. A nonzero status without one, or a task that broke off
++  # for another reason, means the build, test collection or a test worker failed; report it as well, even
++  # if some reports or test failures were written before it did.
++  if [ "$GRADLE_STATUS" -ne 0 ] && { [ -n "$BROKEN_TASKS" ] || ! grep -q '<failure\|<error' "$OUTPUT_PATH"; }; then
++    append_harness_failure "baseline_completed" \
++      "the baseline run ended with status $GRADLE_STATUS${BROKEN_TASKS:+, broken off in $BROKEN_TASKS}" "$TAIL_TEXT"
++    exit 1
++  fi
++fi
++COLLECTED="$(grep -c '<testcase' "$OUTPUT_PATH" || true)"
++if [ "$MODE" = "base" ] && [ "$COLLECTED" -lt "$FLOOR" ]; then
++  append_harness_failure "collected_every_case" "$MODE collected $COLLECTED case(s), fewer than $FLOOR"
++  exit 1
++fi
++MISSING=""
++IFS=',' read -r -a ROOT_LIST <<<"$ROOTS"
++for root in "${ROOT_LIST[@]}"; do
++  grep -q "$root" "$OUTPUT_PATH" || MISSING="$MISSING $root"
++done
++if [ -n "$MISSING" ]; then
++  append_harness_failure "reached_every_required_root" "$MODE has nothing from:$MISSING"
++  exit 1
++fi
++
++if grep -q '<failure\|<error' "$OUTPUT_PATH"; then
++  exit 1
++fi
++exit 0

@@ -1,0 +1,2905 @@
+diff --git a/docs/maintainers/architecture/debugger.md b/docs/maintainers/architecture/debugger.md
+index 73d1c175..ef7d7c06 100644
+--- a/docs/maintainers/architecture/debugger.md
++++ b/docs/maintainers/architecture/debugger.md
+@@ -15,6 +15,15 @@ program counters, and visible bindings in `bytecode.Program.Metadata`. The
+ shared source and bytecode packages own those records; debugger code consumes
+ them rather than reconstructing compiler semantics.
+ 
++Debug compilation also keeps every `VAR` outside a loop in a cell, and a function
++reading such a `VAR` captures that cell rather than its value. Ordinary compilation
++does this only for a `VAR` that some function assigns. Code swapped in while paused
++may assign any `VAR` it can see, and only the cell makes that visible to frames
++already running. `LET` bindings stay in registers: they never change after their
++declaration, and a `VAR` of a loop stays in one because no function can see it.
++`DebugBinding.Cell` still reports only what the query itself shares through a
++cell, so the VM recognizes a cell by the value in the register, not by that flag.
++
+ `Plan.NewDebugSession` requires a program containing debug points. Programs
+ loaded or compiled without debug information cannot create a debug session.
+ 
+@@ -43,7 +52,7 @@ stays in `pkg/debugger`.
+ 
+ ## Internal session composition
+ 
+-The public `Session` composes three private concrete components in
++The public `Session` composes four private concrete components in
+ `pkg/debugger`:
+ 
+ * `sessionLifecycle` owns retained execution, embedding services, command and
+@@ -55,6 +64,9 @@ The public `Session` composes three private concrete components in
+ * `inspector` borrows execution and value access and owns frames, locals,
+   expression evaluation, bounded presentation, and expandable references.
+   All inspection and reference invalidation run under the lifecycle command lock.
++* `functionReplacements` owns the replacements applied so far and the program,
++  debug points, and per-instruction sources they produced. See
++  [function replacement](#function-replacement).
+ 
+ `Session` retains source-event projection and coordinates transitions between
+ these owners. Run preparation succeeds before it invalidates inspection
+@@ -142,6 +154,62 @@ the VM referenced a PC map built at resume, and hit IDs were reconstructed from
+ the latest mutable maps. These dependencies are replaced together; merely
+ unlocking commands would not safely publish live changes or preserve hit IDs.
+ 
++### Function replacement
++
++`ReplaceFunction(ctx, name, source)` swaps the code of a query function at a stop
++the session can resume from. It takes the command lock, and it fails at once with
++a `StateError` when a command is running rather than waiting for the next stop.
++A runtime-error stop does not qualify: the next resume ends the run. Every failure
++leaves the session as it was.
++
++The new program is built by compiling, never by patching bytecode.
++`compiler.CompileReplacements` compiles the launched source again, which yields
++the running program and the scopes, captures, and bindings a program does not
++retain, so a plan loaded from an artifact needs no extra metadata. It then applies
++each earlier replacement and the new one on top of that compilation. Because the
++constant pool, host and parameter tables, catch table, aggregate plans, and
++metadata simply grow, anything a function body can hold works, and everything
++already compiled keeps its position. The VM refuses a program that does not
++extend the running one, which covers an artifact built by a different compiler.
++Starting each attempt from the launched source is also what makes a failure
++harmless: nothing survives from the discarded compilation.
++
++Name resolution starts at the function of the current stop. Each replacement gets
++a function ID of its own and keeps the old declaration in the table, so frames
++that are running it stay valid. Debug points of the new code carry the new ID, and
++`bytecode.Program.Segments` maps its PCs to the source of the replacement, which
++debugger locations and VM diagnostics consult. Diagnostics drop call-stack spans
++of another source, since a diagnostic renders against one source; the stack note
++still names those calls. Each replacement reports its own source name,
++`<launched source>#<function>`. Breakpoints keep binding against the launched
++source and its original index, so they cannot reach new code, and those in an old
++declaration stop only the calls already running it.
++
++Calls compiled earlier cannot be recompiled, so three rules bridge old and new:
++
++* `vm.DebugProgramExtender` rebuilds the execution plan and points old call
++  descriptors at the replacement. Frames, registers, and cells stay as they are.
++* A replacement keeps the argument count of the declaration it replaces. It
++  reserves the slots of the old captures and ignores them, and calls compiled into
++  new code fill them with `NONE`.
++* A replacement binds its captures in a prologue of `OpLoadOuter` instructions,
++  which read a register of the nearest running call of the declaring function.
++  Functions are not values, so that call is always the right one. A `VAR` arrives
++  as its cell, and a `LET` as its value. Only session-private programs contain
++  this opcode.
++
++Captures of existing functions stay as compiled. New code that calls one binds
++what it needs, as capture analysis would have propagated it. A replacement that
++uses a variable some call could reach before its declaration would read an unset
++register; the compiler rejects that as it rejects such a call in the source,
++unless the run has already passed the declaration at the top level.
++
++The VM validates and warms up the new program on a candidate before adopting it,
++so unknown host functions and missing parameters fail the replacement. Program,
++plan, and caches are private to the session; the plan's program is never touched.
++Locals of the current stop stay the same: parameters the new code brings in join
++them at the next stop.
++
+ ## Values and expression evaluation
+ 
+ Runtime values may opt into debugger inspection through runtime-owned contracts.
+diff --git a/embedding_public_test.go b/embedding_public_test.go
+index 81b30da6..16be006c 100644
+--- a/embedding_public_test.go
++++ b/embedding_public_test.go
+@@ -6,10 +6,13 @@ import (
+ 	"io/fs"
+ 	"reflect"
+ 	"strings"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/MontFerret/ferret/v2"
+ 	"github.com/MontFerret/ferret/v2/pkg/diagnostics"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
+ )
+ 
+ func TestPublicEngineRunPreservesOptionsOutputAndCleanup(t *testing.T) {
+@@ -269,4 +272,232 @@ func TestPublicDebugSession(t *testing.T) {
+ 		event.Output == nil || string(event.Output.Data) != "42" {
+ 		t.Fatalf("unexpected completion: %+v", event)
+ 	}
++
++	checkPublicDebugSessionReplaceFunction(t)
++}
++
++// checkPublicDebugSessionReplaceFunction checks that calls starting after a
++// replacement run the new code with what its declaration can reach, on fresh and
++// on loaded debug plans, that a running call finishes on the old code, that other
++// sessions keep the old code, and what is refused.
++func checkPublicDebugSessionReplaceFunction(t *testing.T) {
++	t.Helper()
++
++	var notes []string
++	var hookOnce sync.Once
++	hookEntered, hookRelease := make(chan struct{}), make(chan struct{})
++	eng, err := ferret.New(ferret.WithFunctionsRegistrar(func(ns runtime.Namespace) {
++		ns.Function().A1().Add("NOTE", func(_ context.Context, value runtime.Value) (runtime.Value, error) {
++			notes = append(notes, value.String())
++
++			return value, nil
++		})
++		ns.Namespace("API").Function().A1().Add("HELPER", func(_ context.Context, value runtime.Value) (runtime.Value, error) {
++			notes = append(notes, "helper "+value.String())
++
++			return value, nil
++		})
++	}), ferret.WithBeforeRunHook(func(ctx context.Context) (context.Context, error) {
++		// The first run waits until the test lets it go, so a replacement can be
++		// requested while Start is still running.
++		first := false
++		hookOnce.Do(func() { first = true })
++		if first {
++			close(hookEntered)
++			<-hookRelease
++		}
++
++		return ctx, nil
++	}))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	t.Cleanup(func() { _ = eng.Close() })
++
++	compile := func(query string, load bool) *ferret.Plan {
++		t.Helper()
++
++		plan, err := eng.CompileDebug(t.Context(), ferret.NewSource("replace.fql", query))
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		if load {
++			data, err := plan.Marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if err := plan.Close(); err != nil {
++				t.Fatal(err)
++			}
++
++			if plan, err = eng.Load(data); err != nil {
++				t.Fatal(err)
++			}
++		}
++
++		t.Cleanup(func() { _ = plan.Close() })
++
++		return plan
++	}
++
++	open := func(plan *ferret.Plan) *ferret.DebugSession {
++		t.Helper()
++
++		session, err := plan.NewDebugSession(t.Context())
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		t.Cleanup(func() { _ = session.Close() })
++
++		if _, err := session.Start(t.Context()); err != nil {
++			t.Fatal(err)
++		}
++
++		return session
++	}
++
++	finish := func(name string, session *ferret.DebugSession, want string) {
++		t.Helper()
++
++		event, err := session.Continue(t.Context())
++		if err != nil {
++			t.Fatalf("%s: %v", name, err)
++		}
++
++		if event == nil || event.Reason != ferret.DebugReasonCompleted || event.Output == nil || string(event.Output.Data) != want {
++			t.Fatalf("%s: unexpected completion: %+v", name, event)
++		}
++	}
++
++	const plain = "FUNC f(x) {\n  RETURN x\n}\nLET a = f(1)\nRETURN a"
++
++	// A replacement requested while Start runs fails at once instead of waiting
++	// for the entry stop.
++	starting, err := compile(plain, false).NewDebugSession(t.Context())
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	t.Cleanup(func() { _ = starting.Close() })
++
++	started := make(chan error, 1)
++	go func() {
++		_, err := starting.Start(t.Context())
++		started <- err
++	}()
++
++	<-hookEntered
++	replaced := make(chan error, 1)
++	go func() { replaced <- starting.ReplaceFunction(t.Context(), "f", "FUNC f(x) => x * 10") }()
++
++	select {
++	case err := <-replaced:
++		if err == nil {
++			t.Fatal("ReplaceFunction accepted a session that was starting")
++		}
++	case <-time.After(5 * time.Second):
++		close(hookRelease)
++		<-started
++		t.Fatal("ReplaceFunction waited for Start")
++	}
++
++	close(hookRelease)
++	if err := <-started; err != nil {
++		t.Fatal(err)
++	}
++
++	finish("starting", starting, "1")
++
++	for _, row := range []struct{ name, query, source, want, notes string }{
++		{"renamed parameter", plain, "FUNC f(other) => other + 1", "2", ""},
++		{"host function", plain, "FUNC f(x) => NOTE(x)", "1", "1"},
++		{
++			"unread variable", "LET base = 10\nFUNC f(x) {\n  RETURN x\n}\nLET a = f(1)\nRETURN a",
++			"FUNC f(x) => x + base", "11", "",
++		},
++		{
++			"assigned variable", "VAR n = 0\nFUNC f() {\n  RETURN 1\n}\nLET a = f()\nRETURN [a, n]",
++			"FUNC f() {\n  n = 5\n  RETURN 2\n}", "[2,5]", "",
++		},
++		{
++			"grouped aggregate", plain,
++			"FUNC f(x) {\n  RETURN FOR i IN [1, 2]\n    LET y = i * 2\n    COLLECT g = i > x AGGREGATE s = SUM(y)\n    RETURN [g, s]\n}",
++			"[[false,2],[true,4]]", "",
++		},
++	} {
++		for _, load := range []bool{false, true} {
++			notes = nil
++			session := open(compile(row.query, load))
++
++			if err := session.ReplaceFunction(t.Context(), "f", row.source); err != nil {
++				t.Fatalf("%s: %v", row.name, err)
++			}
++
++			finish(row.name, session, row.want)
++
++			if got := strings.Join(notes, ","); got != row.notes {
++				t.Fatalf("%s: unexpected notes %q", row.name, got)
++			}
++		}
++	}
++
++	twice := compile("FUNC f(x) {\n  LET y = x + 1\n  RETURN y\n}\nLET a = f(1)\nLET b = f(2)\nRETURN [a, b]", false)
++	running := open(twice)
++
++	if _, err := running.SetBreakpoint(t.Context(), ferret.DebugSourceLocation{
++		SourceName: "replace.fql",
++		Position:   ferret.Position{Line: 3},
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	if event, err := running.Continue(t.Context()); err != nil || event == nil || event.Reason != ferret.DebugReasonBreakpoint {
++		t.Fatalf("unexpected stop in the running call: %+v, %v", event, err)
++	}
++
++	if err := running.ReplaceFunction(t.Context(), "f", "FUNC f(x) => x * 10"); err != nil {
++		t.Fatal(err)
++	}
++
++	finish("other session", open(twice), "[2,3]")
++	finish("running call", running, "[2,20]")
++
++	refused := open(compile(plain, false))
++
++	for _, row := range []struct{ name, source string }{
++		{"f", "FUNC f(x) {"},
++		{"f", "FUNC g(x) => x"},
++		{"f", "FUNC f(x, y) => x"},
++		{"f", "FUNC f(x) => nosuch"},
++		{"f", "FUNC f(x) => NOSUCH(x)"},
++		{"g", "FUNC g(x) => x"},
++	} {
++		if err := refused.ReplaceFunction(t.Context(), row.name, row.source); err == nil {
++			t.Fatalf("%s accepted: %q", row.name, row.source)
++		}
++	}
++
++	finish("refused", refused, "1")
++
++	// A call of f here reaches the host function behind the alias, not the
++	// query function, so there is no query function f to replace.
++	notes = nil
++	aliased := open(compile("USE API::HELPER AS f\nFUNC f(x) => x\nLET a = f(2)\nRETURN a", false))
++	if err := aliased.ReplaceFunction(t.Context(), "f", "FUNC f(x) => 99"); err == nil {
++		t.Fatal("ReplaceFunction replaced a function a call cannot reach")
++	}
++
++	finish("aliased", aliased, "2")
++
++	if got := strings.Join(notes, ","); got != "helper 2" {
++		t.Fatalf("aliased: unexpected notes %q", got)
++	}
++
++	if err := refused.ReplaceFunction(t.Context(), "f", "FUNC f(x) => x"); err == nil {
++		t.Fatal("ReplaceFunction accepted a finished session")
++	}
+ }
+diff --git a/pkg/asm/disassembler.go b/pkg/asm/disassembler.go
+index d184fadc..ebb9fea9 100644
+--- a/pkg/asm/disassembler.go
++++ b/pkg/asm/disassembler.go
+@@ -271,6 +271,9 @@ func disasmLine(ip int, instr bytecode.Instruction, p *bytecode.Program, labels
+ 	case bytecode.OpConcat, bytecode.OpAggregateReduce:
+ 		out = fmt.Sprintf("%d: %s %s %s %s", ip, opcode, formatOperand(ops[0]), formatOperand(ops[1]), formatArgument(ops[2]))
+ 
++	case bytecode.OpLoadOuter:
++		out = fmt.Sprintf("%d: %s %s %s %s", ip, opcode, formatOperand(ops[0]), formatArgument(ops[1]), formatOperand(ops[2]))
++
+ 	case bytecode.OpAddConst:
+ 		if ops[2].IsConstant() {
+ 			cIdx := ops[2].Constant()
+diff --git a/pkg/bytecode/opcode.go b/pkg/bytecode/opcode.go
+index 2e35f347..1c8bc7df 100644
+--- a/pkg/bytecode/opcode.go
++++ b/pkg/bytecode/opcode.go
+@@ -208,10 +208,15 @@ const (
+ 
+ 	// Clause Reduction Operations
+ 	OpAggregateReduce // Reduces a collected list using an immediate AggregateKind
++
++	// Replaced Function Operations
++	OpLoadOuter // Copies register C of the nearest running call of function B-1 to register A
+ )
+ 
+ func (op Opcode) String() string {
+ 	switch op {
++	case OpLoadOuter:
++		return "LOADOUTER"
+ 	case OpAggregateReduce:
+ 		return "AGGREDUCE"
+ 	// Control Flow
+diff --git a/pkg/bytecode/opcode_meta.go b/pkg/bytecode/opcode_meta.go
+index 181d7f8f..1d241b9f 100644
+--- a/pkg/bytecode/opcode_meta.go
++++ b/pkg/bytecode/opcode_meta.go
+@@ -121,7 +121,7 @@ func opcodeClass(op Opcode) OpcodeClass {
+ 		OpJumpIfMissingProperty, OpJumpIfMissingPropertyConst:
+ 		return OpcodeClassControl
+ 	case OpMove, OpMoveTracked,
+-		OpLoadNone, OpLoadBool, OpLoadZero, OpLoadConst, OpLoadParam, OpMakeCell, OpLoadCell, OpLoadArray, OpLoadObject, OpLoadRange, OpLoadAggregateKey:
++		OpLoadNone, OpLoadBool, OpLoadZero, OpLoadConst, OpLoadParam, OpMakeCell, OpLoadCell, OpLoadOuter, OpLoadArray, OpLoadObject, OpLoadRange, OpLoadAggregateKey:
+ 		return OpcodeClassLoad
+ 	case OpLoadIndex, OpLoadIndexOptional, OpLoadKey, OpLoadKeyOptional,
+ 		OpLoadProperty, OpLoadPropertyOptional, OpLoadIndexConst, OpLoadIndexOptionalConst,
+diff --git a/pkg/bytecode/program.go b/pkg/bytecode/program.go
+index 56b0be14..950b3705 100644
+--- a/pkg/bytecode/program.go
++++ b/pkg/bytecode/program.go
+@@ -35,6 +35,9 @@ type (
+ 	}
+ 
+ 	// DebugBinding records one source-visible binding at a logical debug point.
++	// Cell marks a binding the query shares with functions through a cell. Debug
++	// builds keep other VARs in cells too, so a reader that wants the value must
++	// look at what the register holds rather than at this flag.
+ 	DebugBinding struct {
+ 		Name     string  `json:"name"`
+ 		Register Operand `json:"register"`
+@@ -53,12 +56,22 @@ type (
+ 		Kind       DebugPointKind `json:"kind,omitempty"`
+ 	}
+ 
++	// SourceSegment names the source of the instructions from StartPC up to the
++	// next segment. Their spans and debug points address that source.
++	SourceSegment struct {
++		Source  source.Source
++		StartPC int
++	}
++
+ 	Program struct {
+ 		Functions  Functions
+ 		Bytecode   []Instruction
+ 		Constants  []runtime.Value
+ 		CatchTable []Catch
+ 		Params     []string
++		// Segments lists, in PC order, code that was added to the program of Source.
++		// Only a debug session's private program has any, and it is never serialized.
++		Segments   []SourceSegment
+ 		Metadata   Metadata
+ 		Source     source.Source
+ 		ISAVersion int
+@@ -75,6 +88,17 @@ const (
+ 	DebugPointSynthetic
+ )
+ 
++// SourceAt returns the source the instruction at pc was compiled from.
++func (p *Program) SourceAt(pc int) source.Source {
++	for i := len(p.Segments) - 1; i >= 0; i-- {
++		if pc >= p.Segments[i].StartPC {
++			return p.Segments[i].Source
++		}
++	}
++
++	return p.Source
++}
++
+ func (p *Program) MarshalJSON() ([]byte, error) {
+ 	if p == nil {
+ 		return []byte("null"), nil
+diff --git a/pkg/bytecode/validation.go b/pkg/bytecode/validation.go
+index 8250dc3e..5dc580c0 100644
+--- a/pkg/bytecode/validation.go
++++ b/pkg/bytecode/validation.go
+@@ -599,6 +599,18 @@ func validateInstructions(program *Program) error {
+ 			if err := validateConstantOperand(src2, constantsLen, pc, "src2"); err != nil {
+ 				return err
+ 			}
++		case OpLoadOuter:
++			if err := validateRegisterOperand(dst, registers, pc, "dst"); err != nil {
++				return err
++			}
++
++			if function := int(src1) - 1; function < int(NoFunction) || function >= len(program.Functions.UserDefined) {
++				return fmt.Errorf("%w: pc %d outer function id %d out of range", ErrInvalidInstruction, pc, function)
++			}
++
++			if err := validateRegisterOperand(src2, registers, pc, "src2"); err != nil {
++				return err
++			}
+ 		case OpAggregateReduce:
+ 			if err := validateRegisterOperand(dst, registers, pc, "dst"); err != nil {
+ 				return err
+diff --git a/pkg/compiler/debug_test.go b/pkg/compiler/debug_test.go
+index 8f762598..2bca0717 100644
+--- a/pkg/compiler/debug_test.go
++++ b/pkg/compiler/debug_test.go
+@@ -145,6 +145,69 @@ RETURN (
+ 	if !loopBindings["item"] || !loopBindings["base"] {
+ 		t.Fatalf("loop point missing visible bindings: %#v", loopBindings)
+ 	}
++
++	checkDebugVarCells(t)
++}
++
++// checkDebugVarCells checks that a debug build keeps a VAR in a cell only when a
++// query function declared after it can see it: only code replacing such a
++// function can assign the VAR after compilation, and every other VAR stays a
++// plain register.
++func checkDebugVarCells(t *testing.T) {
++	t.Helper()
++
++	cases := []struct {
++		name  string
++		query string
++		cells bool
++	}{
++		{"no functions", `
++VAR n = 0
++LET xs = (FOR i IN 1..3
++  n = n + i
++  RETURN 1)
++RETURN [n, LENGTH(xs)]`, false},
++		{"a function declared after the VAR", `
++VAR n = 0
++FUNC f() => 1
++n = n + f()
++RETURN n`, true},
++		{"functions declared before the VAR", `
++FUNC f(x) => x
++FUNC outer() {
++  FUNC inner() => 1
++  RETURN inner()
++}
++VAR n = 0
++n = n + f(outer())
++RETURN n`, false},
++		{"a function without nested functions", `
++FUNC g() {
++  VAR m = 0
++  m = m + 1
++  RETURN m
++}
++RETURN g()`, false},
++	}
++
++	for _, tc := range cases {
++		program, err := mustNewCompiler(t, WithDebugInfo()).Compile(t.Context(), source.New("cells.fql", tc.query))
++		if err != nil {
++			t.Fatalf("%s: %v", tc.name, err)
++		}
++
++		cells := false
++
++		for _, inst := range program.Bytecode {
++			if inst.Opcode == bytecode.OpMakeCell {
++				cells = true
++			}
++		}
++
++		if cells != tc.cells {
++			t.Errorf("%s: debug build makes cells = %v, want %v", tc.name, cells, tc.cells)
++		}
++	}
+ }
+ 
+ func TestDebugInfoHidesForwardingOnlyCaptures(t *testing.T) {
+diff --git a/pkg/compiler/internal/binding_compiler.go b/pkg/compiler/internal/binding_compiler.go
+index 8a911842..56d9a85d 100644
+--- a/pkg/compiler/internal/binding_compiler.go
++++ b/pkg/compiler/internal/binding_compiler.go
+@@ -93,9 +93,10 @@ func (c *BindingCompiler) CompileVariableDeclaration(ctx fql.IVariableDeclaratio
+ 	}
+ 
+ 	opts := core.BindingOptions{
+-		ID:      bindingIDFromRule(decl),
+-		Mutable: mutable,
+-		Storage: storage,
++		ID:           bindingIDFromRule(decl),
++		Mutable:      mutable,
++		Storage:      storage,
++		ImplicitCell: c.isImplicitCell(decl, storage),
+ 	}
+ 
+ 	if storage == core.BindingStorageCell {
+@@ -341,9 +342,10 @@ func (c *BindingCompiler) declareDestructuringLeaf(
+ ) (destructuringBindingTarget, bool) {
+ 	storage := c.declarationStorage(ctx, mutable)
+ 	opts := core.BindingOptions{
+-		ID:      bindingIDFromRule(ctx),
+-		Mutable: mutable,
+-		Storage: storage,
++		ID:           bindingIDFromRule(ctx),
++		Mutable:      mutable,
++		Storage:      storage,
++		ImplicitCell: c.isImplicitCell(ctx, storage),
+ 	}
+ 
+ 	dest, ok := c.declareBinding(name, core.TypeAny, opts)
+@@ -601,13 +603,49 @@ func (c *BindingCompiler) declarationStorage(decl antlr.ParserRuleContext, mutab
+ 		return core.BindingStorageValue
+ 	}
+ 
+-	if c.IsPromotedDeclaration(decl) {
++	// Debug builds keep every VAR a function can see in a cell: code swapped in
++	// while a query is paused may assign one that nothing assigned when it was
++	// compiled. Functions are not declared in loops, so VARs of a loop never
++	// qualify, and a VAR that no function can see stays a plain register.
++	if c.IsPromotedDeclaration(decl) || (c.ctx.Program.DebugInfo && c.ctx.Function.Loops.Depth() == 0 && c.functionsCanSee(decl)) {
+ 		return core.BindingStorageCell
+ 	}
+ 
+ 	return core.BindingStorageValue
+ }
+ 
++// functionsCanSee reports whether a query function that can see the VAR
++// declared by decl exists: one declared after it in the function being
++// compiled, directly or inside a function nested there. A function declared
++// earlier cannot use the VAR, and neither can code that replaces it, since that
++// code is compiled where the declaration it replaces is.
++func (c *BindingCompiler) functionsCanSee(decl antlr.ParserRuleContext) bool {
++	scope := c.ctx.Function.UDFScope
++	if scope == nil || c.ctx.Program.UDFs == nil || decl.GetStart() == nil {
++		return false
++	}
++
++	declared := decl.GetStart().GetStart()
++
++	for _, fn := range c.ctx.Program.UDFs.Functions {
++		if fn.Decl == nil || fn.Decl.GetStart() == nil || fn.Decl.GetStart().GetStart() < declared {
++			continue
++		}
++
++		for s := fn.Scope; s != nil; s = s.Parent {
++			if s == scope {
++				return true
++			}
++		}
++	}
++
++	return false
++}
++
++func (c *BindingCompiler) isImplicitCell(decl antlr.ParserRuleContext, storage core.BindingStorage) bool {
++	return storage == core.BindingStorageCell && !c.IsPromotedDeclaration(decl)
++}
++
+ func (c *BindingCompiler) declareBinding(
+ 	name string,
+ 	srcType core.ValueType,
+diff --git a/pkg/compiler/internal/call_resolver.go b/pkg/compiler/internal/call_resolver.go
+index 0ece33dc..262aa636 100644
+--- a/pkg/compiler/internal/call_resolver.go
++++ b/pkg/compiler/internal/call_resolver.go
+@@ -120,12 +120,8 @@ func (r *CallResolver) ResolveLocalFunctionName(ctx fql.IFunctionCallContext) (s
+ 		return "", false
+ 	}
+ 
+-	if len(r.session.Program.UseAliases) > 0 {
+-		if target, ok := r.session.Program.UseAliases[name]; ok && target != "" {
+-			if strings.Contains(target, runtime.NamespaceSeparator) {
+-				return "", false
+-			}
+-		}
++	if r.aliasedToHost(name) {
++		return "", false
+ 	}
+ 
+ 	return name, true
+@@ -200,6 +196,14 @@ func (r *CallResolver) ResolveUDFInScope(ctx fql.IFunctionCallContext, scope *co
+ 	return r.session.Program.UDFs.Resolve(name, scope)
+ }
+ 
++// aliasedToHost reports whether a USE alias sends bare calls of name to a
++// namespaced host function, ahead of any query function of that name.
++func (r *CallResolver) aliasedToHost(name string) bool {
++	target, ok := r.session.Program.UseAliases[name]
++
++	return ok && strings.Contains(target, runtime.NamespaceSeparator)
++}
++
+ func (r *CallResolver) applyNamespaceAlias(ns string) string {
+ 	if ns == "" || len(r.session.Program.UseAliases) == 0 {
+ 		return ns
+diff --git a/pkg/compiler/internal/capture_analyzer.go b/pkg/compiler/internal/capture_analyzer.go
+index 1647ee2c..51a18d87 100644
+--- a/pkg/compiler/internal/capture_analyzer.go
++++ b/pkg/compiler/internal/capture_analyzer.go
+@@ -12,6 +12,10 @@ type CaptureAnalyzer struct {
+ 	bindings *BindingCompiler
+ 	calls    *CallResolver
+ 	states   map[*core.UDFInfo]*udfCaptureState
++	// envs keeps, in debug builds, the bindings visible at each declaration so a
++	// replacement can be analyzed as if it stood there.
++	envs map[*core.UDFInfo]*udfCaptureEnv
++	body *fql.BodyContext
+ }
+ 
+ func NewCaptureAnalyzer(ctx *CompilationSession) *CaptureAnalyzer {
+@@ -35,6 +39,8 @@ func (c *CaptureAnalyzer) AnalyzeProgram(body *fql.BodyContext) {
+ 	env := &udfCaptureEnv{}
+ 	env.push()
+ 	c.states = make(map[*core.UDFInfo]*udfCaptureState, len(c.ctx.Program.UDFs.Functions))
++	c.envs = make(map[*core.UDFInfo]*udfCaptureEnv, len(c.ctx.Program.UDFs.Functions))
++	c.body = body
+ 
+ 	for _, stmt := range body.AllBodyStatement() {
+ 		if stmt == nil {
+@@ -53,9 +59,9 @@ func (c *CaptureAnalyzer) AnalyzeProgram(body *fql.BodyContext) {
+ 		}
+ 	}
+ 
+-	c.collectCallGraph()
+-	c.propagateCallCaptures()
+-	c.publishCaptures()
++	c.collectCallGraph(c.ctx.Program.UDFs.Functions)
++	c.propagateCallCaptures(c.ctx.Program.UDFs.Functions)
++	c.publishCaptures(c.ctx.Program.UDFs.Functions)
+ }
+ 
+ func (c *CaptureAnalyzer) analyzeFunction(fn *core.UDFInfo, env *udfCaptureEnv) {
+@@ -71,6 +77,10 @@ func (c *CaptureAnalyzer) analyzeFunction(fn *core.UDFInfo, env *udfCaptureEnv)
+ 	}
+ 	c.states[fn] = state
+ 
++	if c.ctx.Program.DebugInfo {
++		c.envs[fn] = env.clone()
++	}
++
+ 	env.push()
+ 	for _, param := range fn.Params {
+ 		binding := captureBindingInfo{ID: param.ID, Name: param.Name}
+@@ -392,7 +402,7 @@ func (c *CaptureAnalyzer) collectVariable(
+ 	addUDFCapture(state.captures, &state.order, core.UDFCapture{
+ 		ID:      binding.ID,
+ 		Name:    binding.Name,
+-		Storage: core.BindingStorageValue,
++		Storage: c.readStorage(binding),
+ 		Visible: true,
+ 	})
+ }
+@@ -429,7 +439,7 @@ func (c *CaptureAnalyzer) collectAssignment(
+ 		addUDFCapture(state.captures, &state.order, core.UDFCapture{
+ 			ID:      binding.ID,
+ 			Name:    binding.Name,
+-			Storage: core.BindingStorageValue,
++			Storage: c.readStorage(binding),
+ 			Visible: true,
+ 		})
+ 
+@@ -450,16 +460,17 @@ func (c *CaptureAnalyzer) collectAssignment(
+ 		ID:      binding.ID,
+ 		Name:    binding.Name,
+ 		Storage: storage,
++		Mutable: binding.Mutable,
+ 		Visible: true,
+ 	})
+ }
+ 
+-func (c *CaptureAnalyzer) collectCallGraph() {
++func (c *CaptureAnalyzer) collectCallGraph(functions []*core.UDFInfo) {
+ 	if c == nil || c.ctx == nil || c.ctx.Program.UDFs == nil || c.calls == nil {
+ 		return
+ 	}
+ 
+-	for _, fn := range c.ctx.Program.UDFs.Functions {
++	for _, fn := range functions {
+ 		state := c.states[fn]
+ 		if fn == nil || state == nil || fn.Decl == nil || fn.Decl.FunctionBody() == nil {
+ 			continue
+@@ -487,7 +498,7 @@ func (c *CaptureAnalyzer) collectCallGraph() {
+ 
+ // propagateCallCaptures computes the transitive closure of captures required at
+ // UDF call sites. Forwarded captures remain tied to their lexical binding ID.
+-func (c *CaptureAnalyzer) propagateCallCaptures() {
++func (c *CaptureAnalyzer) propagateCallCaptures(functions []*core.UDFInfo) {
+ 	if c == nil || c.ctx == nil || c.ctx.Program.UDFs == nil {
+ 		return
+ 	}
+@@ -495,13 +506,18 @@ func (c *CaptureAnalyzer) propagateCallCaptures() {
+ 	for {
+ 		changed := false
+ 
+-		for _, fn := range c.ctx.Program.UDFs.Functions {
++		for _, fn := range functions {
+ 			state := c.states[fn]
+ 			if state == nil {
+ 				continue
+ 			}
+ 
+ 			for _, callee := range state.callees {
++				// A replacement binds its own captures; callers pass it none.
++				if callee.Replaces != nil {
++					continue
++				}
++
+ 				calleeState := c.states[callee]
+ 				if calleeState == nil {
+ 					continue
+@@ -536,12 +552,12 @@ func (c *CaptureAnalyzer) propagateCallCaptures() {
+ 	}
+ }
+ 
+-func (c *CaptureAnalyzer) publishCaptures() {
++func (c *CaptureAnalyzer) publishCaptures(functions []*core.UDFInfo) {
+ 	if c == nil || c.ctx == nil || c.ctx.Program.UDFs == nil {
+ 		return
+ 	}
+ 
+-	for _, fn := range c.ctx.Program.UDFs.Functions {
++	for _, fn := range functions {
+ 		state := c.states[fn]
+ 		if fn == nil || state == nil {
+ 			continue
+@@ -550,3 +566,98 @@ func (c *CaptureAnalyzer) publishCaptures() {
+ 		fn.Captures = orderedUDFCaptures(state.captures, state.order)
+ 	}
+ }
++
++// readStorage selects how a capture that does not assign binding receives it.
++// Debug builds keep VARs in cells, so a capture sees later assignments.
++func (c *CaptureAnalyzer) readStorage(binding captureBindingInfo) core.BindingStorage {
++	if binding.Mutable && c.ctx.Program.DebugInfo {
++		return core.BindingStorageCell
++	}
++
++	return core.BindingStorageValue
++}
++
++// analyzeReplacement computes the captures of fn, and of the functions added with
++// it, as if fn stood where target is declared. Existing functions keep the
++// captures they were compiled with: their call sites and frames cannot change.
++func (c *CaptureAnalyzer) analyzeReplacement(fn, target *core.UDFInfo, added []*core.UDFInfo) {
++	c.analyzeFunction(fn, c.envs[target].clone())
++	c.collectCallGraph(added)
++	c.propagateCallCaptures(added)
++	c.publishCaptures(added)
++}
++
++// hasEarlyCall reports whether the body that declares a binding of fn has a call
++// ahead of the end of that declaration from which fn can be reached.
++func (c *CaptureAnalyzer) hasEarlyCall(fn *core.UDFInfo, id core.BindingID) bool {
++	binding, ok := c.states[fn].outer[id]
++	if !ok || binding.Decl == nil {
++		return false
++	}
++
++	var calls []*fql.FunctionCallContext
++
++	scope := c.ctx.Program.UDFs.GlobalScope
++	if owner := c.bindingOwner(fn, id); owner != nil {
++		scope = owner.BodyScope
++		findFunctionCallRefs(owner.Decl.FunctionBody(), &calls)
++	} else {
++		findFunctionCallRefs(c.body, &calls)
++	}
++
++	end := binding.Decl.GetStop().GetStop()
++
++	for _, call := range calls {
++		if call.GetStart().GetStart() > end {
++			continue
++		}
++
++		if callee, ok := c.calls.ResolveUDFInScope(call, scope); ok && c.reaches(callee, fn) {
++			return true
++		}
++	}
++
++	return false
++}
++
++// bindingOwner finds the function around fn that declares a binding; nil means
++// the top level.
++func (c *CaptureAnalyzer) bindingOwner(fn *core.UDFInfo, id core.BindingID) *core.UDFInfo {
++	for scope := fn.Scope; scope != nil && scope.Owner != nil; scope = scope.Parent {
++		if state := c.states[scope.Owner]; state != nil {
++			if _, ok := state.owned[id]; ok {
++				return scope.Owner
++			}
++		}
++	}
++
++	return nil
++}
++
++// reaches walks the code that is live now, following calls of replaced functions
++// to their replacements.
++func (c *CaptureAnalyzer) reaches(from, to *core.UDFInfo) bool {
++	seen := make(map[*core.UDFInfo]struct{})
++	pending := []*core.UDFInfo{from}
++
++	for len(pending) > 0 {
++		fn := pending[len(pending)-1].Current()
++		pending = pending[:len(pending)-1]
++
++		if fn == to {
++			return true
++		}
++
++		if _, ok := seen[fn]; ok {
++			continue
++		}
++
++		seen[fn] = struct{}{}
++
++		if state := c.states[fn]; state != nil {
++			pending = append(pending, state.callees...)
++		}
++	}
++
++	return false
++}
+diff --git a/pkg/compiler/internal/context.go b/pkg/compiler/internal/context.go
+index 13f9722b..d16b159a 100644
+--- a/pkg/compiler/internal/context.go
++++ b/pkg/compiler/internal/context.go
+@@ -128,6 +128,8 @@ func newCompilationSession(
+ 		aggregatePlanByHash: make(map[uint64][]int),
+ 	}
+ 
++	program.Emitter.OnInsert(program.shiftDebugPoints)
++
+ 	return &CompilationSession{
+ 		Program:  program,
+ 		Function: NewFunctionContext(program.Constants),
+@@ -168,6 +170,16 @@ func (c *ProgramContext) AggregatePlans() []bytecode.AggregatePlan {
+ 	return plans
+ }
+ 
++// shiftDebugPoints keeps debug points on their source points when an instruction
++// is inserted ahead of them.
++func (c *ProgramContext) shiftDebugPoints(pos int) {
++	for i := range c.DebugPoints {
++		if c.DebugPoints[i].PC >= pos {
++			c.DebugPoints[i].PC++
++		}
++	}
++}
++
+ func (c *ProgramContext) areAggregatePlansEqual(a, b *bytecode.AggregatePlan) bool {
+ 	if len(a.Keys) == 0 || len(b.Keys) == 0 {
+ 		return a == b
+diff --git a/pkg/compiler/internal/core/emitter.go b/pkg/compiler/internal/core/emitter.go
+index 888f1d40..f8ab6e01 100644
+--- a/pkg/compiler/internal/core/emitter.go
++++ b/pkg/compiler/internal/core/emitter.go
+@@ -8,6 +8,7 @@ import (
+ )
+ 
+ type Emitter struct {
++	onInsert          func(pos int)
+ 	labels            map[labelID]Label
+ 	patches           map[labelID][]labelRef
+ 	matchFailPatches  map[labelID][]int
+@@ -27,6 +28,12 @@ func NewEmitter() *Emitter {
+ 	}
+ }
+ 
++// OnInsert registers a callback for instructions inserted ahead of the end of the
++// stream, for positions kept outside the emitter.
++func (e *Emitter) OnInsert(fn func(pos int)) {
++	e.onInsert = fn
++}
++
+ func (e *Emitter) Bytecode() []bytecode.Instruction {
+ 	return e.instructions
+ }
+@@ -432,6 +439,10 @@ func (e *Emitter) insertInstructionWithSelectorSlot(label Label, ins bytecode.In
+ 		append([]source.Span{e.currentSpan}, e.spans[pos:]...)...,
+ 	)
+ 
++	if e.onInsert != nil {
++		e.onInsert(pos)
++	}
++
+ 	// Adjust all subsequent label addresses
+ 	moved := make(map[labelID]int, 4)
+ 	for l, d := range e.labels {
+diff --git a/pkg/compiler/internal/core/scope.go b/pkg/compiler/internal/core/scope.go
+index 8b2c5391..b03dd02a 100644
+--- a/pkg/compiler/internal/core/scope.go
++++ b/pkg/compiler/internal/core/scope.go
+@@ -100,7 +100,7 @@ func (sp *ScopeProjection) RestoreFromArray(src bytecode.Operand) {
+ 
+ 		if v.Storage == BindingStorageCell {
+ 			tmp := sp.registers.Allocate()
+-			variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden})
++			variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden, ImplicitCell: v.ImplicitCell})
+ 			sp.emitter.EmitABC(bytecode.OpLoadIndex, tmp, src, idx)
+ 			sp.emitter.EmitMakeCell(variable, tmp)
+ 			sp.types.Set(tmp, v.Type)
+@@ -109,7 +109,7 @@ func (sp *ScopeProjection) RestoreFromArray(src bytecode.Operand) {
+ 			continue
+ 		}
+ 
+-		variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden})
++		variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden, ImplicitCell: v.ImplicitCell})
+ 		sp.emitter.EmitABC(bytecode.OpLoadIndex, variable, src, idx)
+ 	}
+ }
+@@ -122,7 +122,7 @@ func (sp *ScopeProjection) RestoreFromObject(src bytecode.Operand) {
+ 
+ 		if v.Storage == BindingStorageCell {
+ 			tmp := sp.registers.Allocate()
+-			variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden})
++			variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden, ImplicitCell: v.ImplicitCell})
+ 			sp.emitter.EmitABC(bytecode.OpLoadKey, tmp, src, key)
+ 			sp.emitter.EmitMakeCell(variable, tmp)
+ 			sp.types.Set(tmp, v.Type)
+@@ -131,7 +131,7 @@ func (sp *ScopeProjection) RestoreFromObject(src bytecode.Operand) {
+ 			continue
+ 		}
+ 
+-		variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden})
++		variable, _ := sp.symbols.DeclareLocalWithOptions(v.Name, v.Type, BindingOptions{ID: v.ID, Mutable: v.Mutable, Storage: v.Storage, Hidden: v.Hidden, ImplicitCell: v.ImplicitCell})
+ 		sp.emitter.EmitABC(bytecode.OpLoadKey, variable, src, key)
+ 	}
+ }
+diff --git a/pkg/compiler/internal/core/symbols.go b/pkg/compiler/internal/core/symbols.go
+index 60862e55..8797e96c 100644
+--- a/pkg/compiler/internal/core/symbols.go
++++ b/pkg/compiler/internal/core/symbols.go
+@@ -29,6 +29,9 @@ type (
+ 		Storage BindingStorage
+ 		Mutable bool
+ 		Hidden  bool
++		// ImplicitCell marks a cell that exists only because debug builds keep the
++		// VARs functions can see in one. The query itself does not share the binding.
++		ImplicitCell bool
+ 	}
+ )
+ 
+@@ -85,15 +88,16 @@ func (t ValueType) IsUntracked() bool {
+ 
+ type (
+ 	Variable struct {
+-		Name     string
+-		ID       BindingID
+-		Kind     SymbolKind
+-		Register bytecode.Operand
+-		Depth    int
+-		Type     ValueType
+-		Storage  BindingStorage
+-		Mutable  bool
+-		Hidden   bool
++		Name         string
++		ID           BindingID
++		Kind         SymbolKind
++		Register     bytecode.Operand
++		Depth        int
++		Type         ValueType
++		Storage      BindingStorage
++		Mutable      bool
++		Hidden       bool
++		ImplicitCell bool
+ 	}
+ 
+ 	SymbolTable struct {
+@@ -295,15 +299,16 @@ func (st *SymbolTable) AssignLocalWithOptions(name string, typ ValueType, op byt
+ 	}
+ 
+ 	st.locals = append(st.locals, &Variable{
+-		ID:       opts.ID,
+-		Name:     name,
+-		Kind:     SymbolLocal,
+-		Register: op,
+-		Depth:    st.scope,
+-		Type:     typ,
+-		Mutable:  opts.Mutable,
+-		Storage:  opts.Storage,
+-		Hidden:   opts.Hidden,
++		ID:           opts.ID,
++		Name:         name,
++		Kind:         SymbolLocal,
++		Register:     op,
++		Depth:        st.scope,
++		Type:         typ,
++		Mutable:      opts.Mutable,
++		Storage:      opts.Storage,
++		Hidden:       opts.Hidden,
++		ImplicitCell: opts.ImplicitCell,
+ 	})
+ 
+ 	return true
+@@ -333,14 +338,15 @@ func (st *SymbolTable) AssignGlobalWithOptions(name string, typ ValueType, op by
+ 	}
+ 
+ 	st.globals[name] = &Variable{
+-		ID:       opts.ID,
+-		Name:     name,
+-		Kind:     SymbolGlobal,
+-		Register: op,
+-		Type:     typ,
+-		Mutable:  opts.Mutable,
+-		Storage:  opts.Storage,
+-		Hidden:   opts.Hidden,
++		ID:           opts.ID,
++		Name:         name,
++		Kind:         SymbolGlobal,
++		Register:     op,
++		Type:         typ,
++		Mutable:      opts.Mutable,
++		Storage:      opts.Storage,
++		Hidden:       opts.Hidden,
++		ImplicitCell: opts.ImplicitCell,
+ 	}
+ 
+ 	return true
+diff --git a/pkg/compiler/internal/core/udf.go b/pkg/compiler/internal/core/udf.go
+index 4214fd97..9d816ac9 100644
+--- a/pkg/compiler/internal/core/udf.go
++++ b/pkg/compiler/internal/core/udf.go
+@@ -25,15 +25,26 @@ type (
+ 	}
+ 
+ 	UDFScope struct {
+-		Parent    *UDFScope
++		Parent *UDFScope
++		// Owner is the function whose body this scope is; nil for the global scope.
++		Owner     *UDFInfo
+ 		Functions map[string]*UDFInfo
+ 		Declared  map[string]*UDFInfo
+ 	}
+ 
+ 	UDFInfo struct {
+-		Decl        fql.IFunctionDeclarationContext
+-		Scope       *UDFScope
+-		BodyScope   *UDFScope
++		Decl      fql.IFunctionDeclarationContext
++		Scope     *UDFScope
++		BodyScope *UDFScope
++		// Symbols keeps the bindings of the compiled body for functions that are
++		// declared in it and replaced later.
++		Symbols *SymbolTable
++		// Replaces is set on a declaration swapped in for a compiled one. Its
++		// captures are bound from the running frames on entry, not passed by callers,
++		// because the callers of the declaration it replaces cannot be recompiled.
++		Replaces *UDFInfo
++		// ReplacedBy is the declaration that took over from this one.
++		ReplacedBy  *UDFInfo
+ 		Name        string
+ 		DisplayName string
+ 		Params      []UDFParam
+@@ -41,6 +52,9 @@ type (
+ 		ID          bytecode.FunctionID
+ 		Entry       int
+ 		Registers   int
++		// ReservedArgs counts the argument slots a replacement keeps after its
++		// parameters for the captures its existing callers still pass.
++		ReservedArgs int
+ 	}
+ )
+ 
+@@ -74,7 +88,7 @@ func (t *UDFTable) Metadata() []bytecode.UDF {
+ 			DisplayName: fn.DisplayName,
+ 			Entry:       fn.Entry,
+ 			Registers:   fn.Registers,
+-			Params:      len(fn.Params) + len(fn.Captures),
++			Params:      fn.ArgCount(),
+ 		})
+ 	}
+ 
+@@ -110,3 +124,21 @@ func (t *UDFTable) ResolveDeclared(name string, scope *UDFScope) (*UDFInfo, bool
+ 
+ 	return nil, false
+ }
++
++// ArgCount returns the number of arguments every call of the function passes.
++func (f *UDFInfo) ArgCount() int {
++	if f.Replaces != nil {
++		return len(f.Params) + f.ReservedArgs
++	}
++
++	return len(f.Params) + len(f.Captures)
++}
++
++// Current follows replacements to the declaration that is live now.
++func (f *UDFInfo) Current() *UDFInfo {
++	for f.ReplacedBy != nil {
++		f = f.ReplacedBy
++	}
++
++	return f
++}
+diff --git a/pkg/compiler/internal/debug_point.go b/pkg/compiler/internal/debug_point.go
+index 9b31c6ca..77f9beeb 100644
+--- a/pkg/compiler/internal/debug_point.go
++++ b/pkg/compiler/internal/debug_point.go
+@@ -50,7 +50,7 @@ func (c *CompilationSession) withDebugPointKind(
+ 			Name:     variable.Name,
+ 			Register: variable.Register,
+ 			Mutable:  variable.Mutable,
+-			Cell:     variable.Storage == core.BindingStorageCell,
++			Cell:     variable.Storage == core.BindingStorageCell && !variable.ImplicitCell,
+ 		})
+ 	}
+ 
+diff --git a/pkg/compiler/internal/expr_call_compiler.go b/pkg/compiler/internal/expr_call_compiler.go
+index b5bc1ff4..7ee8b86d 100644
+--- a/pkg/compiler/internal/expr_call_compiler.go
++++ b/pkg/compiler/internal/expr_call_compiler.go
+@@ -364,6 +364,10 @@ func (c *exprCallCompiler) prepareUdfCallArgs(fn *core.UDFInfo, seq core.Registe
+ 		}
+ 	}
+ 
++	if fn.Replaces != nil {
++		return c.prepareReplacementCallArgs(fn, seq)
++	}
++
+ 	if len(fn.Captures) == 0 {
+ 		return seq
+ 	}
+@@ -403,6 +407,28 @@ func (c *exprCallCompiler) prepareUdfCallArgs(fn *core.UDFInfo, seq core.Registe
+ 	return args
+ }
+ 
++// prepareReplacementCallArgs fills the slots a replacement keeps for its callers
++// that cannot be recompiled. It ignores their content and binds its own captures.
++func (c *exprCallCompiler) prepareReplacementCallArgs(fn *core.UDFInfo, seq core.RegisterSequence) core.RegisterSequence {
++	if fn.ReservedArgs == 0 {
++		return seq
++	}
++
++	args := c.ctx.Function.Registers.AllocateSequence(len(seq) + fn.ReservedArgs)
++
++	for i, src := range seq {
++		c.ctx.Program.Emitter.EmitMove(args[i], src)
++		c.ctx.Function.Types.Set(args[i], c.facts.OperandType(src))
++	}
++
++	for _, dst := range args[len(seq):] {
++		c.ctx.Program.Emitter.EmitA(bytecode.OpLoadNone, dst)
++		c.ctx.Function.Types.Set(dst, core.TypeNone)
++	}
++
++	return args
++}
++
+ func (c *exprCallCompiler) compileArgumentList(ctx fql.IArgumentListContext) core.RegisterSequence {
+ 	var seq core.RegisterSequence
+ 
+diff --git a/pkg/compiler/internal/udf_capture_env.go b/pkg/compiler/internal/udf_capture_env.go
+index 948b2a9e..8c61f39a 100644
+--- a/pkg/compiler/internal/udf_capture_env.go
++++ b/pkg/compiler/internal/udf_capture_env.go
+@@ -1,6 +1,10 @@
+ package internal
+ 
+-import "github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
++import (
++	"maps"
++
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
++)
+ 
+ type (
+ 	udfCaptureEnv struct {
+@@ -50,6 +54,16 @@ func (e *udfCaptureEnv) bindingsByID() map[core.BindingID]captureBindingInfo {
+ 	return out
+ }
+ 
++func (e *udfCaptureEnv) clone() *udfCaptureEnv {
++	out := &udfCaptureEnv{scopes: make([]map[string]captureBindingInfo, 0, len(e.scopes))}
++
++	for _, scope := range e.scopes {
++		out.scopes = append(out.scopes, maps.Clone(scope))
++	}
++
++	return out
++}
++
+ func (e *udfCaptureEnv) currentHas(name string) bool {
+ 	if len(e.scopes) == 0 {
+ 		return false
+diff --git a/pkg/compiler/internal/udf_collect.go b/pkg/compiler/internal/udf_collect.go
+index d001a4c9..98bb52fa 100644
+--- a/pkg/compiler/internal/udf_collect.go
++++ b/pkg/compiler/internal/udf_collect.go
+@@ -230,6 +230,20 @@ func (c *UDFCatalogBuilder) registerFunction(scope *core.UDFScope, decl *fql.Fun
+ 		return nil
+ 	}
+ 
++	fn := c.newFunction(scope, name, displayName, decl)
++
++	scope.Functions[name] = fn
++	scope.Declared[name] = fn
++	c.ctx.Program.UDFs.Functions = append(c.ctx.Program.UDFs.Functions, fn)
++
++	if c.ctx.Program.Semantics != nil {
++		c.ctx.Program.Semantics.RecordUserFunction(fn)
++	}
++
++	return fn
++}
++
++func (c *UDFCatalogBuilder) newFunction(scope *core.UDFScope, name, displayName string, decl *fql.FunctionDeclarationContext) *core.UDFInfo {
+ 	fn := &core.UDFInfo{
+ 		ID:          bytecode.FunctionID(len(c.ctx.Program.UDFs.Functions)),
+ 		Name:        name,
+@@ -239,14 +253,7 @@ func (c *UDFCatalogBuilder) registerFunction(scope *core.UDFScope, decl *fql.Fun
+ 		Scope:       scope,
+ 		BodyScope:   core.NewUDFScope(scope),
+ 	}
+-
+-	scope.Functions[name] = fn
+-	scope.Declared[name] = fn
+-	c.ctx.Program.UDFs.Functions = append(c.ctx.Program.UDFs.Functions, fn)
+-
+-	if c.ctx.Program.Semantics != nil {
+-		c.ctx.Program.Semantics.RecordUserFunction(fn)
+-	}
++	fn.BodyScope.Owner = fn
+ 
+ 	return fn
+ }
+@@ -473,3 +480,22 @@ func (c *UDFCatalogBuilder) resolveCallInScope(ctx fql.IFunctionCallContext, sco
+ 
+ 	return c.calls.ResolveUDFInScope(ctx, scope)
+ }
++
++// replaceFunction makes decl the live declaration of target's name, in target's
++// scope. Calls compiled from now on reach it; calls compiled earlier need a
++// redirect. target stays in the table for the frames that are running it.
++func (c *UDFCatalogBuilder) replaceFunction(target *core.UDFInfo, decl *fql.FunctionDeclarationContext) *core.UDFInfo {
++	fn := c.newFunction(target.Scope, target.Name, target.DisplayName, decl)
++	fn.Replaces = target
++	fn.ReservedArgs = target.ArgCount() - len(fn.Params)
++	target.ReplacedBy = fn
++
++	target.Scope.Functions[fn.Name] = fn
++	target.Scope.Declared[fn.Name] = fn
++	c.ctx.Program.UDFs.Functions = append(c.ctx.Program.UDFs.Functions, fn)
++
++	c.collectNestedFunctions(fn)
++	c.validateFunctionBindingConflicts(fn)
++
++	return fn
++}
+diff --git a/pkg/compiler/internal/udf_compile.go b/pkg/compiler/internal/udf_compile.go
+index e766e33a..28eb1387 100644
+--- a/pkg/compiler/internal/udf_compile.go
++++ b/pkg/compiler/internal/udf_compile.go
+@@ -10,8 +10,9 @@ import (
+ 
+ // UDFCompiler compiles user-defined functions into bytecode.
+ type UDFCompiler struct {
+-	ctx   *CompilationSession
+-	stmts *StatementCompiler
++	ctx         *CompilationSession
++	stmts       *StatementCompiler
++	mainSymbols *core.SymbolTable
+ }
+ 
+ func NewUDFCompiler(ctx *CompilationSession) *UDFCompiler {
+@@ -31,6 +32,8 @@ func (c *UDFCompiler) CompileAll() {
+ 		return
+ 	}
+ 
++	c.mainSymbols = c.ctx.Function.Symbols
++
+ 	for _, fn := range c.ctx.Program.UDFs.Functions {
+ 		c.compile(fn)
+ 	}
+@@ -47,6 +50,7 @@ func (c *UDFCompiler) compile(fn *core.UDFInfo) {
+ 
+ 		c.ctx.Function.Symbols.EnterScope()
+ 		c.ctx.Function.FunctionID = fn.ID
++		fn.Symbols = c.ctx.Function.Symbols
+ 
+ 		for _, param := range fn.Params {
+ 			c.ctx.Function.Symbols.DeclareLocalWithOptions(param.Name, core.TypeAny, core.BindingOptions{
+@@ -54,13 +58,20 @@ func (c *UDFCompiler) compile(fn *core.UDFInfo) {
+ 			})
+ 		}
+ 
++		c.ctx.Function.Registers.AllocateSequence(fn.ReservedArgs)
++
+ 		for _, capture := range fn.Captures {
+-			c.ctx.Function.Symbols.DeclareLocalWithOptions(capture.Name, core.TypeAny, core.BindingOptions{
+-				ID:      capture.ID,
+-				Mutable: capture.Mutable,
+-				Storage: capture.Storage,
+-				Hidden:  !capture.Visible,
++			reg, _ := c.ctx.Function.Symbols.DeclareLocalWithOptions(capture.Name, core.TypeAny, core.BindingOptions{
++				ID:           capture.ID,
++				Mutable:      capture.Mutable,
++				Storage:      capture.Storage,
++				Hidden:       !capture.Visible,
++				ImplicitCell: capture.Storage == core.BindingStorageCell && !capture.Mutable,
+ 			})
++
++			if fn.Replaces != nil {
++				c.emitOuterLoad(fn, reg, capture)
++			}
+ 		}
+ 
+ 		body := fn.Decl.FunctionBody()
+@@ -168,3 +179,23 @@ func (c *UDFCompiler) compileExpressionReturnInner(expr fql.IExpressionContext,
+ 
+ 	c.ctx.Program.Emitter.EmitA(bytecode.OpReturn, val)
+ }
++
++// emitOuterLoad binds a capture of a replacement from the nearest enclosing frame
++// that holds the binding. Callers of the replaced declaration cannot pass it, and
++// a VAR arrives as the cell its owner uses, so assignments reach the whole query.
++func (c *UDFCompiler) emitOuterLoad(fn *core.UDFInfo, dst bytecode.Operand, capture core.UDFCapture) {
++	for scope := fn.Scope; scope != nil; scope = scope.Parent {
++		symbols, frame := c.mainSymbols, bytecode.NoFunction
++		if scope.Owner != nil {
++			symbols, frame = scope.Owner.Symbols, scope.Owner.ID
++		}
++
++		if binding, ok := symbols.ResolveBindingByID(capture.ID); ok {
++			c.ctx.Program.Emitter.EmitAxy(bytecode.OpLoadOuter, dst, int(frame)+1, binding.Register.Register())
++
++			return
++		}
++	}
++
++	core.PanicInvariantf("binding %q has no enclosing frame", capture.Name)
++}
+diff --git a/pkg/compiler/internal/udf_helpers.go b/pkg/compiler/internal/udf_helpers.go
+index f7c29c1b..495344c6 100644
+--- a/pkg/compiler/internal/udf_helpers.go
++++ b/pkg/compiler/internal/udf_helpers.go
+@@ -58,7 +58,6 @@ func addUDFCapture(captures map[core.BindingID]core.UDFCapture, order *[]core.Bi
+ 		return false
+ 	}
+ 
+-	incoming.Mutable = incoming.Storage == core.BindingStorageCell
+ 	capture, exists := captures[incoming.ID]
+ 	if !exists {
+ 		captures[incoming.ID] = incoming
+@@ -70,6 +69,10 @@ func addUDFCapture(captures map[core.BindingID]core.UDFCapture, order *[]core.Bi
+ 	changed := false
+ 	if incoming.Storage == core.BindingStorageCell && capture.Storage != core.BindingStorageCell {
+ 		capture.Storage = core.BindingStorageCell
++		changed = true
++	}
++
++	if incoming.Mutable && !capture.Mutable {
+ 		capture.Mutable = true
+ 		changed = true
+ 	}
+diff --git a/pkg/compiler/internal/udf_replacement.go b/pkg/compiler/internal/udf_replacement.go
+new file mode 100644
+index 00000000..4a531c40
+--- /dev/null
++++ b/pkg/compiler/internal/udf_replacement.go
+@@ -0,0 +1,142 @@
++package internal
++
++import (
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
++	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++)
++
++// UDFReplacer compiles new declarations of functions into a finished debug
++// compilation, so the program of a paused query can gain code without moving any
++// of the instructions, tables, or frames it already has. A replacement gets a
++// function ID of its own and is appended; nothing compiled earlier changes.
++type UDFReplacer struct {
++	ctx      *CompilationSession
++	calls    *CallResolver
++	catalog  *UDFCatalogBuilder
++	captures *CaptureAnalyzer
++	names    *NameCollisionValidator
++	udfs     *UDFCompiler
++}
++
++// NewUDFReplacer creates a replacer over a frontend that finished compiling.
++func NewUDFReplacer(frontend *CompilationFrontend) *UDFReplacer {
++	return &UDFReplacer{
++		ctx:      frontend.Session,
++		calls:    frontend.Calls,
++		catalog:  frontend.UDFCatalog,
++		captures: frontend.CaptureAnalyzer,
++		names:    frontend.NameCollisions,
++		udfs:     frontend.UDFs,
++	}
++}
++
++// Resolve finds the function a call named name reaches from the body of scope,
++// or from the top level for bytecode.NoFunction.
++func (r *UDFReplacer) Resolve(scope bytecode.FunctionID, name string) (*core.UDFInfo, bool) {
++	table := r.ctx.Program.UDFs
++	if table == nil || r.calls.aliasedToHost(name) {
++		return nil, false
++	}
++
++	if scope == bytecode.NoFunction {
++		return table.Resolve(name, table.GlobalScope)
++	}
++
++	if !scope.InRange(len(table.Functions)) {
++		return nil, false
++	}
++
++	return table.Resolve(name, table.Functions[scope].BodyScope)
++}
++
++// Replace compiles decl as the new code of target, as if it stood where target
++// is declared. Source errors go to the session's error handler.
++func (r *UDFReplacer) Replace(target *core.UDFInfo, decl *fql.FunctionDeclarationContext) error {
++	if count := r.parameterCount(decl); count != len(target.Params) {
++		return runtime.Errorf(runtime.ErrInvalidArgument, "function %q takes %d parameters, the replacement declares %d", target.DisplayName, len(target.Params), count)
++	}
++
++	first := len(r.ctx.Program.UDFs.Functions)
++	fn := r.catalog.replaceFunction(target, decl)
++	added := r.ctx.Program.UDFs.Functions[first:]
++
++	r.names.validateFunctionDeclaration(decl)
++	r.captures.analyzeReplacement(fn, target, added)
++
++	for _, declared := range added {
++		r.udfs.compile(declared)
++	}
++
++	return nil
++}
++
++// CheckDeclarationOrder rejects replacements that a call could enter before a
++// variable they use exists. Compiling such a call in place fails because it
++// cannot supply the capture; a call of existing code would read an unset
++// register instead. Variables of the top level that are set by the time main
++// reaches mainPC are exempt: the statements before that PC do not run again.
++func (r *UDFReplacer) CheckDeclarationOrder(mainPC int) error {
++	for _, fn := range r.ctx.Program.UDFs.Functions {
++		if fn.Replaces == nil || fn.ReplacedBy != nil {
++			continue
++		}
++
++		for _, capture := range fn.Captures {
++			if r.setInMain(capture.ID, mainPC) {
++				continue
++			}
++
++			if r.captures.hasEarlyCall(fn, capture.ID) {
++				return runtime.Errorf(runtime.ErrInvalidOperation, "function %q uses variable %q, but it can be called before %q is declared", fn.DisplayName, capture.Name, capture.Name)
++			}
++		}
++	}
++
++	return nil
++}
++
++// Redirects maps every replaced function to the declaration that is live now.
++func (r *UDFReplacer) Redirects() map[bytecode.FunctionID]bytecode.FunctionID {
++	redirects := make(map[bytecode.FunctionID]bytecode.FunctionID)
++
++	for _, fn := range r.ctx.Program.UDFs.Functions {
++		if fn.ReplacedBy != nil {
++			redirects[fn.ID] = fn.Current().ID
++		}
++	}
++
++	return redirects
++}
++
++func (r *UDFReplacer) setInMain(id core.BindingID, mainPC int) bool {
++	binding, ok := r.udfs.mainSymbols.ResolveBindingByID(id)
++	if !ok {
++		return false
++	}
++
++	for i := range r.ctx.Program.DebugPoints {
++		point := &r.ctx.Program.DebugPoints[i]
++		if point.FunctionID != bytecode.NoFunction || point.PC > mainPC {
++			continue
++		}
++
++		for _, visible := range point.Bindings {
++			if visible.Register == binding.Register {
++				return true
++			}
++		}
++	}
++
++	return false
++}
++
++func (r *UDFReplacer) parameterCount(decl *fql.FunctionDeclarationContext) int {
++	list := decl.FunctionParameterList()
++	if list == nil {
++		return 0
++	}
++
++	return len(list.AllFunctionParameter())
++}
+diff --git a/pkg/compiler/program_build.go b/pkg/compiler/program_build.go
+index 453c7a34..98eba8d9 100644
+--- a/pkg/compiler/program_build.go
++++ b/pkg/compiler/program_build.go
+@@ -7,6 +7,18 @@ import (
+ )
+ 
+ func buildProgram(visitor *Visitor, src source.Source, level optimization.Level) (*bytecode.Program, error) {
++	program, err := assembleProgram(visitor, src, level)
++	if err != nil {
++		return nil, err
++	}
++
++	normalizeProgramSpans(program)
++
++	return program, nil
++}
++
++// assembleProgram leaves spans in compiler coordinates.
++func assembleProgram(visitor *Visitor, src source.Source, level optimization.Level) (*bytecode.Program, error) {
+ 	var udfs []bytecode.UDF
+ 
+ 	if visitor.Session.Program.UDFs != nil {
+@@ -50,7 +62,5 @@ func buildProgram(visitor *Visitor, src source.Source, level optimization.Level)
+ 		return nil, err
+ 	}
+ 
+-	normalizeProgramSpans(program)
+-
+ 	return program, nil
+ }
+diff --git a/pkg/compiler/replacement.go b/pkg/compiler/replacement.go
+new file mode 100644
+index 00000000..8cba12b9
+--- /dev/null
++++ b/pkg/compiler/replacement.go
+@@ -0,0 +1,216 @@
++package compiler
++
++import (
++	"context"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/antlr4-go/antlr/v4"
++
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal"
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/optimization"
++	"github.com/MontFerret/ferret/v2/pkg/parser"
++	parserd "github.com/MontFerret/ferret/v2/pkg/parser/diagnostics"
++	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++)
++
++type (
++	// FunctionReplacement asks for a new declaration of the function that a call
++	// named Name reaches from the body of Scope.
++	FunctionReplacement struct {
++		Name string
++		// Source holds exactly one function declaration.
++		Source source.Source
++		// Scope is the function the name is resolved from; bytecode.NoFunction
++		// stands for the top level.
++		Scope bytecode.FunctionID
++		// MainPC is the position of the top-level body. Variables it has passed
++		// exist, whatever calls come earlier in the source.
++		MainPC int
++	}
++
++	// ReplacedProgram is a debug program extended by replacements. Everything the
++	// base program holds keeps its position; the new code follows it.
++	ReplacedProgram struct {
++		Program *bytecode.Program
++		// Redirects maps each replaced function to the one calls must reach now.
++		Redirects map[bytecode.FunctionID]bytecode.FunctionID
++	}
++
++	// replacementUnit is one compiled replacement. Its spans are shifted by base
++	// until the program is built.
++	replacementUnit struct {
++		source source.Source
++		start  int
++		base   int
++	}
++)
++
++// CompileReplacements compiles base as a debug program, then applies replacements
++// in order, each seeing the ones before it. The new code behaves as if written
++// where the declaration it replaces stands. Compiling base anew is what gives a
++// plan loaded from an artifact the scopes, captures, and bindings a replacement
++// needs, none of which a program retains. The compiler must be configured with
++// WithDebugInfo.
++func (c *Compiler) CompileReplacements(ctx context.Context, base source.Source, replacements []FunctionReplacement) (result *ReplacedProgram, err error) {
++	if ctx == nil {
++		return nil, runtime.Error(runtime.ErrInvalidArgument, "context is required")
++	}
++
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++
++	if !c.config.DebugInfo {
++		return nil, runtime.Error(runtime.ErrInvalidOperation, "function replacement requires a debug compiler")
++	}
++
++	errorHandler := parserd.NewErrorHandler(base, 10)
++
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			addRecoveredAnalysisDiagnostic(base, errorHandler, recovered)
++
++			result = nil
++			err = errorHandler.Unwrap()
++		}
++	}()
++
++	visitor := runFrontend(ctx, base, errorHandler, optimization.None, true, nil, nil)
++
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++
++	if errorHandler.HasErrors() {
++		return nil, errorHandler.Unwrap()
++	}
++
++	replacer := internal.NewUDFReplacer(visitor.Frontend)
++	units := make([]replacementUnit, 0, len(replacements))
++	offset := utf8.RuneCountInString(base.Content()) + 1
++
++	for _, replacement := range replacements {
++		unit, err := compileReplacement(visitor, replacer, replacement, offset)
++		if err != nil {
++			return nil, err
++		}
++
++		units = append(units, unit)
++		offset += utf8.RuneCountInString(replacement.Source.Content()) + 1
++
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++	}
++
++	if len(replacements) > 0 {
++		if err := replacer.CheckDeclarationOrder(replacements[len(replacements)-1].MainPC); err != nil {
++			return nil, err
++		}
++	}
++
++	program, err := assembleProgram(visitor, base, optimization.None)
++	if err != nil {
++		return nil, err
++	}
++
++	normalizeReplacedSpans(program, units)
++
++	return &ReplacedProgram{Program: program, Redirects: replacer.Redirects()}, nil
++}
++
++// compileReplacement compiles one replacement. Its text is shifted past all text
++// compiled so far: token offsets identify bindings, and a binding of the new code
++// must not collide with one it can capture.
++func compileReplacement(visitor *Visitor, replacer *internal.UDFReplacer, replacement FunctionReplacement, offset int) (replacementUnit, error) {
++	target, ok := replacer.Resolve(replacement.Scope, replacement.Name)
++	if !ok {
++		return replacementUnit{}, runtime.Errorf(runtime.ErrNotFound, "query function %q", replacement.Name)
++	}
++
++	if replacement.Source.Empty() {
++		return replacementUnit{}, parserd.NewEmptyQueryError(replacement.Source)
++	}
++
++	shifted := source.New(replacement.Source.Name(), strings.Repeat(" ", offset)+replacement.Source.Content())
++	errorHandler := parserd.NewErrorHandler(shifted, 10)
++	tree := parseReplacement(shifted, errorHandler)
++
++	if errorHandler.HasErrors() {
++		return replacementUnit{}, unshiftDiagnostics(errorHandler, replacement.Source, offset)
++	}
++
++	decl, ok := singleDeclaration(tree)
++	if !ok {
++		return replacementUnit{}, runtime.Error(runtime.ErrInvalidArgument, "source must be exactly one function declaration")
++	}
++
++	if name := decl.FunctionName().GetText(); name != target.Name {
++		return replacementUnit{}, runtime.Errorf(runtime.ErrInvalidArgument, "source declares function %q, not %q", name, target.Name)
++	}
++
++	program := visitor.Session.Program
++	sessionErrors, sessionSource := program.Errors, program.Source
++	program.Errors, program.Source = errorHandler, shifted
++
++	defer func() { program.Errors, program.Source = sessionErrors, sessionSource }()
++
++	start := program.Emitter.Size()
++
++	if err := replacer.Replace(target, decl); err != nil {
++		return replacementUnit{}, err
++	}
++
++	if errorHandler.HasErrors() {
++		return replacementUnit{}, unshiftDiagnostics(errorHandler, replacement.Source, offset)
++	}
++
++	return replacementUnit{source: replacement.Source, start: start, base: offset}, nil
++}
++
++func parseReplacement(src source.Source, errorHandler *parserd.ErrorHandler) *fql.ProgramContext {
++	tokenHistory := parserd.NewTokenHistory(64)
++	p := parser.New(src.Content(), func(stream antlr.TokenStream) antlr.TokenStream {
++		return parserd.NewTrackingTokenStream(stream, tokenHistory)
++	})
++
++	p.RemoveErrorListeners()
++	p.AddErrorListener(parserd.NewErrorListener(src, errorHandler, tokenHistory))
++
++	return p.Program()
++}
++
++func singleDeclaration(program *fql.ProgramContext) (*fql.FunctionDeclarationContext, bool) {
++	body, ok := program.Body().(*fql.BodyContext)
++	if !ok || len(program.AllHead()) > 0 || body.BodyExpression() != nil {
++		return nil, false
++	}
++
++	statements := body.AllBodyStatement()
++	if len(statements) != 1 {
++		return nil, false
++	}
++
++	decl, ok := statements[0].FunctionDeclaration().(*fql.FunctionDeclarationContext)
++
++	return decl, ok
++}
++
++// unshiftDiagnostics moves diagnostics of shifted text onto the source as written.
++func unshiftDiagnostics(shifted *parserd.ErrorHandler, src source.Source, offset int) error {
++	offsets := sourceByteOffsets(src)
++
++	for _, diagnostic := range shifted.Errors().Errors() {
++		diagnostic.Source = src
++
++		for i := range diagnostic.Spans {
++			diagnostic.Spans[i].Span = sourceByteSpan(offsets, unshiftSpan(diagnostic.Spans[i].Span, offset))
++		}
++	}
++
++	return shifted.Unwrap()
++}
+diff --git a/pkg/compiler/source_offsets.go b/pkg/compiler/source_offsets.go
+index 8597f20c..c27adb43 100644
+--- a/pkg/compiler/source_offsets.go
++++ b/pkg/compiler/source_offsets.go
+@@ -38,18 +38,65 @@ func normalizeProgramSpans(program *bytecode.Program) {
+ 		return
+ 	}
+ 
++	convertProgramSpans(program, 0, len(program.Bytecode), func(span source.Span) source.Span {
++		return sourceByteSpan(offsets, span)
++	})
++}
++
++// normalizeReplacedSpans publishes the spans of each replacement against its own
++// source and records where that source begins.
++func normalizeReplacedSpans(program *bytecode.Program, units []replacementUnit) {
++	end := len(program.Bytecode)
++
++	for i := len(units) - 1; i >= 0; i-- {
++		unit := units[i]
++		offsets := sourceByteOffsets(unit.source)
++
++		convertProgramSpans(program, unit.start, end, func(span source.Span) source.Span {
++			return sourceByteSpan(offsets, unshiftSpan(span, unit.base))
++		})
++
++		end = unit.start
++	}
++
++	offsets := sourceByteOffsets(program.Source)
++	convertProgramSpans(program, 0, end, func(span source.Span) source.Span {
++		return sourceByteSpan(offsets, span)
++	})
++
++	program.Segments = make([]bytecode.SourceSegment, 0, len(units))
++	for _, unit := range units {
++		program.Segments = append(program.Segments, bytecode.SourceSegment{Source: unit.source, StartPC: unit.start})
++	}
++}
++
++// convertProgramSpans applies convert to the spans of instructions in [start, end).
++func convertProgramSpans(program *bytecode.Program, start, end int, convert func(source.Span) source.Span) {
+ 	metadata := &program.Metadata
+-	for i := range metadata.DebugSpans {
+-		metadata.DebugSpans[i] = sourceByteSpan(offsets, metadata.DebugSpans[i])
++
++	for pc := start; pc < end && pc < len(metadata.DebugSpans); pc++ {
++		metadata.DebugSpans[pc] = convert(metadata.DebugSpans[pc])
+ 	}
+ 
+ 	for i := range metadata.DebugPoints {
+-		metadata.DebugPoints[i].Span = sourceByteSpan(offsets, metadata.DebugPoints[i].Span)
++		if point := &metadata.DebugPoints[i]; point.PC >= start && point.PC < end {
++			point.Span = convert(point.Span)
++		}
+ 	}
+ 
+-	for _, spans := range metadata.CallArgumentSpans {
++	for pc := start; pc < end && pc < len(metadata.CallArgumentSpans); pc++ {
++		spans := metadata.CallArgumentSpans[pc]
+ 		for i := range spans {
+-			spans[i] = sourceByteSpan(offsets, spans[i])
++			spans[i] = convert(spans[i])
+ 		}
+ 	}
+ }
++
++// unshiftSpan undoes the shift of a replacement's text. Unset spans stay unset.
++func unshiftSpan(span source.Span, offset int) source.Span {
++	if span.Start < 0 || span.End < 0 {
++		return span
++	}
++
++	return source.Span{Start: span.Start - offset, End: span.End - offset}
++}
+diff --git a/pkg/debugger/function_replacement.go b/pkg/debugger/function_replacement.go
+new file mode 100644
+index 00000000..2f0204b2
+--- /dev/null
++++ b/pkg/debugger/function_replacement.go
+@@ -0,0 +1,102 @@
++package debugger
++
++import (
++	"context"
++	"fmt"
++	"slices"
++
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/compiler"
++	"github.com/MontFerret/ferret/v2/pkg/internal/debugpoint"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++	"github.com/MontFerret/ferret/v2/pkg/vm"
++)
++
++// functionReplacements owns the code a session gained while paused. The launched
++// source and its point index stay as they were, so breakpoints keep binding to the
++// launched program; program and points describe the code that runs now. The
++// session command lock protects every field.
++type functionReplacements struct {
++	// compiler compiled the launched program; replacements are compiled with it.
++	compiler *compiler.Compiler
++	source   *source.Source
++	program  *bytecode.Program
++	points   *debugpoint.Index
++	// params holds parameter names the next stops list; the current stop must
++	// keep showing the same locals.
++	params  []string
++	applied []compiler.FunctionReplacement
++}
++
++// replace compiles the launched source with every replacement so far plus the new
++// one, and hands the result to the execution. Each attempt starts from the
++// launched source, so a failure leaves no trace in the compilation or the session.
++func (r *functionReplacements) replace(ctx context.Context, execution vm.DebugExecution, name, declaration string) error {
++	extender, ok := execution.(vm.DebugProgramExtender)
++	if !ok {
++		return runtime.Error(runtime.ErrInvalidOperation, "debug execution does not support function replacement")
++	}
++
++	frames, err := execution.Frames()
++	if err != nil {
++		return err
++	}
++
++	replacements := append(slices.Clip(r.applied), compiler.FunctionReplacement{
++		Source: source.New(fmt.Sprintf("%s#%s", r.source.Name(), name), declaration),
++		Name:   name,
++		Scope:  frames[0].FunctionID,
++		MainPC: frames[len(frames)-1].PC,
++	})
++
++	debugCompiler := r.compiler
++	if debugCompiler == nil {
++		debugCompiler, err = compiler.New(compiler.WithDebugInfo())
++		if err != nil {
++			return err
++		}
++	}
++
++	replaced, err := debugCompiler.CompileReplacements(ctx, *r.source, replacements)
++	if err != nil {
++		return err
++	}
++
++	points, err := debugpoint.New(replaced.Program.Metadata.DebugPoints)
++	if err != nil {
++		return runtime.Errorf(runtime.ErrInvalidOperation, "invalid debug points: %s", err)
++	}
++
++	if err := checkContext(ctx); err != nil {
++		return err
++	}
++
++	if err := extender.ExtendProgram(replaced.Program, replaced.Redirects); err != nil {
++		return err
++	}
++
++	r.applied = replacements
++	r.program = replaced.Program
++	r.points = &points
++	r.params = replaced.Program.Params
++
++	return nil
++}
++
++// sourceAt returns the source of the instruction at pc.
++func (r *functionReplacements) sourceAt(pc int) source.Source {
++	if r.program == nil {
++		return *r.source
++	}
++
++	return r.program.SourceAt(pc)
++}
++
++// takeParams hands over the parameter names replacements added since the last stop.
++func (r *functionReplacements) takeParams() []string {
++	params := r.params
++	r.params = nil
++
++	return params
++}
+diff --git a/pkg/debugger/inspector.go b/pkg/debugger/inspector.go
+index 49adbabc..5de45fe9 100644
+--- a/pkg/debugger/inspector.go
++++ b/pkg/debugger/inspector.go
+@@ -2,6 +2,7 @@ package debugger
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"sort"
+ 	"strconv"
+ 
+@@ -22,6 +23,7 @@ type inspector struct {
+ 	valueRefs    map[ValueReference]runtime.Value
+ 	pointIndex   *debugpoint.Index
+ 	source       *source.Source
++	functions    *functionReplacements
+ 	params       []string
+ 	format       FormatOptions
+ 	nextValueRef ValueReference
+@@ -184,17 +186,31 @@ func (s *inspector) debugValue(value runtime.Value) Value {
+ func (s *inspector) locationForPC(pc int, functionID bytecode.FunctionID) source.Location {
+ 	var point *bytecode.DebugPoint
+ 
++	index, src := s.pointIndex, *s.source
++	if s.functions != nil && s.functions.points != nil {
++		index, src = s.functions.points, s.functions.sourceAt(pc)
++	}
++
+ 	if functionID == bytecode.NoFunction || functionID.Valid() {
+-		point = s.pointIndex.NearestBeforeOrAtInFunction(functionID, pc)
++		point = index.NearestBeforeOrAtInFunction(functionID, pc)
+ 	} else {
+-		point = s.pointIndex.NearestBeforeOrAt(pc)
++		point = index.NearestBeforeOrAt(pc)
+ 	}
+ 
+ 	if point == nil {
+ 		return source.Location{SourceName: s.source.Name()}
+ 	}
+ 
+-	return s.source.LocationAt(point.Span)
++	return src.LocationAt(point.Span)
++}
++
++// addParams lists parameters that replaced code brought into the program.
++func (s *inspector) addParams(names []string) {
++	for _, name := range names {
++		if !slices.Contains(s.params, name) {
++			s.params = append(s.params, name)
++		}
++	}
+ }
+ 
+ func (s *inspector) resetValueReferences() {
+diff --git a/pkg/debugger/session.go b/pkg/debugger/session.go
+index 396315ad..8beb048e 100644
+--- a/pkg/debugger/session.go
++++ b/pkg/debugger/session.go
+@@ -15,6 +15,7 @@ import (
+ // Context arguments must be non-nil. Inspection checks cancellation before and
+ // after command admission; cancellation does not interrupt a command-lock wait.
+ type Session struct {
++	functions   functionReplacements
+ 	breakpoints breakpointSet
+ 	inspector   inspector
+ 	pointIndex  debugpoint.Index
+@@ -55,7 +56,10 @@ func NewSession(config Config) (*Session, error) {
+ 		source:     config.Source,
+ 		pointIndex: pointIndex,
+ 	}
++	session.functions.source = &session.source
++	session.functions.compiler = config.Compiler
+ 	session.inspector = newInspector(config, &session.source, &session.pointIndex, format)
++	session.inspector.functions = &session.functions
+ 	session.breakpoints.initialize(&session.lifecycle, &session.source, &session.pointIndex)
+ 
+ 	return session, nil
+@@ -67,10 +71,11 @@ func (s *Session) Start(ctx context.Context) (*Event, error) {
+ 		return nil, err
+ 	}
+ 
+-	if err := s.lockCommand(); err != nil {
++	if err := s.admitRunCommand(); err != nil {
+ 		return nil, err
+ 	}
+ 	defer s.lifecycle.unlockCommand()
++	defer s.lifecycle.leaveRun()
+ 
+ 	if err := s.lifecycle.prepareStart(ctx); err != nil {
+ 		return nil, err
+@@ -301,6 +306,66 @@ func (s *Session) EvaluateFrame(ctx context.Context, frame int, expression strin
+ 	return s.inspector.evaluateFrame(ctx, frame, expression)
+ }
+ 
++// ReplaceFunction swaps the code of a query function while the session is stopped.
++// name is resolved the way a call at the current stop would resolve it, and source
++// is one complete declaration of that name with the same number of parameters,
++// though the parameters may be named differently.
++//
++// The new code behaves as if written where the old declaration stands, and it is
++// compiled against the plan's source, so a loaded plan works the same. Calls that
++// start afterwards run it; calls already running finish on the old code, so frames
++// and locals of the current stop stay as they are, and breakpoints in the old
++// declaration stop only those calls. Stops in the new code report the lines of
++// source, starting at 1, under a source name of their own.
++//
++// The change belongs to this session: other sessions of the plan keep the old code.
++// ReplaceFunction fails without changing anything when the session is not stopped
++// at a location it can resume from (including while Start, Continue or a step
++// command has been called and has not returned, even one still waiting to run),
++// name does not resolve to a query function, or source does not compile there,
++// which includes code the session could not start, such as a call of an unknown
++// host function or a missing parameter.
++func (s *Session) ReplaceFunction(ctx context.Context, name string, source string) error {
++	if err := checkContext(ctx); err != nil {
++		return err
++	}
++
++	if err := s.ensureOpen(); err != nil {
++		return err
++	}
++
++	admissions, running := s.lifecycle.runState()
++	if running {
++		return &StateError{Operation: "replace function", State: "running"}
++	}
++
++	if err := s.lockCommand(); err != nil {
++		return err
++	}
++	defer s.lifecycle.unlockCommand()
++
++	// A run command admitted while this call waited for the lock may have run
++	// and stopped somewhere else; the replacement belongs to the stop it was
++	// requested at, so it fails instead of moving to the later one.
++	if s.lifecycle.admittedSince(admissions) {
++		return &StateError{Operation: "replace function", State: "running"}
++	}
++
++	if err := checkContext(ctx); err != nil {
++		return err
++	}
++
++	if err := s.ensureOpen(); err != nil {
++		return err
++	}
++
++	if err := s.lifecycle.ensureStopped("replace function"); err != nil {
++		return err
++	}
++
++	return s.functions.replace(ctx, s.lifecycle.execution, name, source)
++}
++
+ // Close requests termination, then releases retained VM state and
+ // embedding-owned session resources after any active command exits.
+ func (s *Session) Close() error {
+@@ -321,10 +386,11 @@ func (s *Session) resume(ctx context.Context, mode vm.DebugResumeMode) (*Event,
+ 		return nil, err
+ 	}
+ 
+-	if err := s.lockCommand(); err != nil {
++	if err := s.admitRunCommand(); err != nil {
+ 		return nil, err
+ 	}
+ 	defer s.lifecycle.unlockCommand()
++	defer s.lifecycle.leaveRun()
+ 
+ 	if err := checkContext(ctx); err != nil {
+ 		return nil, err
+@@ -339,6 +405,7 @@ func (s *Session) resume(ctx context.Context, mode vm.DebugResumeMode) (*Event,
+ 		defer s.lifecycle.finishResume(command)
+ 	}
+ 
++	s.inspector.addParams(s.functions.takeParams())
+ 	s.inspector.resetValueReferences()
+ 	s.breakpoints.resetHit()
+ 	event, err := s.lifecycle.resume(command.ctx, mode, s.breakpoints.predicate)
+@@ -362,7 +429,7 @@ func (s *Session) convertEvent(ctx context.Context, event *vm.DebugExecutionEven
+ 
+ 	out := &Event{Depth: event.Depth, Error: event.Error}
+ 	if event.Point != nil {
+-		out.Location = s.source.RangeAt(event.Point.Span)
++		out.Location = s.functions.sourceAt(event.Point.PC).RangeAt(event.Point.Span)
+ 	}
+ 
+ 	if s.lifecycle.closed.Load() && event.Reason != vm.DebugStopCompleted && event.Reason != vm.DebugStopTerminated {
+@@ -409,6 +476,23 @@ func (s *Session) ensureOpen() error {
+ 	return s.lifecycle.ensureOpen()
+ }
+ 
++// admitRunCommand counts a command that runs the query before it takes the
++// command lock. On success the caller holds the lock and must call leaveRun
++// before unlockCommand.
++func (s *Session) admitRunCommand() error {
++	if s == nil {
++		return &StateError{Operation: "use", State: "closed"}
++	}
++
++	s.lifecycle.admitRun()
++	if err := s.lifecycle.lockCommand(); err != nil {
++		s.lifecycle.leaveRun()
++		return err
++	}
++
++	return nil
++}
++
+ func (s *Session) lockCommand() error {
+ 	if s == nil {
+ 		return &StateError{Operation: "use", State: "closed"}
+diff --git a/pkg/debugger/session_concurrency_test.go b/pkg/debugger/session_concurrency_test.go
+index 243a5727..be3534d6 100644
+--- a/pkg/debugger/session_concurrency_test.go
++++ b/pkg/debugger/session_concurrency_test.go
+@@ -49,6 +49,56 @@ func TestSessionSerializesConcurrentCommands(t *testing.T) {
+ 	if calls, maxActive, _ := execution.stats(); calls != 2 || maxActive != 1 {
+ 		t.Fatalf("unexpected serialized execution stats: calls=%d max=%d", calls, maxActive)
+ 	}
++
++	// A replacement that waits for the command lock while a run command is
++	// admitted fails, whichever of the two takes the lock first, instead of
++	// acting at the stop that command reaches.
++	session, execution = newBlockingSession(t)
++	if _, err := session.Start(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++
++	replaceDone := make(chan error, 1)
++	resumeDone := make(chan error, 1)
++	func() {
++		session.lifecycle.commandMu.Lock()
++		defer session.lifecycle.commandMu.Unlock()
++
++		go func() { replaceDone <- session.ReplaceFunction(context.Background(), "f", "FUNC f() => 1") }()
++		assertBlocked(t, replaceDone, "ReplaceFunction")
++
++		go func() {
++			_, err := session.Continue(context.Background())
++			resumeDone <- err
++		}()
++
++		for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
++			if _, running := session.lifecycle.runState(); running {
++				break
++			}
++
++			if time.Now().After(deadline) {
++				t.Fatal("Continue was not admitted")
++			}
++		}
++	}()
++
++	var replaceErr error
++	select {
++	case replaceErr = <-replaceDone:
++		waitForSignal(t, execution.resumeStarted, "resume after the replacement")
++		execution.release()
++	case <-execution.resumeStarted:
++		execution.release()
++		replaceErr = receiveLiveError(t, replaceDone)
++	}
++
++	waitForError(t, resumeDone, "continue")
++
++	var state *StateError
++	if !errors.As(replaceErr, &state) || state.State != "running" {
++		t.Fatalf("replacement waited out an admitted run command and returned %v", replaceErr)
++	}
+ }
+ 
+ func TestSessionPauseDoesNotWaitForRunningCommand(t *testing.T) {
+diff --git a/pkg/debugger/session_lifecycle.go b/pkg/debugger/session_lifecycle.go
+index 6adeaadc..4717d0d3 100644
+--- a/pkg/debugger/session_lifecycle.go
++++ b/pkg/debugger/session_lifecycle.go
+@@ -32,6 +32,8 @@ type (
+ 		lifecycleMu     sync.Mutex
+ 		closed          atomic.Bool
+ 		started         atomic.Bool
++		runAdmissions   atomic.Uint64
++		runCommands     atomic.Int32
+ 		afterRun        bool
+ 		executionClosed bool
+ 	}
+@@ -134,6 +136,54 @@ func (s *sessionLifecycle) prepareResume(ctx context.Context) (resumeCommand, er
+ 	return resumeCommand{ctx: ctx, cleanup: cleanup, cancelID: activeID}, nil
+ }
+ 
++// admitRun counts a command that runs the query (Start, Continue or a step)
++// from the moment it is called, before it waits for the command lock, so an
++// operation that needs a stop refuses as soon as such a command exists rather
++// than waiting behind it and acting at the stop it reaches. The command calls
++// leaveRun while it still holds the command lock. Every admission also moves
++// runAdmissions on, so an operation can tell that a run command was admitted
++// while it waited for the lock, even one that has finished since.
++func (s *sessionLifecycle) admitRun() {
++	s.runAdmissions.Add(1)
++	s.runCommands.Add(1)
++}
++
++func (s *sessionLifecycle) leaveRun() {
++	s.runCommands.Add(-1)
++}
++
++// runState returns the number of run commands admitted so far and whether
++// one of them was called and has not finished. The count is read first, so a
++// command admitted between the two reads shows as running.
++func (s *sessionLifecycle) runState() (admissions uint64, running bool) {
++	admissions = s.runAdmissions.Load()
++
++	return admissions, s.runCommands.Load() > 0
++}
++
++// admittedSince reports whether a run command was admitted after runState
++// returned admissions.
++func (s *sessionLifecycle) admittedSince(admissions uint64) bool {
++	return s.runAdmissions.Load() != admissions
++}
++
++// ensureStopped rejects operations that need the retained execution at a stop.
++// The caller holds the command lock.
++func (s *sessionLifecycle) ensureStopped(operation string) error {
++	if !s.started.Load() {
++		return &StateError{Operation: operation, State: "new"}
++	}
++
++	switch s.execution.Status() {
++	case vm.DebugExecutionPaused:
++		return nil
++	case vm.DebugExecutionCompleted:
++		return &StateError{Operation: operation, State: "completed"}
++	default:
++		return &StateError{Operation: operation, State: "terminated"}
++	}
++}
++
+ func (s *sessionLifecycle) finishResume(command resumeCommand) {
+ 	if command.cleanup != nil {
+ 		s.clearActiveCancel(command.cancelID)
+diff --git a/pkg/debugger/types.go b/pkg/debugger/types.go
+index 64fd356c..37e925c4 100644
+--- a/pkg/debugger/types.go
++++ b/pkg/debugger/types.go
+@@ -6,6 +6,7 @@ import (
+ 	apidebugger "github.com/MontFerret/api/debugger"
+ 
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/compiler"
+ 	"github.com/MontFerret/ferret/v2/pkg/encoding"
+ 	"github.com/MontFerret/ferret/v2/pkg/source"
+ 	"github.com/MontFerret/ferret/v2/pkg/vm"
+@@ -53,9 +54,14 @@ type (
+ 
+ 	// Config contains the dependencies for an advanced debugger session.
+ 	Config struct {
+-		Execution   vm.DebugExecution
+-		Values      vm.DebugValueAccess
+-		Services    SessionServices
++		Execution vm.DebugExecution
++		Values    vm.DebugValueAccess
++		Services  SessionServices
++		// Compiler compiles replacement functions. It should be the compiler
++		// that compiled the program, so replacements match the running code;
++		// when it is nil, a compiler with debug information and default options
++		// is used.
++		Compiler    *compiler.Compiler
+ 		DebugPoints []bytecode.DebugPoint
+ 		Params      []string
+ 		Source      source.Source
+diff --git a/pkg/engine/engine_compile.go b/pkg/engine/engine_compile.go
+index 11f0043f..2655b8ec 100644
+--- a/pkg/engine/engine_compile.go
++++ b/pkg/engine/engine_compile.go
+@@ -91,12 +91,13 @@ func (e *Engine) compile(ctx context.Context, src source.Source, debug bool, set
+ 
+ func (e *Engine) newPlan(prog *bytecode.Program) (*Plan, error) {
+ 	return &Plan{
+-		prog:         prog,
+-		closed:       make(chan struct{}),
+-		host:         e.host,
+-		hooks:        e.hooks.PlanHooks,
+-		sessionHooks: e.hooks.SessionHooks,
+-		limiter:      e.limiter,
+-		pool:         vm.NewPoolWithLimits(prog, e.idleCap, e.totalCap),
++		prog:          prog,
++		closed:        make(chan struct{}),
++		host:          e.host,
++		hooks:         e.hooks.PlanHooks,
++		sessionHooks:  e.hooks.SessionHooks,
++		limiter:       e.limiter,
++		pool:          vm.NewPoolWithLimits(prog, e.idleCap, e.totalCap),
++		debugCompiler: e.debugCompiler,
+ 	}, nil
+ }
+diff --git a/pkg/engine/internal/session/acquisition.go b/pkg/engine/internal/session/acquisition.go
+index f390c060..9cb09dcd 100644
+--- a/pkg/engine/internal/session/acquisition.go
++++ b/pkg/engine/internal/session/acquisition.go
+@@ -128,6 +128,7 @@ func (a *acquisition) newDebugSession(config Config, h *host.Host, hooks *host.S
+ 		DebugPoints: program.Metadata.DebugPoints,
+ 		Params:      program.Params,
+ 		Format:      config.DebugFormat,
++		Compiler:    config.DebugCompiler,
+ 	})
+ 	if err != nil {
+ 		_ = execution.Close()
+diff --git a/pkg/engine/internal/session/config.go b/pkg/engine/internal/session/config.go
+index 716f982c..93dc8184 100644
+--- a/pkg/engine/internal/session/config.go
++++ b/pkg/engine/internal/session/config.go
+@@ -3,6 +3,7 @@ package session
+ import (
+ 	"fmt"
+ 
++	"github.com/MontFerret/ferret/v2/pkg/compiler"
+ 	"github.com/MontFerret/ferret/v2/pkg/debugger"
+ 	encodingjson "github.com/MontFerret/ferret/v2/pkg/encoding/json"
+ 	"github.com/MontFerret/ferret/v2/pkg/logging"
+@@ -14,7 +15,10 @@ import (
+ // Config holds applied session settings before acquisition. Native option
+ // validation and ordering remain with the engine's private option target.
+ type Config struct {
+-	RandomSeed        *int64
++	RandomSeed *int64
++	// DebugCompiler compiled the program of a debug session; the session
++	// compiles replacement functions with it.
++	DebugCompiler     *compiler.Compiler
+ 	OutputContentType string
+ 	FSRoot            string
+ 	Logger            []logging.Option
+diff --git a/pkg/engine/plan.go b/pkg/engine/plan.go
+index 04926cfa..b73e2823 100644
+--- a/pkg/engine/plan.go
++++ b/pkg/engine/plan.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode"
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode/artifact"
++	"github.com/MontFerret/ferret/v2/pkg/compiler"
+ 	"github.com/MontFerret/ferret/v2/pkg/engine/internal/host"
+ 	enginesession "github.com/MontFerret/ferret/v2/pkg/engine/internal/session"
+ 	"github.com/MontFerret/ferret/v2/pkg/runtime"
+@@ -23,8 +24,11 @@ type Plan struct {
+ 	host         *host.Host
+ 	limiter      *enginesession.Limiter
+ 	pool         *vm.Pool
+-	closed       chan struct{}
+-	closeOnce    sync.Once
++	// debugCompiler is the engine's debug compiler; debug sessions compile
++	// replacement functions with it.
++	debugCompiler *compiler.Compiler
++	closed        chan struct{}
++	closeOnce     sync.Once
+ }
+ 
+ // Params returns the list of parameter names declared in the query.
+diff --git a/pkg/engine/plan_session.go b/pkg/engine/plan_session.go
+index baaa000c..7e8f274f 100644
+--- a/pkg/engine/plan_session.go
++++ b/pkg/engine/plan_session.go
+@@ -50,6 +50,8 @@ func (p *Plan) NewDebugSession(ctx context.Context, setters ...SessionOption) (*
+ 		return nil, err
+ 	}
+ 
++	opts.config.DebugCompiler = p.debugCompiler
++
+ 	session, err := enginesession.NewDebugSession(ctx, opts.config, p.host, p.sessionHooks, p.limiter, p.prog, p.closed)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/pkg/internal/debugpoint/index.go b/pkg/internal/debugpoint/index.go
+index b47bebdb..acc92584 100644
+--- a/pkg/internal/debugpoint/index.go
++++ b/pkg/internal/debugpoint/index.go
+@@ -70,6 +70,12 @@ func New(points []bytecode.DebugPoint) (Index, error) {
+ 	return Index{points: ordered, byID: byID}, nil
+ }
+ 
++// Adopt makes the index serve the points of other, which takes the place of a
++// copy: an index must not be copied. Lookups made earlier keep their points.
++func (i *Index) Adopt(other *Index) {
++	*i = Index{points: other.points, byID: other.byID}
++}
++
+ // Points returns all debug points in PC order.
+ func (i *Index) Points() []bytecode.DebugPoint {
+ 	return i.points
+diff --git a/pkg/vm/debug.go b/pkg/vm/debug.go
+index 03296c77..30622418 100644
+--- a/pkg/vm/debug.go
++++ b/pkg/vm/debug.go
+@@ -64,6 +64,12 @@ type (
+ 		Close() error
+ 	}
+ 
++	// DebugProgramExtender optionally lets a paused execution adopt a program that
++	// appends to the running one, for debug-time code changes.
++	DebugProgramExtender interface {
++		ExtendProgram(*bytecode.Program, map[bytecode.FunctionID]bytecode.FunctionID) error
++	}
++
+ 	// DebugFrameInspector optionally exposes bindings for retained caller frames.
+ 	// Frame indexes follow DebugExecution.Frames: zero is the current frame and
+ 	// larger indexes walk callers from nearest to farthest.
+@@ -277,11 +283,9 @@ func (d *debugExecution) FrameLocals(frame int) ([]DebugLocal, error) {
+ 			return nil, err
+ 		}
+ 
+-		if binding.Cell {
+-			if handle, ok := value.(mem.CellHandle); ok {
+-				if cellValue, exists := d.vm.state.cells.Get(handle); exists {
+-					value = cellValue
+-				}
++		if handle, ok := value.(mem.CellHandle); ok {
++			if cellValue, exists := d.vm.state.cells.Get(handle); exists {
++				value = cellValue
+ 			}
+ 		}
+ 
+diff --git a/pkg/vm/debug_program_swap.go b/pkg/vm/debug_program_swap.go
+new file mode 100644
+index 00000000..06becbf5
+--- /dev/null
++++ b/pkg/vm/debug_program_swap.go
+@@ -0,0 +1,95 @@
++package vm
++
++import (
++	"slices"
++
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/internal/debugpoint"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/vm/internal/diagnostics"
++)
++
++// ExtendProgram makes a paused execution run program from now on. program must
++// keep every instruction and table entry of the running one in place, so
++// retained frames and their PCs stay valid, and only add to them. Calls that
++// start afterwards follow redirects, which maps function IDs to their
++// replacements. A program that fails validation or warmup changes nothing.
++func (d *debugExecution) ExtendProgram(program *bytecode.Program, redirects map[bytecode.FunctionID]bytecode.FunctionID) error {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	if d.status != DebugExecutionPaused || d.current == nil || d.terminalErr != nil {
++		return runtime.Error(runtime.ErrInvalidOperation, "debug execution is not paused at a resumable source location")
++	}
++
++	if err := validate(program); err != nil {
++		return err
++	}
++
++	if err := bytecode.ValidateProgram(program); err != nil {
++		return err
++	}
++
++	if !d.extendedBy(program) {
++		return runtime.Error(runtime.ErrInvalidOperation, "program does not extend the running program")
++	}
++
++	points, err := debugpoint.New(program.Metadata.DebugPoints)
++	if err != nil {
++		return runtime.Errorf(runtime.ErrInvalidOperation, "invalid debug points: %s", err)
++	}
++
++	plan, err := buildExecPlan(program)
++	if err != nil {
++		return err
++	}
++
++	plan.redirectCalls(redirects)
++
++	candidate := &VM{
++		cache:   d.vm.cache.Extended(len(program.Bytecode), len(program.Functions.Host)),
++		program: program,
++		plan:    plan,
++	}
++
++	if err := warmup(candidate, d.env); err != nil {
++		return diagnostics.WrapRuntimeError(program, 0, nil, err)
++	}
++
++	// Registers may already hold the running program's constants; the copies
++	// compiled into program must not diverge from them.
++	copy(program.Constants, d.vm.program.Constants)
++
++	d.vm.program = program
++	d.vm.plan = plan
++	d.vm.cache = candidate.cache
++	d.vm.state.adoptProgram(program, d.env)
++	d.points.Adopt(&points)
++	d.current = d.points.PointByID(d.current.ID)
++
++	return nil
++}
++
++func (d *debugExecution) extendedBy(next *bytecode.Program) bool {
++	running := d.vm.program
++	code, udfs := len(running.Bytecode), len(running.Functions.UserDefined)
++	hosts, params := len(running.Functions.Host), len(running.Params)
++
++	return len(next.Bytecode) >= code && slices.Equal(next.Bytecode[:code], running.Bytecode) &&
++		len(next.Functions.UserDefined) >= udfs && slices.Equal(next.Functions.UserDefined[:udfs], running.Functions.UserDefined) &&
++		len(next.Functions.Host) >= hosts && slices.Equal(next.Functions.Host[:hosts], running.Functions.Host) &&
++		len(next.Params) >= params && slices.Equal(next.Params[:params], running.Params) &&
++		len(next.Constants) >= len(running.Constants)
++}
++
++// redirectCalls sends UDF calls of a replaced function to its replacement. Frames
++// that already entered the replaced function are unaffected.
++func (p *execPlan) redirectCalls(redirects map[bytecode.FunctionID]bytecode.FunctionID) {
++	for _, descriptors := range [][]callDescriptor{p.udfCallDescriptors, p.udfTailCallDescriptors} {
++		for i := range descriptors {
++			if target, ok := redirects[descriptors[i].ID]; ok {
++				descriptors[i].ID = target
++			}
++		}
++	}
++}
+diff --git a/pkg/vm/internal/diagnostics/runtime_error.go b/pkg/vm/internal/diagnostics/runtime_error.go
+index 0cc04fe3..86e2860b 100644
+--- a/pkg/vm/internal/diagnostics/runtime_error.go
++++ b/pkg/vm/internal/diagnostics/runtime_error.go
+@@ -27,6 +27,7 @@ func NewRuntimeError(
+ 		Cause:   cause,
+ 		Kind:    kind,
+ 		Span:    SpanAt(program, pc-1),
++		PC:      pc - 1,
+ 		Hint:    hint,
+ 		Label:   label,
+ 		Message: message,
+@@ -95,6 +96,7 @@ func RuntimeErrorFromPanic(program *bytecode.Program, pc int, callStack []frame.
+ 		Cause:   cause,
+ 		Kind:    diagnostics.UnexpectedError,
+ 		Span:    SpanAt(program, pc-1),
++		PC:      pc - 1,
+ 		Hint:    "This indicates an internal VM bug; please report it with the query and stack context",
+ 		Label:   "panic occurred during VM execution",
+ 		Message: "unexpected runtime panic",
+@@ -117,6 +119,7 @@ func ToRuntimeError(program *bytecode.Program, pc int, callStack []frame.TraceEn
+ 		Cause:   err,
+ 		Kind:    UncaughtError,
+ 		Span:    runtimeErrorSpan(program, pc, err),
++		PC:      pc - 1,
+ 		Message: "runtime error",
+ 	}
+ 
+@@ -246,7 +249,7 @@ func ToRuntimeError(program *bytecode.Program, pc int, callStack []frame.TraceEn
+ 		spec.Note = fmt.Sprintf("this query requires parameter '%s'", name)
+ 		spec.Hint = fmt.Sprintf("Provide a value for %s before executing this query", name)
+ 	case errors.Is(err, ErrUnresolvedFunction):
+-		name := sourceTextAt(program, spec.Span)
++		name := sourceTextAt(program, spec.PC, spec.Span)
+ 
+ 		spec.Kind = UnresolvedSymbol
+ 		spec.Message = "unresolved function"
+diff --git a/pkg/vm/internal/diagnostics/runtime_error_builder.go b/pkg/vm/internal/diagnostics/runtime_error_builder.go
+index 7f2df5fa..42a2834f 100644
+--- a/pkg/vm/internal/diagnostics/runtime_error_builder.go
++++ b/pkg/vm/internal/diagnostics/runtime_error_builder.go
+@@ -18,6 +18,7 @@ type runtimeDiagnosticSpec struct {
+ 	Message string
+ 	Note    string
+ 	Span    source.Span
++	PC      int
+ }
+ 
+ func newRuntimeErrorWithSpec(
+@@ -29,25 +30,27 @@ func newRuntimeErrorWithSpec(
+ 		spec.Hint = synthesizeRuntimeHint(spec)
+ 	}
+ 
++	src := runtimeErrorSource(program, spec.PC)
++
+ 	return &RuntimeError{
+ 		Diagnostic: &diagnostics.Diagnostic{
+ 			Kind:    spec.Kind,
+ 			Message: spec.Message,
+ 			Hint:    spec.Hint,
+ 			Note:    appendStackNote(spec.Note, callStack),
+-			Source:  runtimeErrorSource(program),
+-			Spans:   buildSpans(program, callStack, spec.Span, spec.Label),
++			Source:  src,
++			Spans:   buildSpans(program, src, callStack, spec.Span, spec.Label),
+ 			Cause:   spec.Cause,
+ 		},
+ 	}
+ }
+ 
+-func runtimeErrorSource(program *bytecode.Program) source.Source {
++func runtimeErrorSource(program *bytecode.Program, pc int) source.Source {
+ 	if program == nil {
+ 		return source.Source{}
+ 	}
+ 
+-	return program.Source
++	return program.SourceAt(pc)
+ }
+ 
+ func unwrapRuntimeDetail(err error) (string, error) {
+diff --git a/pkg/vm/internal/diagnostics/span.go b/pkg/vm/internal/diagnostics/span.go
+index 38e15582..ac25ad06 100644
+--- a/pkg/vm/internal/diagnostics/span.go
++++ b/pkg/vm/internal/diagnostics/span.go
+@@ -34,12 +34,17 @@ func CallArgumentSpanAt(program *bytecode.Program, pc int, pos int) source.Span
+ 	return spans[pos]
+ }
+ 
+-func sourceTextAt(program *bytecode.Program, span source.Span) string {
+-	if program == nil || program.Source.Empty() {
++func sourceTextAt(program *bytecode.Program, pc int, span source.Span) string {
++	if program == nil {
++		return ""
++	}
++
++	src := program.SourceAt(pc)
++	if src.Empty() {
+ 		return ""
+ 	}
+ 
+-	text := program.Source.Content()
++	text := src.Content()
+ 	if span.Start < 0 || span.End <= span.Start || span.End > len(text) {
+ 		return ""
+ 	}
+diff --git a/pkg/vm/internal/diagnostics/stack.go b/pkg/vm/internal/diagnostics/stack.go
+index 037be64f..0c5564d5 100644
+--- a/pkg/vm/internal/diagnostics/stack.go
++++ b/pkg/vm/internal/diagnostics/stack.go
+@@ -16,7 +16,7 @@ func attachCallStack(err *RuntimeError, program *bytecode.Program, callStack []f
+ 	}
+ 
+ 	if !hasStackTraceLabel(err.Spans) {
+-		err.Spans = append(callStackSpans(program, callStack), err.Spans...)
++		err.Spans = append(callStackSpans(program, err.Source, callStack), err.Spans...)
+ 	}
+ 
+ 	err.Note = appendStackNote(err.Note, callStack)
+@@ -34,7 +34,9 @@ func hasStackTraceLabel(spans []diagnostics.ErrorSpan) bool {
+ 	return false
+ }
+ 
+-func callStackSpans(program *bytecode.Program, callStack []frame.TraceEntry) []diagnostics.ErrorSpan {
++// callStackSpans leaves out call sites of another source than src: a diagnostic
++// renders all of its spans against one source, and its stack note names them all.
++func callStackSpans(program *bytecode.Program, src source.Source, callStack []frame.TraceEntry) []diagnostics.ErrorSpan {
+ 	if len(callStack) == 0 {
+ 		return nil
+ 	}
+@@ -47,6 +49,10 @@ func callStackSpans(program *bytecode.Program, callStack []frame.TraceEntry) []d
+ 			continue
+ 		}
+ 
++		if program != nil && program.SourceAt(entry.CallSitePC).ID() != src.ID() {
++			continue
++		}
++
+ 		label := fmt.Sprintf("called from (#%d)", i+1)
+ 		if name := strings.TrimSpace(entry.FnName); name != "" {
+ 			label = fmt.Sprintf("called from %s (#%d)", name, i+1)
+@@ -58,8 +64,8 @@ func callStackSpans(program *bytecode.Program, callStack []frame.TraceEntry) []d
+ 	return spans
+ }
+ 
+-func buildSpans(program *bytecode.Program, callStack []frame.TraceEntry, mainSpan source.Span, label string) []diagnostics.ErrorSpan {
+-	spans := callStackSpans(program, callStack)
++func buildSpans(program *bytecode.Program, src source.Source, callStack []frame.TraceEntry, mainSpan source.Span, label string) []diagnostics.ErrorSpan {
++	spans := callStackSpans(program, src, callStack)
+ 	spans = append(spans, diagnostics.NewMainErrorSpan(mainSpan, label))
+ 
+ 	return spans
+diff --git a/pkg/vm/internal/frame/stack.go b/pkg/vm/internal/frame/stack.go
+index d23f3f51..68a1fc29 100644
+--- a/pkg/vm/internal/frame/stack.go
++++ b/pkg/vm/internal/frame/stack.go
+@@ -182,3 +182,30 @@ func (s *CallStack) CallSitePCs() []int {
+ 
+ 	return pcs
+ }
++
++// ActivationRegisters returns the registers of the nearest running call of
++// fnID, or of the top-level body for bytecode.NoFunction. current holds the
++// registers of the innermost call, which no frame has saved yet.
++func (s *CallStack) ActivationRegisters(fnID bytecode.FunctionID, current []runtime.Value) ([]runtime.Value, bool) {
++	if len(s.frames) == 0 {
++		return current, fnID == bytecode.NoFunction
++	}
++
++	if fnID == bytecode.NoFunction {
++		return s.frames[0].CallerRegisters, true
++	}
++
++	for i := len(s.frames) - 1; i >= 0; i-- {
++		if s.frames[i].FnID != fnID {
++			continue
++		}
++
++		if i == len(s.frames)-1 {
++			return current, true
++		}
++
++		return s.frames[i+1].CallerRegisters, true
++	}
++
++	return nil, false
++}
+diff --git a/pkg/vm/internal/mem/cache.go b/pkg/vm/internal/mem/cache.go
+index 6014a6be..8f5228ed 100644
+--- a/pkg/vm/internal/mem/cache.go
++++ b/pkg/vm/internal/mem/cache.go
+@@ -69,6 +69,21 @@ func NewCache(bytecodeLen, hostCallCount, shapeCacheLimit int) *Cache {
+ 	}
+ }
+ 
++// Extended returns a cache for a program that appends to the cached one. Entries
++// of existing instructions carry over; host bindings and regexps start unverified
++// so warmup checks the additions. The receiver is left untouched.
++func (c *Cache) Extended(bytecodeLen, hostCallCount int) *Cache {
++	out := NewCache(bytecodeLen, hostCallCount, 0)
++	out.ShapeCache = c.ShapeCache
++
++	copy(out.HostFunctions, c.HostFunctions)
++	copy(out.Regexps, c.Regexps)
++	copy(out.LoadKeyICs, c.LoadKeyICs)
++	copy(out.LoadKeyConstICs, c.LoadKeyConstICs)
++
++	return out
++}
++
+ func NewLoadKeyCache() *LoadKeyCache {
+ 	return &LoadKeyCache{}
+ }
+diff --git a/pkg/vm/state.go b/pkg/vm/state.go
+index 2249a678..37d3713c 100644
+--- a/pkg/vm/state.go
++++ b/pkg/vm/state.go
+@@ -56,6 +56,14 @@ func (s *execState) init(program *bytecode.Program) {
+ 	s.windows = mem.NewWindowPool(maxUDFRegisters(program.Functions.UserDefined))
+ }
+ 
++// adoptProgram rebinds the state of a retained run to a program that extends the
++// one it runs. Frames, registers, and cells stay as they are.
++func (s *execState) adoptProgram(program *bytecode.Program, env *Environment) {
++	s.program = program
++	s.catchByPC = buildCatchByPC(len(program.Bytecode), program.CatchTable)
++	_ = s.bindParams(env)
++}
++
+ func (s *execState) startRun(env *Environment) error {
+ 	s.env = env
+ 	s.startedAt = time.Now()
+diff --git a/pkg/vm/vm.go b/pkg/vm/vm.go
+index ec810ae5..de1c838f 100644
+--- a/pkg/vm/vm.go
++++ b/pkg/vm/vm.go
+@@ -625,6 +625,18 @@ func (vm *VM) runCore(ctx context.Context, env *Environment, retained bool) (run
+ 			if err := state.storeCell(handle, state.valueOf(constants, src1)); err != nil {
+ 				state.raiseInvariantAt(pc, err)
+ 			}
++		case bytecode.OpLoadOuter:
++			outer, ok := state.frames.ActivationRegisters(bytecode.FunctionID(src1-1), state.registers)
++			if !ok || src2.Register() >= len(outer) {
++				state.raiseInvariantAt(pc, diagnostics.NewInvariantError(
++					"invalid outer binding",
++					runtime.Errorf(runtime.ErrUnexpected, "no running call of function %d holds register %d at pc %d", src1-1, src2, pc),
++				))
++
++				break
++			}
++
++			state.writeBorrowedRegister(dst, outer[src2])
+ 		case bytecode.OpLoadArray:
+ 			reg[dst] = runtime.NewArray(int(src1))
+ 		case bytecode.OpLoadObject:
+diff --git a/uapi/debug_session.go b/uapi/debug_session.go
+index 099555c9..84f14461 100644
+--- a/uapi/debug_session.go
++++ b/uapi/debug_session.go
+@@ -116,6 +116,10 @@ func (s *debugSession) EvaluateFrame(
+ 	return value, wrapDiagnosticError(err)
+ }
+ 
++func (s *debugSession) ReplaceFunction(ctx context.Context, name, source string) error {
++	return wrapDiagnosticError(s.native.ReplaceFunction(ctx, name, source))
++}
++
+ func (s *debugSession) Close() error {
+ 	return wrapDiagnosticError(s.native.Close())
+ }

@@ -1,0 +1,24 @@
+Replace a function while the debugger is paused - ACCEPTED 2026-11-18 (r15)
+Challenge: kh72q4t1anyrpbt6wnd094znp58hs95d
+
+Bundle (save/): solution.patch md5 4b19e7e3, test.patch bf6955b5, meta.md 2516e0e8,
+Dockerfile 5fc07e9a, Title.txt.
+
+Graded round (batch reeval-331d42e1, the 12 non-stale runs), one folder per run in agent-runs/:
+  Orion  #1   FAIL_VERIFIED  rd7c29nnjsada1jqkzytqefwe58jfbn2  seq 444,428
+  Orion  #2   PASS_VERIFIED  rd776s48y7tw36vcqnradfa4as8jfg56  seq 383,356
+  Orion  #3   FAIL_VERIFIED  rd7brxjx0wvn1k5a52kpvqnjn98jf4hs  seq 373,420
+  Orion  #4   FAIL_VERIFIED  rd75055s286x0q0zvsjx7a3dws8je8bf  seq 407,501
+  Nova   #5   FAIL_VERIFIED  rd741y0ej72yat0n5bzrngzqad8jehtz  seq 1,333,353
+  Nova   #6   FAIL_VERIFIED  rd74nf528111s6vm6ksw2mb0zs8jexdn  seq 1,488,427
+  Nova   #7   FAIL_VERIFIED  rd72013tj5ng7q2qwfrann4krh8je08y  seq 1,347,189
+  Nova   #8   FAIL_VERIFIED  rd70r90bgh6mcyzwean83qs7198jfzvg  seq 1,433,760
+  Vega   #9   FAIL_VERIFIED  rd77yh4m089scqe2qna8pwcn9n8jf6bv  seq 539,833
+  Vega   #10  FAIL_VERIFIED  rd7e557m3dmaky3a4aq12trpnh8jf3v8  seq 570,198
+  Vega   #11  FAIL_VERIFIED  rd7cmzvh7mv7f8js21kvb2t5wd8je1s2  seq 597,148
+  Vega   #12  FAIL_VERIFIED  rd75gkr9p0sfevpaehht6bpgsx8jf4ah  seq 511,047
+
+Result: Orion 1/4 (Orion #2, seq 383,356), Nova 0/4, Vega 0/4.
+
+Each run folder: solution-patch.patch, workspace-diff.patch, trajectory.json,
+junit-new.xml, junit-baseline.xml, test-log.txt (downloaded with shipd runs download on 2026-11-26).

@@ -1,0 +1,36 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites tests="14" failures="3" errors="0" skipped="0"><testsuite name="new" tests="14" failures="3" errors="0" skipped="0"><testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.835" />
+  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.786" />
+  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.139" />
+  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.229" />
+  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.316" />
+  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.05">
+    <failure message="Step 46 differs ==&gt; expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/a.bin -&gt; failed: b&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: Step 46 differs ==&gt; expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/a.bin -&gt; failed: b&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.basex.core.MainMemDatabaseef072fTest.compare(MainMemDatabaseef072fTest.java:751)
+	at org.basex.core.MainMemDatabaseef072fTest.resourceErrors(MainMemDatabaseef072fTest.java:646)
+</failure>
+  </testcase>
+  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.031" />
+  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.138" />
+  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.063" />
+  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.147" />
+  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.21">
+    <failure message="Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.&#10;1 resource(s) renamed.&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: 
+Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.
+1 resource(s) renamed.&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.basex.core.MainMemDatabaseef072fTest.compare(MainMemDatabaseef072fTest.java:751)
+	at org.basex.core.MainMemDatabaseef072fTest.binaryResources(MainMemDatabaseef072fTest.java:433)
+</failure>
+  </testcase>
+  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.115">
+    <failure message="Step 19 differs ==&gt; expected: &lt;ADD TO y/ /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/dir -&gt; failed: raw/y&gt; but was: &lt;ADD TO y/ /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/dir -&gt; failed: y&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: Step 19 differs ==&gt; expected: &lt;ADD TO y/ /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/dir -&gt; failed: raw/y&gt; but was: &lt;ADD TO y/ /tmp/repo-tests.MUH5nk/tmp/Sandbox-26950/input-ef072f/dir -&gt; failed: y&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.basex.core.MainMemDatabaseef072fTest.compare(MainMemDatabaseef072fTest.java:751)
+	at org.basex.core.MainMemDatabaseef072fTest.rawResources(MainMemDatabaseef072fTest.java:479)
+</failure>
+  </testcase>
+  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.143" />
+  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.47" />
+</testsuite></testsuites>

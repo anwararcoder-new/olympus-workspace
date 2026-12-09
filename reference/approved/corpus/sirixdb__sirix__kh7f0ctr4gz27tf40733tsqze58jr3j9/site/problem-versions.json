@@ -1,0 +1,17 @@
+[
+  {
+    "_creationTime": 1795652220790.9321,
+    "_id": "kd71qydb1dr9293br3mrmz6m4s8jyv44",
+    "createdAt": 1795652220790,
+    "isLocked": true,
+    "reviewState": "accepted_as_final",
+    "version": 1
+  },
+  {
+    "_creationTime": 1795470325572.3508,
+    "_id": "kd7bnax6q8ayggme1th6cbaz3d8jsdc3",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 0
+  }
+]

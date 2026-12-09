@@ -1,0 +1,1645 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..d06b01bf
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,240 @@
++#!/usr/bin/env bash
++# Runs the Go tests of this repository and writes a JUnit report.
++#
++#   test.sh --output_path <report.xml> base   the existing tests
++#   test.sh --output_path <report.xml> new    the tests of calling functions while a debug session is paused
++set -uo pipefail
++
++MODE=""
++REPORT=""
++
++fail_usage() {
++    echo "usage: test.sh --output_path <report.xml> <base|new>" >&2
++    exit 2
++}
++
++while [[ $# -gt 0 ]]; do
++    case "$1" in
++        --output_path)
++            [[ $# -ge 2 && -z "$REPORT" ]] || fail_usage
++            REPORT="$2"
++            shift 2
++            ;;
++        --output_path=*)
++            [[ -z "$REPORT" ]] || fail_usage
++            REPORT="${1#*=}"
++            shift
++            ;;
++        base | new)
++            [[ -z "$MODE" ]] || fail_usage
++            MODE="$1"
++            shift
++            ;;
++        *)
++            fail_usage
++            ;;
++    esac
++done
++[[ -n "$MODE" && -n "$REPORT" ]] || fail_usage
++
++REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$REPO" || exit 1
++
++mkdir -p "$(dirname "$REPORT")"
++REPORT="$(cd "$(dirname "$REPORT")" && pwd)/$(basename "$REPORT")"
++rm -f "$REPORT"
++
++# The runner may start with a minimal PATH, so look for the toolchain where the image puts it.
++for dir in /usr/local/go/bin /usr/local/bin; do
++    [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]] && PATH="$PATH:$dir"
++done
++export PATH
++export GOFLAGS="${GOFLAGS:--mod=readonly}"
++
++EVENTS="$(mktemp)"
++LOG="$(mktemp)"
++trap 'rm -f "$EVENTS" "$LOG"' EXIT
++
++xml_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' |
++        sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++json_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013-\037' |
++        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | awk '{ printf "%s\\n", $0 }'
++}
++
++# fail_listing records in the event stream a failed test case named after a
++# package listing command, carrying that command's error output, so that a
++# package that cannot be listed fails the run instead of being left out.
++fail_listing() {
++    local name="$1" details="$2"
++    {
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"%s"}\n' "$name" "$(json_escape "$(printf '%s\n' "$details" | sed 's/^/    /')")"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\n"}\n'
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\ttest.sh\\t0.000s\\n"}\n'
++    } >> "$EVENTS"
++    STATUS=1
++}
++
++# fail_unbuilt records in the event stream, for every package whose tests did
++# not build, each test of the package as failed with the build output, so that
++# the report names them with the reason instead of leaving them out. The build
++# output is under the build that failed, which may be one the package imports.
++fail_unbuilt() {
++    local module unbuilt pkg failed names details name events
++    module="$(go list -m 2> /dev/null)"
++    unbuilt="$(sed -n 's/.*"Action":"fail","Package":"\([^"]*\)".*"FailedBuild":"\([^"]*\)".*/\1\t\2/p' "$EVENTS" | sort -u)"
++    [[ -n "$module" && -n "$unbuilt" ]] || return 0
++    events="$(
++        while IFS=$'\t' read -r pkg failed; do
++            [[ "$pkg" == "$module" || "$pkg" == "$module"/* ]] || continue
++            names="$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)([A-Za-z0-9_]* \*testing\.T).*/\1/p' ".${pkg#"$module"}"/*_test.go 2> /dev/null | sort -u)"
++            [[ -n "$names" ]] || continue
++            details="$(grep -F "{\"ImportPath\":\"$failed\",\"Action\":\"build-output\"" "$EVENTS" |
++                sed -n 's/.*"Output":"\(.*\)"}$/    \1/p' | tr -d '\n')"
++            [[ -n "$details" ]] || details='    the tests of the package did not build\n'
++            while IFS= read -r name; do
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$pkg" "$name" "$name"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"%s"}\n' "$pkg" "$name" "$details"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$pkg" "$name" "$name"
++            done <<< "$names"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\n"}\n' "$pkg"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\t%s\\t0.000s\\n"}\n' "$pkg" "$pkg"
++        done <<< "$unbuilt"
++    )"
++    [[ -z "$events" ]] || printf '%s\n' "$events" >> "$EVENTS"
++}
++
++# write_failures writes a report in which each name given on stdin is a failed
++# test case carrying the same message. It is used when there is nothing the
++# converter could turn into a report.
++write_failures() {
++    local classname="$1" message="$2" details="$3"
++    local names count=0
++    names="$(cat)"
++    [[ -n "$names" ]] && count="$(printf '%s\n' "$names" | grep -c .)"
++    {
++        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++        printf '<testsuites tests="%s" failures="%s">\n' "$count" "$count"
++        printf '  <testsuite name="%s" tests="%s" failures="%s" errors="0" skipped="0">\n' \
++            "$(xml_escape "$classname")" "$count" "$count"
++        while IFS= read -r name; do
++            [[ -z "$name" ]] && continue
++            printf '    <testcase classname="%s" name="%s" time="0">\n' \
++                "$(xml_escape "$classname")" "$(xml_escape "$name")"
++            printf '      <failure message="%s">%s</failure>\n' \
++                "$(xml_escape "$message")" "$(xml_escape "$details")"
++            printf '    </testcase>\n'
++        done <<< "$names"
++        printf '  </testsuite>\n</testsuites>\n'
++    } > "$REPORT"
++}
++
++if ! command -v go > /dev/null 2>&1 || ! command -v go-junit-report > /dev/null 2>&1; then
++    echo "test.sh" | write_failures "test.sh" "go or go-junit-report is not installed" "PATH=$PATH"
++    exit 1
++fi
++
++NEW_PACKAGE="./test/integration/invoke"
++NEW_FILE="test/integration/invoke/invoke_4d81b3_test.go"
++
++STATUS=0
++if [[ "$MODE" == "new" ]]; then
++    go test -count=1 -timeout 40m -json "$NEW_PACKAGE" > "$EVENTS" 2> "$LOG" || STATUS=$?
++else
++    LISTED="$(mktemp)"
++    LISTERR="$(mktemp)"
++    PINNED="$(mktemp -d)"
++    trap 'put_back_tests; rm -rf "$PINNED"; rm -f "$EVENTS" "$LOG" "$LISTED" "$LISTERR"' EXIT
++
++    # put_back_tests puts back the test files that were replaced below, as they
++    # were before this run, so the checkout is left as it was found.
++    put_back_tests() {
++        local file
++        [[ -s "$PINNED/list" ]] || return 0
++        while IFS= read -r -d '' file; do
++            if [[ -e "$PINNED/kept/$file" ]]; then
++                cp -p "$PINNED/kept/$file" "$file"
++            else
++                rm -f "$file"
++            fi
++        done < "$PINNED/list"
++    }
++
++    # The existing tests run from the repository's own copies at the pinned
++    # commit, so a change to one of them cannot change what this mode checks.
++    # Without a git checkout that has the commit, the files are used as they are.
++    BASE_COMMIT="3dcc1849b08685e9cdc71021fd2b6dd9d4003077"
++    if git -c safe.directory='*' cat-file -e "$BASE_COMMIT^{commit}" 2> /dev/null; then
++        git -c safe.directory='*' diff --name-only --diff-filter=MD -z "$BASE_COMMIT" -- '*_test.go' > "$PINNED/list" 2>> "$LOG"
++        while IFS= read -r -d '' file; do
++            if [[ -e "$file" ]]; then
++                mkdir -p "$PINNED/kept/$(dirname "$file")" && cp -p "$file" "$PINNED/kept/$file"
++            fi
++            mkdir -p "$(dirname "$file")"
++            git -c safe.directory='*' show "$BASE_COMMIT:$file" > "$file" 2>> "$LOG" || true
++        done < "$PINNED/list"
++    fi
++
++    if ! go list ./... > "$LISTED" 2> "$LISTERR"; then
++        fail_listing "GoListPackages" "$(cat "$LISTERR")"
++    fi
++    cat "$LISTERR" >> "$LOG"
++
++    # The existing tests of every package except:
++    # - pkg/engine/internal/host, pkg/engine/internal/session and scripts,
++    #   whose tests depend on the operating system (temporary-directory cleanup,
++    #   running a shell script);
++    # - the new package.
++    PACKAGES="$(grep -v \
++        -e '/pkg/engine/internal/host$' -e '/pkg/engine/internal/session$' \
++        -e '/scripts$' -e '/test/integration/invoke$' \
++        -e '/test/spec$' -e '/test/integration/vm$' -e '/test/integration/optimization$' \
++        -e '/pkg/vm/internal/data$' "$LISTED")"
++    {
++        # TestSequenceRunnerFailsUnexpectedPanics runs a nested suite whose test is
++        # meant to fail, and its output reads like results of tests of its own.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestSequenceRunnerFailsUnexpectedPanics$' ./test/spec || STATUS=$?
++        # A few cases are named after whole queries of about 1000 characters;
++        # go test -json splits their result lines, so no result can be read for them.
++        go test -count=1 -timeout 20m -json -skip 'TestForWhileNested/VM/.*/.{900}' ./test/integration/vm || STATUS=$?
++        go test -count=1 -timeout 20m -json \
++            -skip 'TestRegisterCoalescing/optimization/.{900}' ./test/integration/optimization || STATUS=$?
++        # TestStreamGroupIteratorUsesOneFixedDeadline bounds two waits to 40 and
++        # 70 milliseconds of wall-clock time, which a busy machine can exceed.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestStreamGroupIteratorUsesOneFixedDeadline$' ./pkg/vm/internal/data || STATUS=$?
++        # shellcheck disable=SC2086
++        go test -count=1 -timeout 20m -json $PACKAGES || STATUS=$?
++    } >> "$EVENTS" 2>> "$LOG"
++    fail_unbuilt
++fi
++cat "$LOG" >&2
++
++if [[ -s "$EVENTS" ]]; then
++    go-junit-report -parser gojson -in "$EVENTS" -out "$REPORT" 2>> "$LOG" || rm -f "$REPORT"
++fi
++
++# When the new package does not build, the run names no test at all. Every test
++# of the file then counts as failed, under the name a normal run gives it, so
++# that none of them silently disappears from the report.
++if [[ "$MODE" == "new" ]] && ! grep -q '<testcase[^>]*name="Test' "$REPORT" 2> /dev/null; then
++    details="$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T) {$/\1/p' "$NEW_FILE" 2> /dev/null |
++        write_failures "github.com/MontFerret/ferret/v2/test/integration/invoke" "the tests did not run" "$details"
++    [[ -s "$REPORT" ]] && grep -q '<testcase' "$REPORT" ||
++        echo "test.sh" | write_failures "test.sh" "the tests did not run" "$details"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++
++if ! grep -q '<testcase' "$REPORT" 2> /dev/null; then
++    echo "test.sh" | write_failures "test.sh" "go test produced no report (exit $STATUS)" \
++        "$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++exit "$STATUS"
+diff --git a/test/integration/invoke/invoke_4d81b3_test.go b/test/integration/invoke/invoke_4d81b3_test.go
+new file mode 100644
+index 00000000..f96c7a6b
+--- /dev/null
++++ b/test/integration/invoke/invoke_4d81b3_test.go
+@@ -0,0 +1,1393 @@
++package invoke_test
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/MontFerret/ferret/v2"
++	"github.com/MontFerret/ferret/v2/pkg/debugger"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++)
++
++type scenario struct {
++	name  string
++	query string
++	// steps: "cmd" or "cmd => want". Commands:
++	//   start in over out cont bp:N clear
++	//   inv:F:EXPR   Invoke(frame F, EXPR); want "Type Display", "error", or
++	//                a key of errorKinds for an error of that kind
++	//   inv-nil:F:EXPR      Invoke with a nil context; "invalid argument" when
++	//                       the error is runtime.ErrInvalidArgument
++	//   inv-deadline:F:EXPR Invoke with a deadline that passes after the call
++	//                       reached ENTER or BLOCK; "deadline exceeded" when the
++	//                       error is context.DeadlineExceeded and the call
++	//                       returned within callBound after the deadline
++	//   inv-cancel:F:EXPR   Invoke and cancel the context once the call reaches
++	//                       ENTER or BLOCK; "canceled" when the error is
++	//                       context.Canceled and came within callBound
++	//   inv-canceled:F:EXPR Invoke with a context canceled before the call;
++	//                       "canceled" when the error is context.Canceled
++	//   inv-close:F:EXPR    Invoke with no deadline and close the session once
++	//                       the call reaches ENTER or BLOCK; "error" when it then
++	//                       returned an error within callBound
++	//   inv-expand:F:EXPR, eval-expand:F:EXPR  Invoke or EvaluateFrame, then
++	//                       list the children of the result with
++	//                       Session.Variables: "name=Type Display, ..."
++	//   close        Session.Close
++	//   eval:F:EXPR  EvaluateFrame; want "Type Display" or "error"
++	//   frames       want "name@line,name@line" (frame 0 first)
++	//   host         want the host call log
++	// A stop's want is "<reason> <line> d<depth>"; completion is "completed <json>".
++	steps []string
++	// saved is set by the runner, which runs every scenario twice: on the
++	// plan from Engine.CompileDebug, and on that plan written with
++	// Plan.Marshal and read back with Engine.Load.
++	saved bool
++}
++
++// label names the scenario and the plan it ran on.
++func (sc scenario) label() string {
++	if sc.saved {
++		return sc.name + " (saved and loaded plan)"
++	}
++	return sc.name
++}
++
++type host struct {
++	// entered receives a value each time ENTER or BLOCK starts.
++	entered chan struct{}
++	log     []string
++	mu      sync.Mutex
++	ticks   int
++}
++
++func newHost() *host {
++	return &host{entered: make(chan struct{}, 16)}
++}
++
++// enter notes that a call reached ENTER or BLOCK.
++func (h *host) enter() {
++	select {
++	case h.entered <- struct{}{}:
++	default:
++	}
++}
++
++// drainEntered forgets earlier entries.
++func (h *host) drainEntered() {
++	for {
++		select {
++		case <-h.entered:
++		default:
++			return
++		}
++	}
++}
++
++func (h *host) note(s string) {
++	h.mu.Lock()
++	h.log = append(h.log, s)
++	h.mu.Unlock()
++}
++
++// callBound is how long a call that has to stop early may take. The calls that
++// must stop wait for 20 seconds, so it tells stopping apart from finishing
++// while leaving room for a busy machine.
++const callBound = 10 * time.Second
++
++// errBoom is the error BOOM returns.
++var errBoom = errors.New("boom failed")
++
++// errorKinds are the wants of an inv step that name the error the query's own
++// call returns, matched with errors.Is: WAIT(-1), LENGTH(1), a division by
++// zero, or BOOM.
++var errorKinds = map[string]error{
++	"invalid argument": runtime.ErrInvalidArgument,
++	"invalid type":     runtime.ErrInvalidType,
++	"division by zero": runtime.ErrDivisionByZero,
++	"boom failed":      errBoom,
++}
++
++func register(h *host) func(ns runtime.Namespace) {
++	return func(ns runtime.Namespace) {
++		ns.Function().A0().Add("TICK", func(context.Context) (runtime.Value, error) {
++			h.mu.Lock()
++			h.ticks++
++			n := h.ticks
++			h.mu.Unlock()
++			h.note("tick" + strconv.Itoa(n))
++			return runtime.Int(n), nil
++		})
++		ns.Function().A1().Add("NOTE", func(_ context.Context, v runtime.Value) (runtime.Value, error) {
++			h.note("note:" + v.String())
++			return v, nil
++		})
++		ns.Function().A0().Add("BOOM", func(context.Context) (runtime.Value, error) {
++			h.note("boom")
++			return nil, errBoom
++		})
++		ns.Function().A0().Add("ENTER", func(context.Context) (runtime.Value, error) {
++			h.enter()
++			return runtime.Int(0), nil
++		})
++		// BLOCK waits for its context to end, and gives up after 20 seconds so
++		// a call that never sees the cancellation fails the step instead of
++		// hanging the run.
++		ns.Function().A0().Add("BLOCK", func(ctx context.Context) (runtime.Value, error) {
++			h.enter()
++			timer := time.NewTimer(20 * time.Second)
++			defer timer.Stop()
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-timer.C:
++				return runtime.Int(20), nil
++			}
++		})
++		ns.Function().A0().Add("EXPLODE", func(context.Context) (runtime.Value, error) {
++			h.note("explode")
++			panic("explode")
++		})
++		ns.Function().A0().Add("HANDLE", func(context.Context) (runtime.Value, error) {
++			h.note("handle")
++			return &handle{host: h}, nil
++		})
++	}
++}
++
++// afterEntry runs act in the background once a call reaches ENTER or BLOCK.
++// The returned function is called after the call has returned: it reports
++// when act started, or false when the call returned before it got there.
++func afterEntry(h *host, act func()) func() (time.Time, bool) {
++	h.drainEntered()
++	returned := make(chan struct{})
++	ran := make(chan time.Time, 1)
++	go func() {
++		select {
++		case <-h.entered:
++			at := time.Now()
++			act()
++			ran <- at
++		case <-returned:
++			close(ran)
++		}
++	}()
++	return func() (time.Time, bool) {
++		close(returned)
++		at, ok := <-ran
++		return at, ok
++	}
++}
++
++// handle is a closable host value; closing it is noted in the host log.
++type handle struct {
++	host *host
++}
++
++func (v *handle) String() string      { return "handle" }
++func (v *handle) Hash() uint64        { return 1 }
++func (v *handle) Copy() runtime.Value { return v }
++
++func (v *handle) Close() error {
++	v.host.note("closed")
++	return nil
++}
++
++func open(ctx context.Context, q string, h *host, saved bool) (*debugger.Session, func() error, error) {
++	eng, err := ferret.New(ferret.WithFunctionsRegistrar(register(h)))
++	if err != nil {
++		return nil, nil, err
++	}
++	plan, err := eng.CompileDebug(ctx, ferret.NewSource("q.fql", q))
++	if err != nil {
++		eng.Close()
++		return nil, nil, fmt.Errorf("compile: %w", err)
++	}
++	if saved {
++		if plan, err = reload(eng, plan); err != nil {
++			eng.Close()
++			return nil, nil, fmt.Errorf("save and load the plan: %w", err)
++		}
++	}
++	s, err := plan.NewDebugSession(ctx, ferret.WithSessionRandomSeed(7), ferret.WithSessionParam("n", 4))
++	if err != nil {
++		plan.Close()
++		eng.Close()
++		return nil, nil, fmt.Errorf("session: %w", err)
++	}
++	return s, func() error { return errors.Join(s.Close(), plan.Close(), eng.Close()) }, nil
++}
++
++// reload writes plan with Plan.Marshal, closes it, and reads it back with
++// Engine.Load.
++func reload(eng *ferret.Engine, plan *ferret.Plan) (*ferret.Plan, error) {
++	data, err := plan.Marshal()
++	if closeErr := plan.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return nil, err
++	}
++	return eng.Load(data)
++}
++
++func stopText(ev *debugger.Event) string {
++	if ev == nil {
++		return "<nil event>"
++	}
++	switch ev.Reason {
++	case debugger.ReasonCompleted:
++		out := ""
++		if ev.Output != nil {
++			out = canonicalJSON(ev.Output.Data)
++		}
++		return "completed " + out
++	case debugger.ReasonTerminated:
++		return "terminated"
++	}
++	return fmt.Sprintf("%s %d d%d", ev.Reason, ev.Location.Line, ev.Depth)
++}
++
++// canonicalJSON re-encodes data with sorted object keys, because the output of
++// a query does not keep the order of the keys of an object.
++func canonicalJSON(data []byte) string {
++	var v any
++	if err := json.Unmarshal(data, &v); err != nil {
++		return string(data)
++	}
++	out, err := json.Marshal(v)
++	if err != nil {
++		return string(data)
++	}
++	return string(out)
++}
++
++func framesText(ctx context.Context, s *debugger.Session) string {
++	frames, err := s.Frames(ctx)
++	if err != nil {
++		return "error"
++	}
++	parts := make([]string, 0, len(frames))
++	for _, f := range frames {
++		parts = append(parts, fmt.Sprintf("%s@%d", f.Name, f.Location.Line))
++	}
++	return strings.Join(parts, ",")
++}
++
++func valueText(v debugger.Value, err error) string {
++	if err != nil {
++		return "error"
++	}
++	return v.Type + " " + v.Display
++}
++
++// expandText lists the children of an expandable value as "name=Type Display".
++func expandText(ctx context.Context, s *debugger.Session, v debugger.Value, err error) string {
++	if err != nil {
++		return "error: " + err.Error()
++	}
++	if !v.Reference.Valid() {
++		return "not expandable: " + v.Type + " " + v.Display
++	}
++	children, err := s.Variables(ctx, v.Reference)
++	if err != nil {
++		return "error: " + err.Error()
++	}
++	parts := make([]string, 0, len(children))
++	for _, child := range children {
++		parts = append(parts, child.Name+"="+child.Value.Type+" "+child.Value.Display)
++	}
++	return strings.Join(parts, ", ")
++}
++
++// callStep is a step of the form KIND:F:EXPR that calls into frame F.
++type callStep struct {
++	kind  string
++	expr  string
++	frame int
++}
++
++// callKinds are the KINDs of the call steps.
++var callKinds = map[string]bool{
++	"inv": true, "eval": true, "inv-nil": true, "inv-deadline": true,
++	"inv-cancel": true, "inv-canceled": true, "inv-close": true, "inv-expand": true, "eval-expand": true,
++}
++
++// parseCall splits a KIND:F:EXPR step; ok is false for the other steps.
++func parseCall(cmd string) (call callStep, ok bool, err error) {
++	kind, rest, found := strings.Cut(cmd, ":")
++	if !found || !callKinds[kind] {
++		return callStep{}, false, nil
++	}
++	frame, expr, _ := strings.Cut(rest, ":")
++	n, err := strconv.Atoi(frame)
++	if err != nil {
++		return callStep{}, true, fmt.Errorf("bad frame: %w", err)
++	}
++	return callStep{kind: kind, frame: n, expr: expr}, true, nil
++}
++
++// invokeNil calls Session.Invoke with a nil context.
++func invokeNil(s *debugger.Session, frame int, expr string) (debugger.Value, error) {
++	var ctx context.Context
++
++	return s.Invoke(ctx, frame, expr)
++}
++
++// invoke calls Session.Invoke with a deadline on its context; a call that
++// ignores the deadline is left to the test timeout.
++func invoke(ctx context.Context, s *debugger.Session, frame int, expr string) (debugger.Value, error) {
++	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
++	defer cancel()
++
++	return s.Invoke(ctx, frame, expr)
++}
++
++func run(ctx context.Context, sc scenario) (problems []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			problems = append(problems, fmt.Sprintf("panic: %v", r))
++		}
++	}()
++	h := newHost()
++	s, closeAll, err := open(ctx, sc.query, h, sc.saved)
++	if err != nil {
++		return []string{err.Error()}
++	}
++	defer func() {
++		if err := closeAll(); err != nil {
++			problems = append(problems, "closing the session: "+err.Error())
++		}
++	}()
++
++	var ev *debugger.Event
++	for i, step := range sc.steps {
++		cmd, want, _ := strings.Cut(step, "=>")
++		cmd = strings.TrimSpace(cmd)
++		want = strings.TrimSpace(want)
++		var got string
++		err = nil
++		call, isCall, parseErr := parseCall(cmd)
++		if parseErr != nil {
++			return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, parseErr))
++		}
++		// A call leaves the session at the same place with the same frames,
++		// except inv-close, which closes the session.
++		checkFrames := isCall && call.kind != "inv-close"
++		before := ""
++		if checkFrames {
++			before = framesText(ctx, s)
++		}
++		switch {
++		case cmd == "start":
++			ev, err = s.Start(ctx)
++		case cmd == "in":
++			ev, err = s.StepIn(ctx)
++		case cmd == "over":
++			ev, err = s.StepOver(ctx)
++		case cmd == "out":
++			ev, err = s.StepOut(ctx)
++		case cmd == "cont":
++			ev, err = s.Continue(ctx)
++		case cmd == "clear":
++			bps, err := s.Breakpoints(ctx)
++			for _, b := range bps {
++				if err == nil {
++					err = s.DeleteBreakpoint(ctx, b.ID)
++				}
++			}
++			if err != nil {
++				return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, err))
++			}
++			got = "ok"
++		case strings.HasPrefix(cmd, "bp:"):
++			line, err := strconv.Atoi(cmd[3:])
++			if err != nil {
++				return append(problems, fmt.Sprintf("step %d %s: bad line: %v", i, cmd, err))
++			}
++			if _, err := s.SetBreakpoint(ctx, source.Location{Position: source.Position{Line: line}, SourceName: "q.fql"}); err != nil {
++				return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, err))
++			}
++			got = "ok"
++		case call.kind == "inv-nil":
++			value, invokeErr := invokeNil(s, call.frame, call.expr)
++			got = valueText(value, invokeErr)
++			if invokeErr != nil {
++				got = "error: " + invokeErr.Error()
++				if errors.Is(invokeErr, runtime.ErrInvalidArgument) {
++					got = "invalid argument"
++				}
++			}
++		case call.kind == "inv-deadline":
++			// The deadline passes while the call is running (the expression
++			// starts with ENTER or BLOCK, which tell when it started), and
++			// Invoke returns context.DeadlineExceeded. A call that did not start
++			// before its deadline is made again with twice the time.
++			var value debugger.Value
++			var invokeErr error
++			var deadline time.Time
++			entered := false
++			for limit := 300 * time.Millisecond; !entered && limit < 10*time.Second; limit *= 2 {
++				h.drainEntered()
++				callCtx, cancel := context.WithTimeout(ctx, limit)
++				deadline, _ = callCtx.Deadline()
++				value, invokeErr = invoke(callCtx, s, call.frame, call.expr)
++				cancel()
++				select {
++				case <-h.entered:
++					entered = true
++				default:
++				}
++			}
++			got = valueText(value, invokeErr)
++			if invokeErr != nil {
++				got = "error: " + invokeErr.Error()
++				if errors.Is(invokeErr, context.DeadlineExceeded) {
++					got = "deadline exceeded"
++					if took := time.Since(deadline); took > callBound {
++						got = fmt.Sprintf("deadline exceeded %v after the deadline", took.Round(time.Millisecond))
++					}
++				}
++			}
++			if !entered {
++				got = "returned before the call started: " + got
++			}
++		case call.kind == "inv-canceled":
++			callCtx, cancel := context.WithCancel(ctx)
++			cancel()
++			value, invokeErr := invoke(callCtx, s, call.frame, call.expr)
++			got = valueText(value, invokeErr)
++			if invokeErr != nil {
++				got = "error: " + invokeErr.Error()
++				if errors.Is(invokeErr, context.Canceled) {
++					got = "canceled"
++				}
++			}
++		case call.kind == "inv-cancel":
++			// The caller cancels its context once the call has reached ENTER or
++			// BLOCK, so the call is running when it does.
++			callCtx, cancel := context.WithCancel(ctx)
++			finish := afterEntry(h, cancel)
++			value, invokeErr := invoke(callCtx, s, call.frame, call.expr)
++			canceledAt, entered := finish()
++			cancel()
++			got = valueText(value, invokeErr)
++			switch {
++			case !entered:
++				got = "returned before the call started: " + got
++			case invokeErr == nil:
++			case !errors.Is(invokeErr, context.Canceled):
++				got = "error: " + invokeErr.Error()
++			case time.Since(canceledAt) > callBound:
++				got = fmt.Sprintf("canceled %v after the cancel", time.Since(canceledAt).Round(time.Millisecond))
++			default:
++				got = "canceled"
++			}
++		case call.kind == "inv-close":
++			// The session is closed once the call has reached ENTER or BLOCK,
++			// so the call is running when Close cancels it.
++			var closeErr error
++			finish := afterEntry(h, func() { closeErr = s.Close() })
++			value, invokeErr := invoke(ctx, s, call.frame, call.expr)
++			closedAt, entered := finish()
++			got = valueText(value, invokeErr)
++			switch {
++			case !entered:
++				got = "not closed while running: the call returned before it started: " + got
++			case closeErr != nil:
++				got = "close: " + closeErr.Error() + ": " + got
++			case invokeErr != nil && time.Since(closedAt) > callBound:
++				got = fmt.Sprintf("error after %v", time.Since(closedAt).Round(time.Millisecond))
++			}
++		case call.kind == "inv-expand" || call.kind == "eval-expand":
++			var value debugger.Value
++			var callErr error
++			if call.kind == "inv-expand" {
++				value, callErr = invoke(ctx, s, call.frame, call.expr)
++			} else {
++				value, callErr = s.EvaluateFrame(ctx, call.frame, call.expr)
++			}
++			got = expandText(ctx, s, value, callErr)
++		case cmd == "close":
++			if err := s.Close(); err != nil {
++				return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, err))
++			}
++			got = "ok"
++		case call.kind == "inv":
++			value, invokeErr := invoke(ctx, s, call.frame, call.expr)
++			got = valueText(value, invokeErr)
++			if errKind, ok := errorKinds[want]; ok && invokeErr != nil {
++				got = "error: " + invokeErr.Error()
++				if errors.Is(invokeErr, errKind) {
++					got = want
++				}
++			}
++		case call.kind == "eval":
++			got = valueText(s.EvaluateFrame(ctx, call.frame, call.expr))
++		case cmd == "frames":
++			got = framesText(ctx, s)
++		case cmd == "host":
++			h.mu.Lock()
++			got = strings.Join(h.log, ",")
++			h.mu.Unlock()
++			if got == "" {
++				got = "(none)"
++			}
++		default:
++			return append(problems, "unknown command "+cmd)
++		}
++		if checkFrames {
++			if after := framesText(ctx, s); after != before {
++				problems = append(problems, fmt.Sprintf("step %d %s: frames changed %s -> %s", i, cmd, before, after))
++			}
++		}
++		if got == "" {
++			if err != nil {
++				got = "error: " + err.Error()
++			} else {
++				got = stopText(ev)
++			}
++		}
++		if want != "" && got != want {
++			problems = append(problems, fmt.Sprintf("step %d %s: got %q, want %q", i, cmd, got, want))
++			return problems
++		}
++		// A step without an expectation still has to succeed.
++		if want == "" && strings.HasPrefix(got, "error") {
++			problems = append(problems, fmt.Sprintf("step %d %s: %s", i, cmd, got))
++			return problems
++		}
++	}
++	return problems
++}
++
++// runGroup runs every scenario whose name starts with one of prefixes, on the
++// plan from Engine.CompileDebug and on that plan saved and loaded again.
++func runGroup(t *testing.T, prefixes ...string) {
++	t.Helper()
++	ran := 0
++	for _, sc := range allScenarios() {
++		matched := false
++		for _, p := range prefixes {
++			if strings.HasPrefix(sc.name, p) {
++				matched = true
++			}
++		}
++		if !matched {
++			continue
++		}
++		ran++
++		for _, saved := range []bool{false, true} {
++			sc.saved = saved
++			if problems := run(t.Context(), sc); len(problems) > 0 {
++				t.Errorf("%s\n%s\nsteps: %s\n  %s", sc.label(), sc.query, strings.Join(sc.steps, " | "), strings.Join(problems, "\n  "))
++			}
++		}
++	}
++	if ran == 0 {
++		t.Fatalf("no scenario for %v", prefixes)
++	}
++}
++
++// checkRandomSequence checks that RAND() invoked while paused takes the next
++// value of the run's random sequence, as a RAND() call written there would:
++// the same seed without the debugger gives the invoked value first and the
++// query's own RAND() second.
++func checkRandomSequence(t *testing.T) {
++	t.Helper()
++	ctx := t.Context()
++
++	eng, err := ferret.New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer eng.Close()
++	output, err := eng.Run(ctx, ferret.NewAnonymousSource("LET q = RAND()\nLET r = RAND()\nRETURN [q, r]"), ferret.WithSessionRandomSeed(7))
++	if err != nil {
++		t.Fatal(err)
++	}
++	content, err := output.Collect(ctx)
++	output.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var plain []float64
++	if err := json.Unmarshal(content.Data, &plain); err != nil || len(plain) != 2 {
++		t.Fatalf("plain run gave %s (%v)", content.Data, err)
++	}
++
++	s, closeAll, err := open(ctx, "LET a = 1\nLET r = RAND()\nRETURN r", newHost(), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		if err := closeAll(); err != nil {
++			t.Errorf("closing the session: %v", err)
++		}
++	}()
++	if _, err := s.Start(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.StepIn(ctx); err != nil {
++		t.Fatal(err)
++	}
++	value, err := invoke(ctx, s, 0, "RAND()")
++	if err != nil {
++		t.Fatalf("Invoke RAND(): %v", err)
++	}
++	if got, err := strconv.ParseFloat(value.Display, 64); err != nil || got != plain[0] {
++		t.Errorf("invoked RAND() = %s, want the first value of the sequence %v", value.Display, plain[0])
++	}
++	ev, err := s.Continue(ctx)
++	if err != nil || ev.Reason != debugger.ReasonCompleted || ev.Output == nil {
++		t.Fatalf("continue: %v %v", ev, err)
++	}
++	var last float64
++	if err := json.Unmarshal(ev.Output.Data, &last); err != nil || last != plain[1] {
++		t.Errorf("the query's RAND() after the invoked one = %s, want the second value of the sequence %v", ev.Output.Data, plain[1])
++	}
++}
++
++func TestInvokeCallsFunctionsWhilePaused(t *testing.T) {
++	runGroup(t, "basic/")
++}
++
++func TestInvokeSeesTheVariablesTheQuerySeesThere(t *testing.T) {
++	runGroup(t, "capture/", "scope/")
++}
++
++func TestInvokeLeavesItsChangesInPlace(t *testing.T) {
++	runGroup(t, "effect/")
++	checkRandomSequence(t)
++}
++
++func TestInvokeFailuresLeaveTheSessionPaused(t *testing.T) {
++	runGroup(t, "failure/")
++}
++
++func TestInvokeRefusesWithoutChangingAnything(t *testing.T) {
++	runGroup(t, "refused/")
++}
++
++func allScenarios() []scenario {
++	var all []scenario
++	all = append(all, basicScenarios()...)
++	all = append(all, captureScenarios()...)
++	all = append(all, scopeScenarios()...)
++	all = append(all, effectScenarios()...)
++	all = append(all, failureScenarios()...)
++	all = append(all, refusedScenarios()...)
++	return all
++}
++
++func basicScenarios() []scenario {
++	return []scenario{
++		{name: "basic/plain-function", query: `FUNC sq(x) {
++  LET y = x * x
++  RETURN y
++}
++FUNC even(x) {
++  RETURN x % 2 == 0
++}
++LET a = 3
++LET b = sq(a) + 1
++RETURN b`, steps: []string{"start => entry 8 d0", "in => step 9 d0", "eval:0:sq(a) => error",
++			"inv:0:sq(a) => Int 9", "inv:0:sq(sq(2)) => Int 16", "inv:0:sq(a) + 1 => Int 10",
++			"inv:0:sq(a) == 9 => Boolean true", "inv:0:sq(a) != 9 => Boolean false", "inv:0:sq(a) < sq(4) => Boolean true", "inv:0:sq(a) >= 10 => Boolean false",
++			"inv:0:-sq(a) => Int -9", "inv:0:+sq(a) => Int 9", "inv:0:-(sq(a) + 1) => Int -10", "inv:0:2 - (-sq(a)) => Int 11",
++			"inv:0:NOT even(a) => Boolean true", "inv:0:!even(sq(2)) => Boolean false", "inv:0:NOT even(sq(a) + 1) => Boolean false",
++			"inv:0:a * 2 => Int 6", "eval:0:sq(a) => error", "eval:0:TICK() => error", "eval:0:a * 2 => Int 6", "host => (none)",
++			"frames => <main>@9", "in", "cont => completed 10"}},
++		{name: "basic/bind-parameter", query: `FUNC sq(x) {
++  RETURN x * x
++}
++FUNC scaled(v) {
++  RETURN v * @n
++}
++LET a = @n
++LET b = sq(a)
++RETURN [a, b, scaled(2)]`, steps: []string{"start => entry 7 d0", "eval:0:@n => Int 4", "inv:0:sq(@n) => Int 16", "inv:0:@n + sq(2) => Int 8", "inv:0:sq(@n + 1) => Int 25", "inv:0:scaled(@n) => Int 16", "in => step 8 d0", "inv:0:sq(a) - @n => Int 12", "bp:2", "cont => breakpoint 2 d1", "frames => sq@2,<main>@8", "eval:0:x + @n => Int 8", "inv:0:scaled(x) => Int 16", "inv:1:scaled(a) => Int 16", "clear", "cont => completed [4,16,8]"}},
++		{name: "basic/host-functions", query: `LET s = "abc"
++LET n = LENGTH(s)
++RETURN n`, steps: []string{"start", "in => step 2 d0",
++			`inv:0:LENGTH(s) => Int 3`, `inv:0:UPPER(s) => String "ABC"`, `inv:0:LENGTH(UPPER(s)) + 1 => Int 4`,
++			`inv:0:LENGTH(s) > 5 => Boolean false`, `inv:0:LENGTH(s) <= 3 => Boolean true`, `inv:0:LENGTH(UPPER(s)) == LENGTH(s) => Boolean true`,
++			`inv:0:-LENGTH(s) => Int -3`, `inv:0:NOT CONTAINS(s, "b") => Boolean false`, `inv:0:!STARTS_WITH(s, "b") => Boolean true`,
++			`inv:0:TYPENAME(s) => String "String"`, `inv:0:TYPENAME(LENGTH(s)) => String "Int"`, `inv:0:WAIT(1) => Int 1`,
++			`inv:0:length(s) => Int 3`, `inv:0:typename(s) => String "String"`, `inv:0:wait(1) => Int 1`,
++			`inv:0:WAIT(-1) => invalid argument`, `inv:0:LENGTH(1) => invalid type`,
++			"cont => completed 3"}},
++		{name: "basic/recursion", query: `FUNC fact(n) {
++  RETURN n <= 1 ? 1 : n * fact(n - 1)
++}
++LET a = 4
++RETURN fact(a)`, steps: []string{"start => entry 4 d0", "inv:0:fact(a) => error", "inv:0:fact(5) => Int 120", "in => step 5 d0", "inv:0:fact(a) => Int 24", "cont => completed 24"}},
++		{name: "basic/loop-in-function", query: `FUNC total(n) {
++  LET xs = (FOR i IN 1..n
++    LET d = i * 2
++    RETURN d)
++  RETURN SUM(xs)
++}
++LET a = 2
++RETURN total(a)`, steps: []string{"start => entry 7 d0", "inv:0:total(3) => Float 12", "in => step 8 d0", "inv:0:total(a) => Float 6", "cont => completed 6"}},
++		{name: "basic/breakpoints-inside-do-not-stop", query: `FUNC sq(x) {
++  LET y = x * x
++  RETURN y
++}
++LET a = 3
++LET b = sq(a)
++RETURN b`, steps: []string{"start => entry 5 d0", "bp:2", "inv:0:sq(4) => Int 16", "frames => <main>@5",
++			"cont => breakpoint 2 d1", "clear", "cont => completed 9"}},
++		{name: "basic/stepping-after-invoke", query: `FUNC sq(x) {
++  LET y = x * x
++  RETURN y
++}
++LET a = 3
++LET b = sq(a)
++RETURN b`, steps: []string{"start => entry 5 d0", "in => step 6 d0", "inv:0:sq(7) => Int 49",
++			"in => step 2 d1", "eval:0:x => Int 3", "inv:0:sq(x) => Int 9", "out => step 7 d0", "cont => completed 9"}},
++		{name: "basic/short-circuit", query: `VAR c = 0
++FUNC b() {
++  c = c + 1
++  RETURN true
++}
++LET a = 1
++RETURN [a, c]`, steps: []string{"start", "in", "in => step 7 d0", "inv:0:false AND b() => Boolean false", "eval:0:c => Int 0", "inv:0:true OR b() => Boolean true", "eval:0:c => Int 0", "inv:0:false ? b() : 1 => Int 1", "eval:0:c => Int 0", "inv:0:b() AND b() => Boolean true", "eval:0:c => Int 2",
++			"inv:0:b() ? : b() => Boolean true", "eval:0:c => Int 3", "inv:0:false ? : b() => Boolean true", "eval:0:c => Int 4",
++			"inv:0:1 ?? b() => Int 1", "inv:0:a ?? b() => Int 1", "eval:0:c => Int 4", "inv:0:NONE ?? b() => Boolean true", "eval:0:c => Int 5", "cont => completed [1,5]"}},
++		{name: "basic/object-result", query: `FUNC mk(n) {
++  RETURN { n: n, sq: n * n }
++}
++LET a = 1
++RETURN mk(a)`, steps: []string{"start", "in => step 5 d0", "inv:0:mk(a + 1) => Object {\"n\": 2, \"sq\": 4}", "inv:0:mk(3).sq => Int 9", "cont => completed {\"n\":1,\"sq\":1}"}},
++		{name: "basic/expandable-result", query: `FUNC pair(n) {
++  RETURN [n, n * 2]
++}
++FUNC box(n) {
++  RETURN { v: n, w: [n] }
++}
++LET a = 3
++LET xs = [a, a * 2]
++RETURN xs`, steps: []string{"start => entry 7 d0", "in", "in => step 9 d0", "eval-expand:0:xs => 0=Int 3, 1=Int 6",
++			"inv-expand:0:pair(a) => 0=Int 3, 1=Int 6", "inv-expand:0:box(a) => v=Int 3, w=Array [3]", "inv-expand:0:SPLIT(\"x,y\", \",\") => 0=String \"x\", 1=String \"y\"", "inv-expand:0:pair(LENGTH(xs)) => 0=Int 2, 1=Int 4",
++			"cont => completed [3,6]"}},
++		{name: "basic/forwarded-capture", query: `LET base = 7
++FUNC b() {
++  RETURN base
++}
++FUNC a() {
++  RETURN b() + 1
++}
++LET r = a()
++RETURN r`, steps: []string{"start", "in => step 8 d0", "inv:0:a() => Int 8", "inv:0:b() => Int 7", "cont => completed 8"}},
++		{name: "basic/loop-intact", query: `FUNC tot(n) {
++  LET xs = (FOR k IN 1..n
++    RETURN k)
++  RETURN LENGTH(xs)
++}
++LET out = (FOR i IN 1..3
++  LET d = i * 10
++  RETURN d)
++RETURN out`, steps: []string{"start", "bp:7", "cont => breakpoint 7 d0", "inv:0:tot(4) => Int 4", "inv:0:tot(i) => Int 1", "clear", "cont => completed [10,20,30]"}},
++		{name: "basic/argument-order", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC pair(x, y) {
++  RETURN x * 10 + y
++}
++LET a = 1
++RETURN [a, count]`, steps: []string{"start", "in", "in => step 10 d0", "inv:0:bump() + count => Int 2", "eval:0:count => Int 1",
++			"inv:0:pair(bump(), bump()) => Int 23", "eval:0:count => Int 3", "cont => completed [1,3]"}},
++		{name: "basic/invoke-at-function-entry", query: `FUNC f(x) {
++  LET y = x + 1
++  RETURN y
++}
++FUNC g(z) {
++  RETURN z * 3
++}
++RETURN f(1)`, steps: []string{"start", "in => step 2 d1", "inv:0:g(x) => Int 3", "inv:1:g(2) => Int 6", "cont => completed 2"}},
++		{name: "basic/deep-recursion", query: `FUNC down(n) {
++  RETURN n <= 0 ? 0 : 1 + down(n - 1)
++}
++LET a = 1
++RETURN a`, steps: []string{"start", "in => step 5 d0", "inv:0:down(200) => Int 200", "cont => completed 1"}},
++	}
++}
++
++func captureScenarios() []scenario {
++	return []scenario{
++		{name: "capture/let-copy", query: `LET base = 10
++FUNC addBase(x) {
++  RETURN x + base
++}
++LET r = addBase(1)
++RETURN r`, steps: []string{"start => entry 1 d0", "in => step 5 d0", "inv:0:addBase(5) => Int 15", "cont => completed 11"}},
++		{name: "capture/var-cell", query: `VAR count = 0
++FUNC bump(n) {
++  count = count + n
++  RETURN count
++}
++LET a = bump(1)
++LET b = count * 1
++RETURN [a, b, count]`, steps: []string{"start => entry 1 d0", "in => step 6 d0", "in => step 3 d1", "out => step 7 d0",
++			"eval:0:count => Int 1", "inv:0:bump(10) => Int 11", "eval:0:count => Int 11", "cont => completed [1,11,11]"}},
++		{name: "capture/var-reassigned-in-query", query: `VAR level = 1
++FUNC scaled(x) {
++  RETURN x * level
++}
++level = 5
++LET r = scaled(2)
++RETURN r`, steps: []string{"start => entry 1 d0", "in", "in => step 6 d0", "inv:0:scaled(3) => Int 15", "cont => completed 10"}},
++		{name: "capture/shadowed-by-param", query: `LET base = 10
++FUNC addBase(x) {
++  RETURN x + base
++}
++FUNC g(base) {
++  LET r = base * 2
++  RETURN r
++}
++LET out = g(1)
++RETURN [out, addBase(0)]`, steps: []string{"start => entry 1 d0", "bp:6", "cont => breakpoint 6 d1",
++			"eval:0:base => Int 1", "inv:0:addBase(5) => Int 15", "inv:1:addBase(5) => Int 15", "clear", "cont => completed [2,10]"}},
++		{name: "capture/shadowed-cell", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC g(count) {
++  LET r = count * 2
++  RETURN r
++}
++LET out = g(100)
++RETURN [out, count, bump()]`, steps: []string{"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d1",
++			"inv:0:bump() => Int 1", "inv:0:bump() => Int 2", "eval:0:count => Int 100", "clear", "cont => completed [200,2,3]"}},
++		{name: "capture/from-caller-frame", query: `LET k = 2
++FUNC twice(x) {
++  RETURN x * k
++}
++FUNC h(v) {
++  LET w = v + 1
++  RETURN w
++}
++LET res = h(5)
++RETURN [res, twice(1)]`, steps: []string{"start => entry 1 d0", "bp:6", "cont => breakpoint 6 d1",
++			"inv:1:twice(3) => Int 6", "inv:0:twice(v) => Int 10", "clear", "cont => completed [6,2]"}},
++		{name: "capture/recursion-frames", query: `FUNC down(n) {
++  LET m = n * 10
++  RETURN n <= 1 ? m : down(n - 1)
++}
++FUNC id(x) {
++  RETURN x
++}
++RETURN [down(3), id(0)]`, steps: []string{"start", "bp:2", "cont => breakpoint 2 d1", "cont => breakpoint 2 d2", "cont => breakpoint 2 d3",
++			"inv:0:id(n) => Int 1", "inv:1:id(n) => Int 2", "inv:2:id(n) => Int 3", "inv:2:down(n) => Int 10", "clear", "cont => completed [10,0]"}},
++		{name: "capture/recursion-nested-function", query: `FUNC outer(n) {
++  FUNC inner(m) {
++    RETURN m + n
++  }
++  LET z = n <= 2 ? inner(0) : outer(n - 1)
++  RETURN z
++}
++RETURN outer(3)`, steps: []string{"start => entry 8 d0", "bp:5", "cont => breakpoint 5 d1", "cont => breakpoint 5 d2",
++			"eval:0:n => Int 2", "eval:1:n => Int 3", "inv:0:inner(5) => Int 7", "inv:1:inner(5) => Int 8", "inv:2:inner(5) => error",
++			"clear", "cont => completed 2"}},
++		{name: "capture/recursion-nested-cell", query: `FUNC outer(n) {
++  VAR seen = n * 10
++  FUNC inner(m) {
++    seen = seen + m
++    RETURN seen + n
++  }
++  LET z = n <= 2 ? inner(0) : outer(n - 1)
++  RETURN [z, seen]
++}
++RETURN outer(3)`, steps: []string{"start => entry 10 d0", "bp:7", "cont => breakpoint 7 d1", "cont => breakpoint 7 d2",
++			"inv:0:inner(5) => Int 27", "inv:1:inner(5) => Int 38", "eval:0:seen => Int 25", "eval:1:seen => Int 35",
++			"clear", "cont => completed [[27,25],35]"}},
++	}
++}
++
++func scopeScenarios() []scenario {
++	return []scenario{
++		{name: "scope/nested-function-in-its-parent", query: `FUNC outer(n) {
++  FUNC inner(m) {
++    RETURN m + n
++  }
++  LET z = inner(1)
++  RETURN z
++}
++LET q = outer(10)
++RETURN q`, steps: []string{"start => entry 8 d0", "bp:5", "cont => breakpoint 5 d1",
++			"inv:0:inner(5) => Int 15", "inv:0:outer(1) => Int 2", "inv:1:inner(5) => error", "clear", "cont => completed 11"}},
++		{name: "scope/nested-function-from-query", query: `FUNC outer(n) {
++  FUNC inner(m) {
++    RETURN m + n
++  }
++  LET z = inner(1)
++  RETURN z
++}
++LET q = outer(10)
++RETURN q`, steps: []string{"start => entry 8 d0", "inv:0:inner(5) => error", "inv:0:outer(2) => Int 3", "cont => completed 11"}},
++		{name: "scope/unknown-function", query: `LET a = 1
++RETURN a`, steps: []string{"start => entry 1 d0", "in => step 2 d0", "inv:0:nosuch(1) => error", "inv:0:a => Int 1", "cont => completed 1"}},
++		{name: "scope/wrong-argument-count", query: `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = 2
++RETURN sq(a)`, steps: []string{"start => entry 4 d0", "inv:0:sq(1, 2) => error", "inv:0:sq() => error", "cont => completed 4"}},
++		{name: "scope/same-name-nested-function", query: `FUNC f() {
++  RETURN 1
++}
++FUNC g() {
++  LET y = f()
++  RETURN y
++}
++FUNC outer() {
++  FUNC f() {
++    RETURN 2
++  }
++  LET z = f() + g()
++  RETURN z
++}
++LET r = outer()
++RETURN [r, f()]`, steps: []string{"start => entry 15 d0", "bp:12", "cont => breakpoint 12 d1",
++			"inv:0:f() => Int 2", "inv:1:f() => Int 1", "clear", "bp:5", "cont => breakpoint 5 d2", "frames => g@5,outer@12,<main>@15",
++			"inv:0:f() => Int 1", "inv:1:f() => Int 2", "inv:2:f() => Int 1", "clear", "cont => completed [3,1]"}},
++		{name: "scope/function-names-are-exact", query: `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = 2
++RETURN sq(a)`, steps: []string{"start => entry 4 d0", "inv:0:SQ(3) => error", "inv:0:sq(3) => Int 9", "cont => completed 4"}},
++		{name: "scope/query-function-before-host", query: `FUNC length(x) {
++  RETURN 42
++}
++LET s = "ab"
++RETURN [length(s), LENGTH(s)]`, steps: []string{"start => entry 4 d0", "in => step 5 d0", "inv:0:length(s) => Int 42", "inv:0:LENGTH(s) => Int 2", "cont => completed [42,2]"}},
++		{name: "scope/use-function-alias", query: `USE ARRAYS::MUT::PUSH AS p
++LET a = [1]
++LET b = LENGTH(a)
++RETURN [a, b]`, steps: []string{"start", "in => step 3 d0", "inv:0:p(a, 2) => Array [1, 2]", "cont => completed [[1,2],2]"}},
++		{name: "scope/use-alias", query: `USE ARRAYS::MUT AS m
++LET a = [1]
++LET b = LENGTH(a)
++RETURN [a, b]`, steps: []string{"start", "in => step 3 d0", "inv:0:m::PUSH(a, 2) => Array [1, 2]", "inv:0:arrays::mut::push(a, 3) => Array [1, 2, 3]", "cont => completed [[1,2,3],3]"}},
++		{name: "scope/nested-function-without-captures", query: `FUNC other(x) {
++  LET y = x + 1
++  RETURN y
++}
++FUNC outer(n) {
++  FUNC helper(m) {
++    RETURN m * 2
++  }
++  LET z = helper(n) + other(n)
++  RETURN z
++}
++LET a = 1
++LET q = outer(5)
++RETURN [a, q]`, steps: []string{"start => entry 12 d0",
++			"inv:0:helper(5) => error", "inv:0:TICK() + helper(5) => error", "host => (none)",
++			"bp:9", "cont => breakpoint 9 d1", "inv:0:helper(5) => Int 10", "inv:1:helper(5) => error", "clear",
++			"bp:2", "cont => breakpoint 2 d2", "inv:0:TICK() + helper(5) => error", "host => (none)",
++			"inv:1:helper(5) => Int 10", "inv:2:helper(5) => error", "clear", "cont => completed [1,16]"}},
++	}
++}
++
++func effectScenarios() []scenario {
++	return []scenario{
++		{name: "effect/function-result-closed-once", query: `FUNC open() {
++  RETURN HANDLE()
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 4 d0",
++			"inv:0:open()", "host => handle", "cont => completed 1", "close", "host => handle,closed"}},
++		{name: "effect/failed-call-closes-what-it-held", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++FUNC f(x) {
++  LET h = HANDLE()
++  RETURN risky(x)
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 8 d0",
++			"inv:0:f(0) => division by zero", "frames => <main>@8", "cont => completed 1", "close", "host => handle,closed"}},
++		{name: "effect/copies-made-before-the-call-stay", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC pause() {
++  LET p = 1
++  RETURN p
++}
++FUNC inner() {
++  LET a = count
++  LET b = pause()
++  LET c = count
++  RETURN [a, b, c]
++}
++FUNC outer() {
++  LET before = count
++  LET got = inner()
++  LET after = count
++  RETURN [before, got, after]
++}
++LET r = outer()
++RETURN [r, count]`, steps: []string{"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d3", "frames => pause@7,inner@12,outer@18,<main>@22",
++			"inv:0:bump() => Int 1", "inv:1:bump() => Int 2", "inv:2:bump() => Int 3",
++			"eval:1:a => Int 0", "eval:2:before => Int 0", "eval:1:count => Int 3", "eval:2:count => Int 3", "eval:3:count => Int 3",
++			"inv:1:bump() + count => Int 8", "eval:1:count => Int 4", "inv:2:count + bump() => Int 9", "inv:3:bump() + count => Int 12", "eval:1:count => Int 6",
++			"clear", "cont => completed [[0,[0,1,6],6],6]"}},
++		{name: "effect/held-resources-stay-held", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++FUNC g() {
++  RETURN 1
++}
++FUNC work() {
++  LET k = HANDLE()
++  LET w = 1
++  RETURN w
++}
++LET h = HANDLE()
++LET z = work()
++RETURN z`, steps: []string{"start => entry 12 d0", "bp:9", "cont => breakpoint 9 d1", "host => handle,handle",
++			"inv:0:g() => Int 1", "inv:1:g() => Int 1", "inv:0:risky(0) => division by zero", "inv:1:TICK() => Int 1",
++			"host => handle,handle,tick1", "clear", "cont => completed 1", "close", "host => handle,handle,tick1,closed,closed"}},
++		{name: "effect/host-result-closed-once", query: `LET a = 1
++RETURN a`, steps: []string{"start => entry 1 d0",
++			"inv:0:HANDLE()", "host => handle", "cont => completed 1", "close", "host => handle,closed"}},
++		{name: "effect/host-function-runs", query: `LET a = 1
++LET t = TICK()
++RETURN [a, t]`, steps: []string{"start => entry 1 d0", "inv:0:NOTE(a) => error", "in => step 2 d0", "inv:0:TICK() => Int 1", "inv:0:NOTE(a) => Int 1", "host => tick1,note:1", "cont => completed [1,2]", "host => tick1,note:1,tick2"}},
++		{name: "effect/function-calls-host", query: `FUNC stamp(x) {
++  LET t = TICK()
++  RETURN x + t
++}
++LET a = 10
++RETURN stamp(a)`, steps: []string{"start => entry 5 d0", "inv:0:stamp(100) => Int 101", "cont => completed 12", "host => tick1,tick2"}},
++		{name: "effect/later-statements-see-change", query: `VAR total = 0
++FUNC add(n) {
++  total = total + n
++  RETURN total
++}
++LET a = 1
++LET seen = total * 1
++RETURN [seen, total]`, steps: []string{"start => entry 1 d0", "in => step 6 d0", "inv:0:add(5) => Int 5", "inv:0:add(2) => Int 7", "cont => completed [7,7]"}},
++		{name: "effect/loop-sees-change", query: `VAR limit = 2
++FUNC raise(n) {
++  limit = n
++  RETURN limit
++}
++LET xs = (FOR i IN 1..3
++  FILTER i <= limit
++  RETURN i)
++RETURN xs`, steps: []string{"start => entry 1 d0", "inv:0:raise(3) => error", "in => step 6 d0", "inv:0:raise(3) => Int 3", "cont => completed [1,2,3]"}},
++		{name: "effect/change-seen-after-the-paused-function", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC show() {
++  LET before = count * 1
++  LET p = before + 1
++  LET after = count * 1
++  RETURN [p, after]
++}
++FUNC read() {
++  RETURN count
++}
++LET s = show()
++RETURN [s, count, read()]`, steps: []string{"start", "bp:8", "cont => breakpoint 8 d1", "inv:1:bump() => Int 1", "inv:0:bump() => Int 2",
++			"eval:0:before => Int 0", "eval:0:count => Int 2", "eval:1:count => Int 2",
++			"inv:1:bump() + count => Int 6", "eval:1:count => Int 3", "inv:1:count + bump() => Int 7", "eval:1:count => Int 4", "eval:0:count => Int 4",
++			"clear", "cont => completed [[1,4],4,4]"}},
++		{name: "effect/paused-function-sees-change", query: `VAR n = 0
++FUNC inc() {
++  n = n + 1
++  RETURN n
++}
++FUNC show() {
++  LET p = 1
++  LET v = n
++  RETURN [p, v]
++}
++LET s = show()
++RETURN [s, n]`, steps: []string{"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d1", "frames => show@7,<main>@11",
++			"inv:0:inc() => Int 1", "eval:0:n => Int 1", "eval:1:n => Int 1", "clear", "cont => completed [[1,1],1]"}},
++		{name: "effect/paused-function-updates-reassigned-object", query: `VAR cfg = { x: 1 }
++FUNC reset() {
++  cfg = { x: 100, y: 2 }
++  RETURN 0
++}
++FUNC tweak() {
++  LET p = 1
++  cfg.x = 5
++  RETURN p
++}
++LET t = tweak()
++RETURN cfg`, steps: []string{"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d1", "frames => tweak@7,<main>@11", "inv:0:reset() => Int 0", "clear", "cont => completed {\"x\":5,\"y\":2}"}},
++		{name: "effect/caller-updates-reassigned-object", query: `VAR cfg = { x: 1 }
++FUNC reset() {
++  cfg = { x: 100, y: 2 }
++  RETURN 0
++}
++FUNC pause() {
++  LET p = 1
++  RETURN p
++}
++FUNC outer() {
++  LET r = pause()
++  cfg.x = 7
++  RETURN r
++}
++LET t = outer()
++RETURN cfg`, steps: []string{"start => entry 1 d0", "bp:7", "cont => breakpoint 7 d2", "frames => pause@7,outer@11,<main>@15", "inv:1:reset() => Int 0", "clear", "cont => completed {\"x\":7,\"y\":2}"}},
++		{name: "effect/mutating-host", query: `LET a = [1]
++LET b = LENGTH(a)
++RETURN [a, b]`, steps: []string{"start", "in => step 2 d0", "inv:0:arrays::mut::push(a, 5) => Array [1, 5]", "eval:0:a => Array [1, 5]", "cont => completed [[1,5],2]"}},
++		{name: "effect/sorted-loop-sees-change", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++LET r = (FOR x IN [2, 1]
++  SORT x
++  LET p = x
++  LET seen = count
++  RETURN [p, seen])
++RETURN [r, count]`, steps: []string{"start => entry 1 d0", "bp:9", "cont => breakpoint 9 d0", "eval:0:x => Int 1", "eval:0:count => Int 0", "inv:0:bump() => Int 1", "eval:0:count => Int 1", "clear", "cont => completed [[[1,1],[2,0]],0]"}},
++	}
++}
++
++func failureScenarios() []scenario {
++	return []scenario{
++		{name: "failure/caller-deadline", query: `FUNC slow(ms) {
++  RETURN WAIT(ms)
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 4 d0",
++			"inv-deadline:0:ENTER() + WAIT(20000) => deadline exceeded", "frames => <main>@4",
++			"inv-deadline:0:ENTER() + slow(20000) => deadline exceeded", "frames => <main>@4", "inv-deadline:0:BLOCK() => deadline exceeded",
++			"frames => <main>@4", "inv:0:slow(1) => Int 1", "cont => completed 1"}},
++		{name: "failure/caller-cancel", query: `FUNC slow(ms) {
++  RETURN WAIT(ms)
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 4 d0",
++			"inv-cancel:0:ENTER() + WAIT(20000) => canceled", "frames => <main>@4",
++			"inv-cancel:0:ENTER() + slow(20000) => canceled", "frames => <main>@4", "inv-cancel:0:BLOCK() => canceled",
++			"frames => <main>@4", "inv:0:slow(1) => Int 1", "cont => completed 1"}},
++		{name: "failure/session-closed-during-call", query: `FUNC slow(ms) {
++  RETURN WAIT(ms)
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 4 d0",
++			"inv-close:0:ENTER() + slow(20000) => error"}},
++		{name: "failure/session-closed-during-builtin-call", query: `LET a = 1
++RETURN a`, steps: []string{"start => entry 1 d0",
++			"inv-close:0:ENTER() + WAIT(20000) => error"}},
++		{name: "failure/session-closed-during-host-call", query: `LET a = 1
++RETURN a`, steps: []string{"start => entry 1 d0",
++			"inv-close:0:BLOCK() => error"}},
++		{name: "failure/error-keeps-earlier-effects", query: `VAR count = 0
++FUNC risky(x) {
++  count = count + 1
++  LET y = 10 / x
++  RETURN y
++}
++LET a = 1
++RETURN [risky(2), count]`, steps: []string{"start => entry 1 d0", "in => step 7 d0", "inv:0:risky(0) => division by zero", "eval:0:count => Int 1",
++			"frames => <main>@7", "cont => completed [5,2]"}},
++		{name: "failure/host-error", query: `FUNC w() {
++  RETURN BOOM()
++}
++FUNC d(x) {
++  RETURN 10 / x
++}
++LET a = 1
++RETURN a`, steps: []string{"start => entry 7 d0",
++			"inv:0:BOOM() => boom failed", "inv:0:w() => boom failed", "in => step 8 d0", "inv:0:a + w() => boom failed", "inv:0:d(0) => division by zero", "inv:0:d(0) + w() => division by zero",
++			"host => boom,boom,boom", "cont => completed 1"}},
++		{name: "failure/host-panic", query: `FUNC risky() {
++  RETURN EXPLODE()
++}
++LET a = 1
++LET b = a + 1
++RETURN [a, b]`, steps: []string{"start => entry 4 d0", "in => step 5 d0",
++			"inv:0:EXPLODE() => error", "frames => <main>@5", "inv:0:risky() => error", "frames => <main>@5",
++			"host => explode,explode", "inv:0:a + 1 => Int 2", "in => step 6 d0", "cont => completed [1,2]"}},
++		{name: "failure/later-host-panic-after-failed-call", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++LET a = 1
++LET b = EXPLODE()
++RETURN b`, steps: []string{"start => entry 4 d0", "inv:0:risky(0) => division by zero", "frames => <main>@4", "cont => runtime-error 5 d0", "host => explode"}},
++		{name: "failure/later-host-panic-after-failed-call-on-line", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++LET a = 1
++LET b = EXPLODE()
++RETURN b`, steps: []string{"start => entry 4 d0", "in => step 5 d0", "inv:0:risky(0) => division by zero", "inv:0:EXPLODE() => error", "frames => <main>@5", "cont => runtime-error 5 d0", "host => explode,explode"}},
++		{name: "failure/later-host-error-after-failed-call", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++LET a = 1
++LET b = BOOM()
++RETURN b`, steps: []string{"start => entry 4 d0", "in => step 5 d0", "inv:0:risky(0) => division by zero", "inv:0:BOOM() => boom failed", "frames => <main>@5", "cont => runtime-error 5 d0", "host => boom,boom"}},
++		{name: "failure/inside-protected-region", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++LET r = (FOR i IN [1, 2]
++  LET d = i * 3
++  RETURN d) ON ERROR RETURN NONE
++RETURN r`, steps: []string{"start => entry 4 d0", "in => step 5 d0", "inv:0:risky(0) => division by zero", "frames => <main>@5", "eval:0:i => Int 1",
++			"in => step 6 d0", "cont => completed [3,6]"}},
++		{name: "failure/inside-protected-call", query: `FUNC risky(x) {
++  RETURN 10 / x
++}
++FUNC work(v) {
++  LET w = v + 1
++  RETURN w
++}
++LET r = work(1)?
++RETURN r`, steps: []string{"start => entry 8 d0", "bp:5", "cont => breakpoint 5 d1", "inv:0:risky(0) => division by zero", "frames => work@5,<main>@8",
++			"eval:0:v => Int 1", "clear", "cont => completed 2"}},
++		{name: "failure/inside-retry", query: `VAR n = 0
++FUNC risky(x) {
++  RETURN 10 / x
++}
++LET r = (FOR i IN [1]
++  n = n + 1
++  RETURN n) ON ERROR RETRY 2
++RETURN [r, n]`, steps: []string{"start => entry 1 d0", "in", "in => step 6 d0", "inv:0:risky(0) => division by zero", "frames => <main>@6",
++			"cont => completed [[1],1]"}},
++		{name: "failure/error-after-effect", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC risky(x) {
++  RETURN 10 / x
++}
++LET a = 1
++RETURN [a, count]`, steps: []string{"start", "in", "in => step 10 d0", "inv:0:bump() + risky(0) => division by zero", "eval:0:count => Int 1", "inv:0:risky(0) + bump() => division by zero", "eval:0:count => Int 1", "cont => completed [1,1]"}},
++	}
++}
++
++func refusedScenarios() []scenario {
++	return []scenario{
++		{name: "refused/nil-context", query: `LET a = 1
++RETURN a`, steps: []string{"start => entry 1 d0",
++			"inv-nil:0:TICK() => invalid argument", "host => (none)", "inv:0:TICK() => Int 1", "cont => completed 1"}},
++		{name: "refused/canceled-context", query: `VAR count = 0
++FUNC f() {
++  count = count + 1
++  RETURN TICK()
++}
++LET a = 1
++RETURN [a, count]`, steps: []string{"start => entry 1 d0", "in", "in => step 7 d0",
++			"inv-canceled:0:f() => canceled", "inv-canceled:0:TICK() => canceled", "inv-canceled:0:a + f() => canceled",
++			"host => (none)", "eval:0:count => Int 0", "frames => <main>@7",
++			"inv:0:f() => Int 1", "host => tick1", "cont => completed [1,1]"}},
++		{name: "refused/before-start", query: `FUNC sq(x) {
++  RETURN x * x
++}
++RETURN sq(2)`, steps: []string{"inv:0:sq(2) => error", "inv:0:TICK() => error", "host => (none)", "start => entry 4 d0", "cont => completed 4"}},
++		{name: "refused/after-completion", query: `FUNC sq(x) {
++  RETURN x * x
++}
++RETURN sq(2)`, steps: []string{"start => entry 4 d0", "cont => completed 4", "inv:0:sq(2) => error", "inv:0:TICK() => error", "host => (none)"}},
++		{name: "refused/runtime-error-stop", query: `FUNC sq(x) {
++  RETURN x * x
++}
++LET a = "x"
++RETURN a * 2`, steps: []string{"start => entry 4 d0", "cont => runtime-error 5 d0", "inv:0:sq(2) => error", "inv:0:a => error", "inv:0:1 + 1 => error", "inv:0:TICK() => error", "host => (none)"}},
++		{name: "refused/missing-frame", query: `FUNC sq(x) {
++  RETURN x * x
++}
++RETURN sq(2)`, steps: []string{"start => entry 4 d0", "inv:1:sq(2) => error", "inv:-1:sq(2) => error", "inv:1:TICK() => error", "inv:-1:TICK() => error", "host => (none)", "cont => completed 4"}},
++		{name: "refused/unavailable-call-after-effects", query: `VAR count = 0
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC outer(n) {
++  FUNC inner(m) {
++    RETURN m + n
++  }
++  RETURN inner(1)
++}
++FUNC sq(x) {
++  RETURN x * x
++}
++LET a = 1
++RETURN [a, count, outer(1), sq(2)]`, steps: []string{"start => entry 1 d0", "in", "in => step 16 d0",
++			"inv:0:TICK() + nosuch(1) => error", "inv:0:bump() + nosuch(1) => error", "inv:0:NOTE(a) + inner(5) => error",
++			"inv:0:sq(TICK(), 2) => error", "inv:0:bump() + TICK() + sq() => error",
++			"inv:0:LENGTH(a, 1) => error", "inv:0:TICK() + LENGTH() => error", "inv:0:TICK() + TYPENAME(a, a) => error",
++			"inv:0:TICK() + NOTE() => error", "inv:0:TICK() + NOTE(a, a) => error", "inv:0:NOTE(a) + TICK(1) => error", "inv:0:sq(TICK()) + BOOM(a) => error",
++			"host => (none)", "eval:0:count => Int 0",
++			"inv:0:TICK() => Int 1", "cont => completed [1,0,2,4]"}},
++		{name: "refused/variable-declared-after-paused-function", query: `FUNC outer(n) {
++  LET a = n * 2
++  RETURN a
++}
++VAR count = 0
++FUNC bump(n) {
++  count = count + n
++  RETURN count
++}
++LET base = 10
++FUNC addBase(x) {
++  RETURN x + base
++}
++LET r = outer(1)
++RETURN [r, count, addBase(1)]`, steps: []string{"start => entry 5 d0", "bp:2", "cont => breakpoint 2 d1",
++			"inv:0:bump(5) => error", "inv:0:TICK() + addBase(5) => error", "host => (none)", "eval:1:count => Int 0", "inv:0:outer(3) => Int 6",
++			"inv:1:bump(1) => Int 1", "inv:1:addBase(5) => Int 15", "clear", "cont => completed [2,1,11]"}},
++		{name: "refused/variable-not-declared-yet", query: `LET a = 1
++LET base = 10
++VAR count = 0
++FUNC getBase() {
++  RETURN base
++}
++FUNC bump() {
++  count = count + 1
++  RETURN count
++}
++FUNC twice(x) {
++  RETURN x * 2
++}
++RETURN [a, getBase(), bump()]`, steps: []string{"start => entry 1 d0",
++			"inv:0:getBase() => error", "inv:0:TICK() + getBase() => error", "inv:0:TICK() + bump() => error", "host => (none)",
++			"in => step 2 d0", "inv:0:TICK() + getBase() => error",
++			"host => (none)", "inv:0:twice(a) => Int 2",
++			"in => step 3 d0", "inv:0:getBase() => Int 10", "inv:0:TICK() + bump() => error", "host => (none)",
++			"in => step 14 d0", "inv:0:bump() => Int 1", "cont => completed [1,10,2]"}},
++		{name: "refused/nested-variable-declared-after-paused-function", query: `FUNC outer() {
++  FUNC early() {
++    LET one = 1
++    RETURN one
++  }
++  VAR c = 0
++  FUNC inc() {
++    c = c + 1
++    RETURN c
++  }
++  LET x = early()
++  RETURN [x, c]
++}
++RETURN outer()`, steps: []string{"start => entry 14 d0", "bp:3", "cont => breakpoint 3 d2",
++			"inv:0:TICK() + inc() => error", "host => (none)", "eval:1:c => Int 0", "inv:1:inc() => Int 1", "inv:0:early() => Int 1",
++			"clear", "cont => completed [1,1]"}},
++	}
++}

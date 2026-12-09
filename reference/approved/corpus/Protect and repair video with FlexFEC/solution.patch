@@ -1,0 +1,2215 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 39e86e42..e56bf2ae 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,6 @@
+ # Unreleased
+ 
++  * Add FlexFEC (RFC 8627) forward error correction for video, off by default
+   * Prefer BUNDLE media transport attributes over SDP session defaults #1158
+   * Warn and ignore conflicting SDP mappings without panicking #1159
+   * Align loss-based BWE bounds with libwebrtc to prevent pacer panics under sustained loss #1137
+diff --git a/src/change/direct.rs b/src/change/direct.rs
+index 325b27e1..497a3a26 100644
+--- a/src/change/direct.rs
++++ b/src/change/direct.rs
+@@ -283,6 +283,7 @@ impl<'a> DirectApi<'a> {
+     ///
+     /// Returns true if stream existed and was removed.
+     pub fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
++        self.rtc.session.forget_fec_stream(ssrc);
+         self.rtc.session.streams.remove_stream_rx(ssrc)
+     }
+ 
+diff --git a/src/change/sdp.rs b/src/change/sdp.rs
+index 64e8ca5f..bf397e0d 100644
+--- a/src/change/sdp.rs
++++ b/src/change/sdp.rs
+@@ -336,6 +336,22 @@ impl<'a> SdpApi<'a> {
+             ssrcs.push((self.rtc.session.streams.new_ssrc(), rtx));
+         }
+ 
++        // Each video stream offers a FlexFEC repair stream when FlexFEC is configured.
++        let offer_fec = kind.is_video()
++            && self
++                .rtc
++                .session
++                .codec_config
++                .iter()
++                .any(|p| p.spec().codec.is_flexfec());
++        let fec_ssrcs = if offer_fec {
++            (0..main_ssrc_count)
++                .map(|_| self.rtc.session.streams.new_ssrc())
++                .collect()
++        } else {
++            vec![]
++        };
++
+         // TODO: let user configure stream/track name.
+         let msid = Msid {
+             stream_id,
+@@ -349,6 +365,7 @@ impl<'a> SdpApi<'a> {
+             kind,
+             dir,
+             ssrcs,
++            fec_ssrcs,
+             simulcast,
+ 
+             // Added later
+@@ -612,6 +629,8 @@ pub(crate) struct AddMedia {
+     pub kind: MediaKind,
+     pub dir: Direction,
+     pub ssrcs: Vec<(Ssrc, Option<Ssrc>)>,
++    /// FlexFEC repair SSRCs, one per entry in `ssrcs`, or none when FlexFEC is not offered.
++    pub fec_ssrcs: Vec<Ssrc>,
+     pub simulcast: Option<Simulcast>,
+ 
+     // pts and index are filled in when creating the SDP OFFER.
+@@ -834,13 +853,19 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
+                     ssrcs.extend(pending.ssrcs_for_mid(m.mid()))
+                 }
+ 
++                // The FlexFEC repair streams of those.
++                let mut fec_ssrcs = session.streams.fec_ssrcs_tx(m.mid());
++                if let Some(pending) = params.pending {
++                    fec_ssrcs.extend(pending.fec_ssrcs_for_mid(m.mid()))
++                }
++
+                 let params: Vec<_> = session
+                     .codec_config
+                     .all_for_kind(m.kind(), false)
+                     .cloned()
+                     .collect();
+ 
+-                m.as_media_line(attrs, &ssrcs, &session.exts, &params)
++                m.as_media_line(attrs, &ssrcs, &fec_ssrcs, &session.exts, &params)
+             })
+             .collect::<Vec<_>>();
+ 
+@@ -978,6 +1003,14 @@ fn ensure_stream_tx(session: &mut Session) {
+             .filter(|p| media.remote_pts().contains(&p.pt))
+             .any(|p| p.resend().is_some());
+ 
++        // Likewise a FlexFEC repair stream, once FlexFEC is agreed for the m-line.
++        let has_fec = media.kind().is_video()
++            && session
++                .codec_config
++                .iter()
++                .filter(|p| media.remote_pts().contains(&p.pt))
++                .any(|p| p.spec().codec.is_flexfec());
++
+         for rid in rids {
+             let midrid = MidRid(media.mid(), rid);
+ 
+@@ -996,7 +1029,10 @@ fn ensure_stream_tx(session: &mut Session) {
+                 (ssrc, None)
+             };
+ 
++            let fec = has_fec.then(|| session.streams.new_ssrc());
++
+             let stream = session.streams.declare_stream_tx(ssrc, rtx, midrid);
++            stream.set_fec_ssrc(fec);
+ 
+             // Configure cache size
+             let size = if media.kind().is_audio() {
+@@ -1037,6 +1073,8 @@ fn add_pending_changes(session: &mut Session, pending: Changes) {
+             let midrid = MidRid(add_media.mid, maybe_layer.map(|layer| layer.rid));
+ 
+             let stream = session.streams.declare_stream_tx(ssrc, rtx, midrid);
++            // Repair packets only go out where the answer agreed on FlexFEC.
++            stream.set_fec_ssrc(add_media.fec_ssrcs.get(i).copied());
+ 
+             let size = if media.kind().is_audio() {
+                 session.send_buffer_audio
+@@ -1356,7 +1394,10 @@ fn update_media(
+     }
+ 
+     let infos = m.ssrc_info();
+-    let main = infos.iter().filter(|i| i.repairs.is_none());
++    // Repair streams, RTX and FlexFEC alike, belong to the stream they repair.
++    let main = infos
++        .iter()
++        .filter(|i| i.repairs.is_none() && i.protects.is_none());
+ 
+     for i in main {
+         // TODO: If the remote is communicating _BOTH_ rid and a=ssrc this will fail.
+@@ -1399,6 +1440,7 @@ trait AsSdpMediaLine {
+         &self,
+         attrs: Vec<MediaAttribute>,
+         ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
++        fec_tx: &[(Ssrc, Ssrc)],
+         exts: &ExtensionMap,
+         params: &[PayloadParams],
+     ) -> MediaLine;
+@@ -1421,6 +1463,7 @@ impl AsSdpMediaLine for (Mid, usize) {
+         &self,
+         mut attrs: Vec<MediaAttribute>,
+         _ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
++        _fec_tx: &[(Ssrc, Ssrc)],
+         _exts: &ExtensionMap,
+         _params: &[PayloadParams],
+     ) -> MediaLine {
+@@ -1455,12 +1498,13 @@ impl AsSdpMediaLine for Media {
+         &self,
+         mut attrs: Vec<MediaAttribute>,
+         ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
++        fec_tx: &[(Ssrc, Ssrc)],
+         exts: &ExtensionMap,
+         params: &[PayloadParams],
+     ) -> MediaLine {
+         if self.app_tmp {
+             let app = (self.mid(), self.index());
+-            return app.as_media_line(attrs, ssrcs_tx, exts, params);
++            return app.as_media_line(attrs, ssrcs_tx, fec_tx, exts, params);
+         }
+ 
+         attrs.push(MediaAttribute::Mid(self.mid()));
+@@ -1547,6 +1591,27 @@ impl AsSdpMediaLine for Media {
+             }
+         }
+ 
++        // FlexFEC repair streams, where the m-line carries a FlexFEC payload type.
++        let has_flexfec = params
++            .iter()
++            .any(|p| p.spec().codec.is_flexfec() && self.remote_pts().contains(&p.pt));
++        let fec_tx: Vec<_> = fec_tx
++            .iter()
++            .filter(|(ssrc, _)| has_flexfec && ssrcs_tx.iter().any(|(s, _)| s == ssrc))
++            .collect();
++        for (_, ssrc_fec) in &fec_tx {
++            attrs.push(MediaAttribute::Ssrc {
++                ssrc: *ssrc_fec,
++                attr: "cname".to_string(),
++                value: self.cname().to_string(),
++            });
++            attrs.push(MediaAttribute::Ssrc {
++                ssrc: *ssrc_fec,
++                attr: "msid".to_string(),
++                value: msid.clone(),
++            });
++        }
++
+         for (ssrc, ssrc_rtx) in ssrcs_tx {
+             if let Some(ssrc_rtx) = ssrc_rtx {
+                 attrs.push(MediaAttribute::SsrcGroup {
+@@ -1556,6 +1621,13 @@ impl AsSdpMediaLine for Media {
+             }
+         }
+ 
++        for (ssrc, ssrc_fec) in &fec_tx {
++            attrs.push(MediaAttribute::SsrcGroup {
++                semantics: "FEC-FR".to_string(),
++                ssrcs: vec![*ssrc, *ssrc_fec],
++            });
++        }
++
+         MediaLine {
+             typ: self.kind().into(),
+             disabled: self.disabled(),
+@@ -1781,6 +1853,23 @@ impl Changes {
+         }
+     }
+ 
++    /// The repair SSRCs a pending media offers: (stream SSRC, repair SSRC).
++    fn fec_ssrcs_for_mid(&self, mid: Mid) -> Vec<(Ssrc, Ssrc)> {
++        self.0
++            .iter()
++            .filter_map(|c| match c {
++                Change::AddMedia(m) if m.mid == mid => Some(m),
++                _ => None,
++            })
++            .flat_map(|m| {
++                m.ssrcs
++                    .iter()
++                    .map(|(s, _)| *s)
++                    .zip(m.fec_ssrcs.iter().copied())
++            })
++            .collect()
++    }
++
+     fn ssrcs_for_mid(&self, mid: Mid) -> &[(Ssrc, Option<Ssrc>)] {
+         let maybe_add_media = self
+             .0
+@@ -2079,6 +2168,7 @@ mod test {
+             kind: MediaKind::Audio,
+             dir: Direction::SendOnly,
+             ssrcs: vec![],
++            fec_ssrcs: vec![],
+             simulcast: None,
+             pts: vec![],
+             exts: ExtensionMap::empty(),
+diff --git a/src/format/codec.rs b/src/format/codec.rs
+index 09c67fac..cf9f3908 100644
+--- a/src/format/codec.rs
++++ b/src/format/codec.rs
+@@ -88,6 +88,11 @@ pub enum Codec {
+     /// it appears in `a=rtpmap` lines and wraps a primary audio codec.
+     #[doc(hidden)]
+     Red,
++    /// FlexFEC repair packets, per RFC 8627, protecting the video sent on an m-line.
++    ///
++    /// Not a codec either: it appears in `a=rtpmap` lines of video m-lines. See
++    /// [`CodecConfig::enable_flexfec`][super::CodecConfig::enable_flexfec].
++    FlexFec,
+     /// For RTP mode. No codec.
+     #[doc(hidden)]
+     Null,
+@@ -116,6 +121,11 @@ impl Codec {
+         *self == Codec::Tele
+     }
+ 
++    /// Tells if this is the FlexFEC repair payload format.
++    pub fn is_flexfec(&self) -> bool {
++        *self == Codec::FlexFec
++    }
++
+     /// Audio/Video.
+     pub fn kind(&self) -> MediaKind {
+         if self.is_audio() || self.is_tele() {
+@@ -143,8 +153,9 @@ impl<'a> From<&'a str> for Codec {
+             "vp9" => Codec::Vp9,
+             "av1" => Codec::Av1,
+             "telephone-event" => Codec::Tele,
+-            "rtx" => Codec::Rtx, // resends
+-            "red" => Codec::Red, // RFC 2198 redundancy
++            "rtx" => Codec::Rtx,         // resends
++            "red" => Codec::Red,         // RFC 2198 redundancy
++            "flexfec" => Codec::FlexFec, // RFC 8627 repair
+             _ => Codec::Unknown,
+         }
+     }
+@@ -168,6 +179,7 @@ impl fmt::Display for Codec {
+             Codec::Tele => write!(f, "telephone-event"),
+             Codec::Rtx => write!(f, "rtx"),
+             Codec::Red => write!(f, "red"),
++            Codec::FlexFec => write!(f, "flexfec"),
+             Codec::Null => write!(f, "null"),
+             Codec::Unknown => write!(f, "unknown"),
+         }
+diff --git a/src/format/codec_config.rs b/src/format/codec_config.rs
+index ed040a63..7243fb43 100644
+--- a/src/format/codec_config.rs
++++ b/src/format/codec_config.rs
+@@ -69,6 +69,12 @@ pub(crate) const PT_PCMA_RED: Pt = Pt::new_with_value(60);
+ /// Default payload type for AMR-WB.
+ pub(crate) const PT_AMR_WB: Pt = Pt::new_with_value(122);
+ 
++/// Default payload type for FlexFEC repair packets. Below 64 for the same reason as RED.
++pub(crate) const PT_FLEXFEC: Pt = Pt::new_with_value(49);
++
++/// The FlexFEC `repair-window` str0m advertises, in microseconds.
++pub(crate) const FLEXFEC_REPAIR_WINDOW_US: u32 = 200_000;
++
+ /// Session config for all codecs.
+ #[derive(Debug, Clone, Default)]
+ pub struct CodecConfig {
+@@ -517,6 +523,33 @@ impl CodecConfig {
+         );
+     }
+ 
++    /// Turn FlexFEC protection of video (RFC 8627) on or off. Off by default.
++    ///
++    /// When on, video m-lines offer and accept a `flexfec/90000` payload type. Where both
++    /// sides agree on it, every video stream str0m sends gets a repair stream on its own
++    /// SSRC, and lost packets of the video str0m receives are rebuilt from the repair
++    /// packets the remote sends.
++    pub fn enable_flexfec(&mut self, enabled: bool) {
++        self.params.retain(|c| !c.spec.codec.is_flexfec());
++        if !enabled {
++            return;
++        }
++        self.add_config(
++            PT_FLEXFEC,
++            None,
++            Codec::FlexFec,
++            Frequency::NINETY_KHZ,
++            None,
++            FormatParams::default(),
++        );
++        // Repair packets take no RTCP feedback of their own.
++        let p = self
++            .params
++            .last_mut()
++            .expect("FlexFEC params were just added");
++        p.fb_transport_cc = false;
++    }
++
+     /// Match the given parameters to the configured parameters.
+     ///
+     /// In a server scenario, a certain codec configuration might not have the same
+@@ -575,7 +608,8 @@ impl CodecConfig {
+ 
+         self.params.iter().filter(move |p| {
+             if kind == MediaKind::Video {
+-                p.spec.codec.is_video()
++                // FlexFEC repair packets ride on the video m-lines they protect.
++                p.spec.codec.is_video() || p.spec.codec.is_flexfec()
+             } else {
+                 p.spec.codec.is_audio()
+                     || (p.spec.codec.is_tele()
+diff --git a/src/format/format_params.rs b/src/format/format_params.rs
+index be44abe4..90438427 100644
+--- a/src/format/format_params.rs
++++ b/src/format/format_params.rs
+@@ -219,6 +219,9 @@ impl FormatParams {
+             BareRange(_) | BarePtList(_) => {}
+             OctetAlign(v) => self.octet_align = Some(*v),
+             ModeSet(v) => self.mode_set = Some(*v),
++            // The window the remote sends with needs no state: str0m keeps what it
++            // receives for recovery by sequence number.
++            RepairWindow(_) => {}
+             AmrWbUnsupported => {}
+             Apt(_) => {}
+             Red(_) => {}
+diff --git a/src/format/mod.rs b/src/format/mod.rs
+index f91b399e..31e1feca 100644
+--- a/src/format/mod.rs
++++ b/src/format/mod.rs
+@@ -25,5 +25,6 @@ mod payload_params;
+ 
+ pub use codec::{Codec, CodecSpec};
+ pub use codec_config::CodecConfig;
++pub(crate) use codec_config::FLEXFEC_REPAIR_WINDOW_US;
+ pub use format_params::FormatParams;
+ pub use payload_params::PayloadParams;
+diff --git a/src/format/payload_params.rs b/src/format/payload_params.rs
+index e3e01ec3..7a8415fa 100644
+--- a/src/format/payload_params.rs
++++ b/src/format/payload_params.rs
+@@ -307,6 +307,12 @@ impl PayloadParams {
+             return Some(Self::EXACT_MATCH_SCORE);
+         }
+ 
++        // FlexFEC matches by clock rate. The repair window describes what the sender
++        // emits, not a capability to agree on.
++        if c0.codec.is_flexfec() {
++            return Some(Self::EXACT_MATCH_SCORE);
++        }
++
+         // AMR-WB defaults an omitted channel count to mono, so it must match
+         // before the generic channel comparison below.
+         if c0.codec == Codec::AmrWb {
+diff --git a/src/media/writer.rs b/src/media/writer.rs
+index 26893ea5..a86f5dd6 100644
+--- a/src/media/writer.rs
++++ b/src/media/writer.rs
+@@ -195,6 +195,10 @@ impl<'a> Writer<'a> {
+             .iter()
+             .find(|p| p.pt() == pt)
+             .expect("configured payload type exists");
++        // Repair packets are made by str0m from the media it sends, never written.
++        if params.spec().codec.is_flexfec() {
++            return Err(RtcError::UnknownPt(pt));
++        }
+         let is_audio = params.spec().codec.is_audio();
+         if self.tele_event.is_some() && !is_audio {
+             return Err(RtcError::UnknownPt(pt));
+diff --git a/src/packet/mod.rs b/src/packet/mod.rs
+index 0d099012..2ae4b06b 100644
+--- a/src/packet/mod.rs
++++ b/src/packet/mod.rs
+@@ -378,6 +378,7 @@ impl CodecPacketizer {
+             Codec::Tele => CodecPacketizer::Tele(TelephoneEventPacketizer),
+             Codec::Rtx => panic!("Cant instantiate packetizer for RTX codec"),
+             Codec::Red => panic!("Cant instantiate packetizer for RED codec"),
++            Codec::FlexFec => panic!("Cant instantiate packetizer for FlexFEC"),
+             Codec::Unknown => panic!("Cant instantiate packetizer for unknown codec"),
+         }
+     }
+@@ -429,6 +430,7 @@ impl From<Codec> for CodecDepacketizer {
+             Codec::Tele => CodecDepacketizer::Tele(TelephoneEventDepacketizer::default()),
+             Codec::Rtx => panic!("Cant instantiate depacketizer for RTX codec"),
+             Codec::Red => panic!("Cant instantiate depacketizer for RED codec"),
++            Codec::FlexFec => panic!("Cant instantiate depacketizer for FlexFEC"),
+             Codec::Unknown => panic!("Cant instantiate depacketizer for unknown codec"),
+         }
+     }
+diff --git a/src/rtp/flexfec.rs b/src/rtp/flexfec.rs
+new file mode 100644
+index 00000000..ea39e904
+--- /dev/null
++++ b/src/rtp/flexfec.rs
+@@ -0,0 +1,650 @@
++//! FlexFEC parity repair ([RFC 8627]).
++//!
++//! A repair packet carries the XOR of a set of source packets, which lets a receiver
++//! rebuild any one of them that went missing. str0m sends repair packets with a flexible
++//! mask (R=0, F=0) for one stream each, and rebuilds from every layout the RFC defines:
++//! flexible masks, fixed rows and columns (F=1) and retransmissions (R=1), protecting
++//! any number of streams.
++//!
++//! [RFC 8627]: https://www.rfc-editor.org/rfc/rfc8627
++
++use std::collections::{BTreeMap, HashMap};
++
++use super::{SeqNo, extend_u16};
++
++/// Most source packets one repair packet can name: the 15, 31 and 64 bit parts of the
++/// flexible mask (RFC 8627 §4.2.2.1).
++pub(crate) const MAX_PROTECTED: u64 = 110;
++
++/// Most consecutive source packets str0m protects with one repair packet. The repair packet
++/// follows the oldest of them by at most this many, which keeps a rebuilt packet well
++/// inside the reordering window a receiver accepts packets in.
++const MAX_GROUP: u64 = 46;
++
++/// The fixed RTP header, which the repair payload leaves out.
++const RTP_FIXED_LEN: usize = 12;
++
++/// The P/X/CC, M/PT, length and timestamp recovery fields that start the FEC header.
++const RECOVERY_LEN: usize = 8;
++
++/// How far behind the newest sequence number the receiver keeps packets for recovery.
++const RECEIVE_WINDOW: u64 = 1024;
++
++/// Repair packets kept while some of the packets they protect are still missing.
++const MAX_PENDING_REPAIRS: usize = 128;
++
++/// Source streams whose packets are kept for recovery at most.
++const MAX_STREAMS: usize = 64;
++
++/// Missing packets the decoder solves for together, at most.
++const MAX_UNKNOWNS: usize = 512;
++
++/// How much larger a repair packet is than the largest packet it protects, at most: the
++/// protected SSRC in the CSRC list, the recovery fields, the SN base and the longest mask.
++pub(crate) const MAX_REPAIR_OVERHEAD: usize = 4 + RECOVERY_LEN + 2 + 14;
++
++/// XORs the parity input of an RTP packet into `acc` (RFC 8627 §6.2): the first two header
++/// bytes, the length after the fixed header, the timestamp and everything after the fixed
++/// header. A shorter accumulator is zero-extended first.
++fn xor_parity_input(acc: &mut Vec<u8>, packet: &[u8]) {
++    let after = &packet[RTP_FIXED_LEN..];
++    let len = (after.len() as u16).to_be_bytes();
++    let prefix = [
++        packet[0], packet[1], len[0], len[1], packet[4], packet[5], packet[6], packet[7],
++    ];
++
++    let total = RECOVERY_LEN + after.len();
++    if acc.len() < total {
++        acc.resize(total, 0);
++    }
++
++    for (a, b) in acc.iter_mut().zip(prefix.iter().chain(after)) {
++        *a ^= *b;
++    }
++}
++
++/// Builds the repair packets for the source packets one stream sends.
++///
++/// Packets are protected a frame at a time. A frame ends with its marker bit, or when a
++/// packet of another frame arrives, and every run of at most [`MAX_GROUP`] sequence
++/// numbers in it gets one repair packet.
++#[derive(Debug, Default)]
++pub(crate) struct FecEncoder {
++    /// XOR of the parity input of the packets in the open group.
++    parity: Vec<u8>,
++    /// Sequence number of the first packet in the open group.
++    base: Option<SeqNo>,
++    /// Packets in the open group, one bit per offset from `base`.
++    mask: u128,
++    /// RTP timestamp of the frame the open group belongs to.
++    timestamp: u32,
++}
++
++impl FecEncoder {
++    /// Adds a source packet, exactly as it goes on the wire, and pushes the payload of
++    /// every repair packet that becomes complete onto `out`.
++    pub fn push(&mut self, seq_no: SeqNo, packet: &[u8], out: &mut Vec<Vec<u8>>) {
++        if packet.len() < RTP_FIXED_LEN {
++            return;
++        }
++
++        let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
++        let marker = packet[1] & 0x80 != 0;
++
++        if let Some(base) = self.base {
++            let other_frame = timestamp != self.timestamp;
++            let outside = *seq_no < *base || *seq_no - *base >= MAX_GROUP;
++            if other_frame || outside {
++                self.flush(out);
++            }
++        }
++
++        let base = match self.base {
++            Some(v) => v,
++            None => {
++                self.base = Some(seq_no);
++                self.timestamp = timestamp;
++                seq_no
++            }
++        };
++
++        let bit = 1_u128 << (*seq_no - *base);
++        if self.mask & bit == 0 {
++            self.mask |= bit;
++            xor_parity_input(&mut self.parity, packet);
++        }
++
++        if marker {
++            self.flush(out);
++        }
++    }
++
++    /// Closes the open group and pushes its repair payload onto `out`.
++    pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
++        let Some(base) = self.base.take() else {
++            return;
++        };
++        let mask = std::mem::take(&mut self.mask);
++        let parity = std::mem::take(&mut self.parity);
++        out.push(repair_payload(base, mask, &parity));
++    }
++
++    /// Forgets the open group without protecting it.
++    pub fn clear(&mut self) {
++        *self = Self::default();
++    }
++}
++
++/// The FEC header with a flexible mask, followed by the repair payload (RFC 8627 §4.2.2.1).
++fn repair_payload(base: SeqNo, mask: u128, parity: &[u8]) -> Vec<u8> {
++    let span = 128 - mask.leading_zeros() as u64;
++    let mask_len = match span {
++        0..=15 => 2,
++        16..=46 => 6,
++        _ => 14,
++    };
++
++    let mut out = Vec::with_capacity(parity.len() + 2 + mask_len);
++
++    // R=0 and F=0 take the place of the RTP version bits.
++    out.push(parity[0] & 0x3f);
++    out.extend_from_slice(&parity[1..RECOVERY_LEN]);
++    out.extend_from_slice(&(*base as u16).to_be_bytes());
++
++    let has = |offset: u64| (mask >> offset) & 1 == 1;
++
++    // Each k-bit says whether another mask part follows.
++    let mut part0: u16 = if mask_len > 2 { 0x8000 } else { 0 };
++    for offset in 0..15 {
++        if has(offset) {
++            part0 |= 1 << (14 - offset);
++        }
++    }
++    out.extend_from_slice(&part0.to_be_bytes());
++
++    if mask_len > 2 {
++        let mut part1: u32 = if mask_len > 6 { 0x8000_0000 } else { 0 };
++        for offset in 15..46 {
++            if has(offset) {
++                part1 |= 1 << (30 - (offset - 15));
++            }
++        }
++        out.extend_from_slice(&part1.to_be_bytes());
++    }
++
++    if mask_len > 6 {
++        let mut part2: u64 = 0;
++        for offset in 46..MAX_PROTECTED {
++            if has(offset) {
++                part2 |= 1 << (63 - (offset - 46));
++            }
++        }
++        out.extend_from_slice(&part2.to_be_bytes());
++    }
++
++    out.extend_from_slice(&parity[RECOVERY_LEN..]);
++    out
++}
++
++/// What a repair packet protects in one source stream.
++#[derive(Debug)]
++struct Protected {
++    /// SSRC of the source stream.
++    ssrc: u32,
++    /// The 16-bit sequence number the offsets count from.
++    base: u16,
++    /// Offsets from `base` of every protected packet.
++    offsets: Vec<u64>,
++}
++
++/// A repair packet's FEC header and payload, split up.
++#[derive(Debug)]
++enum ParsedRepair {
++    /// XOR parity over the protected packets (R=0), as the recovery fields followed by the
++    /// repair payload.
++    Parity {
++        protected: Vec<Protected>,
++        parity: Vec<u8>,
++    },
++    /// A retransmission of one source packet (R=1, F=0), which is that packet as it is.
++    Retransmission {
++        ssrc: u32,
++        seq: u16,
++        packet: Vec<u8>,
++    },
++}
++
++/// Splits the payload of a repair packet (RFC 8627 §4.2.2). `csrcs` is the CSRC list of
++/// the repair packet's RTP header, which names the streams an R=0 packet protects.
++/// Reserved variants and truncated headers give `None`.
++fn parse_repair(csrcs: &[u32], payload: &[u8]) -> Option<ParsedRepair> {
++    if payload.len() < RTP_FIXED_LEN {
++        return None;
++    }
++
++    let retransmission = payload[0] & 0x80 != 0;
++    let fixed = payload[0] & 0x40 != 0;
++
++    if retransmission {
++        // R=1 with F=1 is reserved and must be ignored.
++        if fixed {
++            return None;
++        }
++        // Laid out like the source packet itself, the R and F bits in place of the version
++        // (RFC 8627 §4.2.2.3).
++        let ssrc = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
++        let seq = u16::from_be_bytes([payload[2], payload[3]]);
++        let mut packet = payload.to_vec();
++        packet[0] = 0x80 | (packet[0] & 0x3f);
++        return Some(ParsedRepair::Retransmission { ssrc, seq, packet });
++    }
++
++    if csrcs.is_empty() {
++        return None;
++    }
++
++    // One block of SN base and mask (F=0) or SN base, L and D (F=1) per protected stream.
++    let mut pos = RECOVERY_LEN;
++    let mut protected = Vec::with_capacity(csrcs.len());
++
++    for &ssrc in csrcs {
++        let base = u16::from_be_bytes(payload.get(pos..pos + 2)?.try_into().ok()?);
++        pos += 2;
++
++        let offsets = if fixed {
++            let l = *payload.get(pos)? as u64;
++            let d = *payload.get(pos + 1)? as u64;
++            pos += 2;
++            match (l, d) {
++                // L=0 is reserved, or means nothing, and is ignored.
++                (0, _) => return None,
++                // A row: SN, SN+1, ..., SN+(L-1).
++                (l, 0 | 1) => (0..l).collect(),
++                // A column: SN, SN+L, ..., SN+(D-1)*L.
++                (l, d) => (0..d).map(|i| i * l).collect(),
++            }
++        } else {
++            let (offsets, len) = parse_mask(payload.get(pos..)?)?;
++            pos += len;
++            offsets
++        };
++
++        protected.push(Protected {
++            ssrc,
++            base,
++            offsets,
++        });
++    }
++
++    let mut parity = payload[..RECOVERY_LEN].to_vec();
++    parity.extend_from_slice(payload.get(pos..)?);
++
++    Some(ParsedRepair::Parity { protected, parity })
++}
++
++/// Reads a flexible mask (RFC 8627 §4.2.2.1): the protected offsets and the number of
++/// bytes the mask takes up. Each k-bit says whether another mask part follows.
++fn parse_mask(b: &[u8]) -> Option<(Vec<u64>, usize)> {
++    let mut offsets = vec![];
++
++    let part0 = u16::from_be_bytes(b.get(..2)?.try_into().ok()?);
++    for offset in 0..15 {
++        if part0 & (1 << (14 - offset)) != 0 {
++            offsets.push(offset);
++        }
++    }
++    if part0 & 0x8000 == 0 {
++        return Some((offsets, 2));
++    }
++
++    let part1 = u32::from_be_bytes(b.get(2..6)?.try_into().ok()?);
++    for offset in 15..46 {
++        if part1 & (1 << (30 - (offset - 15))) != 0 {
++            offsets.push(offset);
++        }
++    }
++    if part1 & 0x8000_0000 == 0 {
++        return Some((offsets, 6));
++    }
++
++    let part2 = u64::from_be_bytes(b.get(6..14)?.try_into().ok()?);
++    for offset in 46..MAX_PROTECTED {
++        if part2 & (1 << (63 - (offset - 46))) != 0 {
++            offsets.push(offset);
++        }
++    }
++
++    Some((offsets, 14))
++}
++
++/// Packets of one source stream, exactly as they were sent.
++#[derive(Debug, Default)]
++struct History {
++    /// By extended sequence number: those that arrived and those rebuilt.
++    packets: BTreeMap<u64, Vec<u8>>,
++    /// Newest sequence number seen, which places the 16-bit sequence numbers of repair
++    /// packets.
++    max_seq: Option<u64>,
++    /// When the stream was last fed, to forget the least recent one first.
++    touched: u64,
++}
++
++/// A repair packet waiting for enough of the packets it protects.
++#[derive(Debug)]
++struct PendingRepair {
++    /// (SSRC, extended sequence number) of every protected packet.
++    protected: Vec<(u32, u64)>,
++    /// See [`ParsedRepair::Parity`].
++    parity: Vec<u8>,
++}
++
++/// Rebuilds lost packets of the streams a session receives from the repair packets that
++/// protect them, whichever of the RFC 8627 layouts those use and however many streams
++/// each of them protects.
++#[derive(Debug, Default)]
++pub(crate) struct FecDecoder {
++    streams: HashMap<u32, History>,
++    repairs: Vec<PendingRepair>,
++    touch: u64,
++}
++
++impl FecDecoder {
++    /// Adds a packet of a stream exactly as it was sent, and pushes every packet that can
++    /// now be rebuilt onto `out` as (SSRC, packet).
++    pub fn add_source(&mut self, seq_no: SeqNo, packet: &[u8], out: &mut Vec<(u32, Vec<u8>)>) {
++        if packet.len() < RTP_FIXED_LEN {
++            return;
++        }
++
++        let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
++        if !self.insert(ssrc, *seq_no, packet.to_vec()) {
++            return;
++        }
++        // Nothing new can be rebuilt unless a pending repair packet protects this one.
++        let awaited = self
++            .repairs
++            .iter()
++            .any(|r| r.protected.contains(&(ssrc, *seq_no)));
++        if awaited {
++            self.recover(out);
++        }
++    }
++
++    /// Adds the payload of a repair packet with the CSRC list `csrcs`, and pushes every
++    /// packet that can now be rebuilt onto `out` as (SSRC, packet). Only packets of
++    /// `known` streams are rebuilt from a retransmission.
++    pub fn add_repair(
++        &mut self,
++        csrcs: &[u32],
++        payload: &[u8],
++        known: impl Fn(u32) -> bool,
++        out: &mut Vec<(u32, Vec<u8>)>,
++    ) {
++        match parse_repair(csrcs, payload) {
++            Some(ParsedRepair::Retransmission { ssrc, seq, packet }) => {
++                if !known(ssrc) {
++                    return;
++                }
++                let max_seq = self.streams.get(&ssrc).and_then(|h| h.max_seq);
++                let seq = extend_u16(max_seq, seq);
++                if self.insert(ssrc, seq, packet.clone()) {
++                    out.push((ssrc, packet));
++                }
++            }
++            Some(ParsedRepair::Parity { protected, parity }) => {
++                let protected: Vec<_> = protected
++                    .iter()
++                    .flat_map(|p| {
++                        let max_seq = self.streams.get(&p.ssrc).and_then(|h| h.max_seq);
++                        let base = extend_u16(max_seq, p.base);
++                        p.offsets
++                            .iter()
++                            .map(move |o| (p.ssrc, base.wrapping_add(*o)))
++                    })
++                    .collect();
++
++                if protected.is_empty() {
++                    return;
++                }
++
++                if self.repairs.len() == MAX_PENDING_REPAIRS {
++                    self.repairs.remove(0);
++                }
++                self.repairs.push(PendingRepair { protected, parity });
++            }
++            None => return,
++        }
++
++        self.recover(out);
++    }
++
++    /// Forgets a stream, for instance when its SSRC changes or it goes away.
++    pub fn forget(&mut self, ssrc: u32) {
++        self.streams.remove(&ssrc);
++        self.repairs
++            .retain(|r| r.protected.iter().all(|(s, _)| *s != ssrc));
++    }
++
++    fn has(&self, ssrc: u32, seq: u64) -> bool {
++        self.streams
++            .get(&ssrc)
++            .is_some_and(|h| h.packets.contains_key(&seq))
++    }
++
++    /// Keeps a packet of a stream. Returns false if it was already there.
++    fn insert(&mut self, ssrc: u32, seq: u64, packet: Vec<u8>) -> bool {
++        if !self.streams.contains_key(&ssrc) && self.streams.len() == MAX_STREAMS {
++            if let Some(oldest) = self
++                .streams
++                .iter()
++                .min_by_key(|(_, h)| h.touched)
++                .map(|(s, _)| *s)
++            {
++                self.forget(oldest);
++            }
++        }
++
++        self.touch += 1;
++        let history = self.streams.entry(ssrc).or_default();
++        history.touched = self.touch;
++
++        if history.packets.contains_key(&seq) {
++            return false;
++        }
++        history.packets.insert(seq, packet);
++
++        if history.max_seq.is_none_or(|m| seq > m) {
++            history.max_seq = Some(seq);
++
++            let oldest = seq.saturating_sub(RECEIVE_WINDOW);
++            history.packets = history.packets.split_off(&oldest);
++            self.repairs
++                .retain(|r| r.protected.iter().any(|(s, q)| *s != ssrc || *q >= oldest));
++        }
++
++        true
++    }
++
++    /// Rebuilds every missing packet the repair packets determine. Each repair packet is an
++    /// XOR equation over the packets it protects; a missing packet can be rebuilt when the
++    /// equations, combined, leave it alone.
++    fn recover(&mut self, out: &mut Vec<(u32, Vec<u8>)>) {
++        loop {
++            self.peel(out);
++            if !self.solve(out) {
++                break;
++            }
++        }
++    }
++
++    /// Rebuilds packets until no repair packet is missing exactly one protected packet.
++    /// A rebuilt packet can complete another repair packet, which is how two-dimensional
++    /// protection recovers more than either dimension alone.
++    fn peel(&mut self, out: &mut Vec<(u32, Vec<u8>)>) {
++        loop {
++            let mut progress = false;
++            let mut i = 0;
++
++            while i < self.repairs.len() {
++                let mut missing = self.repairs[i]
++                    .protected
++                    .iter()
++                    .filter(|(s, q)| !self.has(*s, *q));
++                let first = missing.next().copied();
++                let more = missing.next().is_some();
++
++                match (first, more) {
++                    // Nothing left to rebuild with this one.
++                    (None, _) => {
++                        self.repairs.swap_remove(i);
++                    }
++                    (Some((ssrc, seq)), false) => {
++                        let repair = self.repairs.swap_remove(i);
++                        if let Some(packet) = self.rebuild(&repair, ssrc, seq) {
++                            self.insert(ssrc, seq, packet.clone());
++                            out.push((ssrc, packet));
++                            progress = true;
++                        }
++                    }
++                    (Some(_), true) => i += 1,
++                }
++            }
++
++            if !progress {
++                break;
++            }
++        }
++    }
++
++    /// Combines the repair packets that each miss several packets, by Gaussian elimination
++    /// over GF(2), and rebuilds every missing packet that ends up alone in an equation.
++    /// Returns whether it rebuilt anything.
++    fn solve(&mut self, out: &mut Vec<(u32, Vec<u8>)>) -> bool {
++        // The unknowns: every missing packet some repair packet protects.
++        let mut unknowns: Vec<(u32, u64)> = vec![];
++        for repair in &self.repairs {
++            for p in &repair.protected {
++                if !self.has(p.0, p.1) && !unknowns.contains(p) {
++                    unknowns.push(*p);
++                }
++            }
++        }
++        if unknowns.len() < 2 || unknowns.len() > MAX_UNKNOWNS {
++            return false;
++        }
++
++        // One row per repair packet: which unknowns it covers, and the XOR of their parity
++        // input, which is the repair parity with the known packets taken out.
++        let words = unknowns.len().div_ceil(64);
++        let mut rows: Vec<(Vec<u64>, Vec<u8>)> = vec![];
++        for repair in &self.repairs {
++            let mut bits = vec![0_u64; words];
++            let mut rhs = repair.parity.clone();
++            for p in &repair.protected {
++                if let Some(i) = unknowns.iter().position(|u| u == p) {
++                    bits[i / 64] |= 1 << (i % 64);
++                } else if let Some(packet) =
++                    self.streams.get(&p.0).and_then(|h| h.packets.get(&p.1))
++                {
++                    xor_parity_input(&mut rhs, packet);
++                }
++            }
++            rows.push((bits, rhs));
++        }
++
++        // Reduce to reduced row echelon form.
++        let mut pivot_row = 0;
++        for col in 0..unknowns.len() {
++            let (w, b) = (col / 64, 1_u64 << (col % 64));
++            let Some(found) = (pivot_row..rows.len()).find(|r| rows[*r].0[w] & b != 0) else {
++                continue;
++            };
++            rows.swap(pivot_row, found);
++            let (pivot_bits, pivot_rhs) = rows[pivot_row].clone();
++            for (r, (bits, rhs)) in rows.iter_mut().enumerate() {
++                if r != pivot_row && bits[w] & b != 0 {
++                    for (x, y) in bits.iter_mut().zip(&pivot_bits) {
++                        *x ^= *y;
++                    }
++                    xor_bytes(rhs, &pivot_rhs);
++                }
++            }
++            pivot_row += 1;
++        }
++
++        // A row with a single unknown left is that packet's parity input.
++        let mut progress = false;
++        for (bits, rhs) in &rows {
++            let ones: u32 = bits.iter().map(|w| w.count_ones()).sum();
++            if ones != 1 {
++                continue;
++            }
++            let i = bits
++                .iter()
++                .enumerate()
++                .find(|(_, w)| **w != 0)
++                .map(|(n, w)| n * 64 + w.trailing_zeros() as usize)
++                .expect("one bit set");
++            let (ssrc, seq) = unknowns[i];
++            if self.has(ssrc, seq) {
++                continue;
++            }
++            if let Some(packet) = packet_from_parity(rhs, ssrc, seq) {
++                self.insert(ssrc, seq, packet.clone());
++                out.push((ssrc, packet));
++                progress = true;
++            }
++        }
++
++        progress
++    }
++
++    /// Rebuilds packet `seq` of stream `ssrc` from a repair packet and the other packets it
++    /// protects (RFC 8627 §6.3.2 and §6.3.3).
++    fn rebuild(&self, repair: &PendingRepair, ssrc: u32, seq: u64) -> Option<Vec<u8>> {
++        let mut acc = repair.parity.clone();
++        for (s, q) in repair
++            .protected
++            .iter()
++            .filter(|(s, q)| (*s, *q) != (ssrc, seq))
++        {
++            let packet = self.streams.get(s)?.packets.get(q)?;
++            xor_parity_input(&mut acc, packet);
++        }
++
++        packet_from_parity(&acc, ssrc, seq)
++    }
++}
++
++/// XORs `other` into `acc`, zero-extending `acc` first if it is shorter.
++fn xor_bytes(acc: &mut Vec<u8>, other: &[u8]) {
++    if acc.len() < other.len() {
++        acc.resize(other.len(), 0);
++    }
++    for (a, b) in acc.iter_mut().zip(other) {
++        *a ^= *b;
++    }
++}
++
++/// Turns the parity input of one packet back into the packet (RFC 8627 §6.3.2 and §6.3.3).
++fn packet_from_parity(acc: &[u8], ssrc: u32, seq: u64) -> Option<Vec<u8>> {
++    if acc.len() < RECOVERY_LEN {
++        return None;
++    }
++
++    let len = u16::from_be_bytes([acc[2], acc[3]]) as usize;
++    let csrc_len = (acc[0] & 0x0f) as usize * 4;
++    if acc.len() < RECOVERY_LEN + len || len < csrc_len {
++        return None;
++    }
++
++    let mut packet = Vec::with_capacity(RTP_FIXED_LEN + len);
++    packet.push(0x80 | (acc[0] & 0x3f));
++    packet.push(acc[1]);
++    packet.extend_from_slice(&(seq as u16).to_be_bytes());
++    packet.extend_from_slice(&acc[4..8]);
++    packet.extend_from_slice(&ssrc.to_be_bytes());
++    packet.extend_from_slice(&acc[RECOVERY_LEN..RECOVERY_LEN + len]);
++
++    Some(packet)
++}
+diff --git a/src/rtp/mod.rs b/src/rtp/mod.rs
+index 36810e16..cafc4a3b 100644
+--- a/src/rtp/mod.rs
++++ b/src/rtp/mod.rs
+@@ -21,6 +21,9 @@ mod header;
+ pub use header::RtpHeader;
+ pub(crate) use header::{extend_u7, extend_u8, extend_u15, extend_u16, extend_u32};
+ 
++mod flexfec;
++pub(crate) use flexfec::{FecDecoder, FecEncoder, MAX_REPAIR_OVERHEAD};
++
+ mod srtp;
+ pub(crate) use srtp::SrtpContext;
+ pub(crate) use srtp::{SRTCP_OVERHEAD, SRTP_BLOCK_SIZE, SRTP_OVERHEAD};
+diff --git a/src/sdp/data.rs b/src/sdp/data.rs
+index 2c461d8d..228df5da 100644
+--- a/src/sdp/data.rs
++++ b/src/sdp/data.rs
+@@ -9,6 +9,7 @@ use std::ops::Deref;
+ use crate::crypto::Fingerprint;
+ use crate::format::Codec;
+ use crate::format::CodecSpec;
++use crate::format::FLEXFEC_REPAIR_WINDOW_US;
+ use crate::format::FormatParams;
+ use crate::format::PayloadParams;
+ use crate::packet::H265ProfileTierLevel;
+@@ -431,7 +432,7 @@ impl MediaLine {
+             .filter(|(pt, c)| {
+                 c.codec.is_audio()
+                     || c.codec.is_video()
+-                    || (c.codec.is_tele() && self.pts.contains(pt))
++                    || ((c.codec.is_tele() || c.codec.is_flexfec()) && self.pts.contains(pt))
+             })
+             .filter_map(|(pt, c)| {
+                 let mut p = PayloadParams::new(*pt, None, (*c).into());
+@@ -775,18 +776,18 @@ impl MediaLine {
+         for a in &self.attrs {
+             match a {
+                 MediaAttribute::SsrcGroup { semantics, ssrcs } => {
+-                    if semantics.to_lowercase() != "fid" {
+-                        continue;
+-                    }
+-
+                     // a=ssrc-group:FID 659652645 98148385
+-                    // Should be two SSRC after FID.
++                    // a=ssrc-group:FEC-FR <source> <repair> (RFC 5956)
++                    // Should be two SSRC after the semantics.
+                     if ssrcs.len() != 2 {
+                         continue;
+                     }
+ 
+-                    let info = by_ssrc(&mut v, ssrcs[1]);
+-                    info.repairs = Some(ssrcs[0]);
++                    match semantics.to_lowercase().as_str() {
++                        "fid" => by_ssrc(&mut v, ssrcs[1]).repairs = Some(ssrcs[0]),
++                        "fec-fr" => by_ssrc(&mut v, ssrcs[1]).protects = Some(ssrcs[0]),
++                        _ => {}
++                    }
+                 }
+                 _ => {}
+             }
+@@ -812,6 +813,8 @@ pub struct SsrcInfo {
+     pub ssrc: Ssrc,
+     /// the other ssrc this ssrc is repairing
+     pub repairs: Option<Ssrc>,
++    /// the other ssrc this ssrc carries FlexFEC repair packets for
++    pub protects: Option<Ssrc>,
+     pub cname: Option<String>,
+     pub stream_id: Option<String>,
+     pub track_id: Option<String>,
+@@ -822,6 +825,7 @@ impl Default for SsrcInfo {
+         Self {
+             ssrc: 0.into(),
+             repairs: None,
++            protects: None,
+             cname: None,
+             stream_id: None,
+             track_id: None,
+@@ -1128,6 +1132,9 @@ pub enum FormatParam {
+     /// RTX (resend) codecs, which PT it concerns.
+     Apt(Pt),
+ 
++    /// FlexFEC repair window in microseconds (RFC 8627 §5.1).
++    RepairWindow(u32),
++
+     /// RFC 2198 RED redundancy. Carries the primary PT this RED stream wraps
+     /// (the first entry of the `<primary>/<redundant>...` fmtp payload-type list).
+     Red(Pt),
+@@ -1182,6 +1189,7 @@ impl FormatParam {
+             "mode-change-period" if v == "2" => Some(AmrWbUnsupported),
+             "interleaving" => Some(AmrWbUnsupported),
+             "apt" => v.parse::<u8>().map(|v| Apt(Pt::from(v))).ok(),
++            "repair-window" => v.parse().map(RepairWindow).ok(),
+             _ => None,
+         }
+         .unwrap_or_else(|| {
+@@ -1288,6 +1296,7 @@ impl fmt::Display for FormatParam {
+             }
+             AmrWbUnsupported => Ok(()),
+             Apt(v) => write!(f, "apt={v}"),
++            RepairWindow(v) => write!(f, "repair-window={v}"),
+             Red(v) => write!(f, "{v}/{v}"),
+             Unknown => Ok(()),
+         }
+@@ -1339,6 +1348,9 @@ impl PayloadParams {
+                     .telephone_event_max
+                     .unwrap_or(FormatParams::DEFAULT_TELEPHONE_EVENT_MAX),
+             )]
++        } else if self.spec.codec.is_flexfec() {
++            // repair-window is a required parameter (RFC 8627 §5.1.2).
++            vec![FormatParam::RepairWindow(FLEXFEC_REPAIR_WINDOW_US)]
+         } else {
+             self.spec.format.to_format_param()
+         };
+diff --git a/src/session.rs b/src/session.rs
+index 6ce6e9b3..54ceb731 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -25,6 +25,7 @@ use crate::poll::Wake;
+ use crate::rtp::{Extension, RawPacket};
+ use crate::rtp_::Direction;
+ use crate::rtp_::ExtensionValues;
++use crate::rtp_::Frequency;
+ use crate::rtp_::MediaTime;
+ use crate::rtp_::MidRid;
+ use crate::rtp_::Pli;
+@@ -34,8 +35,8 @@ use crate::rtp_::SeqNo;
+ use crate::rtp_::SeqNoWindow;
+ use crate::rtp_::{Bitrate, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
+ use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
++use crate::rtp_::{FecDecoder, MAX_REPAIR_OVERHEAD, SrtpContext, Ssrc};
+ use crate::rtp_::{RtpHeader, SessionId, TwccPacketId};
+-use crate::rtp_::{SrtpContext, Ssrc};
+ use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
+ use crate::stats::StatsSnapshot;
+ use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
+@@ -111,7 +112,12 @@ pub(crate) struct Session {
+     poll_packet_buf: Vec<u8>,
+ 
+     // Next packet for RtpPacket event.
+-    pending_packet: Option<RtpPacket>,
++    /// RTP mode packets waiting for poll_output(): the one just received, and any rebuilt
++    /// from FlexFEC repair packets along with it.
++    pending_packets: VecDeque<RtpPacket>,
++
++    /// Rebuilds lost packets of the streams received from FlexFEC repair packets.
++    fec_rx: FecDecoder,
+ 
+     // Total RTP payload bytes for media, including retransmissions.
+     media_bytes_rx: u64,
+@@ -210,7 +216,8 @@ impl Session {
+             pacer,
+             pacer_control: PacerControl::new(),
+             poll_packet_buf: vec![0; 2000],
+-            pending_packet: None,
++            pending_packets: VecDeque::new(),
++            fec_rx: FecDecoder::default(),
+             media_bytes_rx: 0,
+             media_bytes_tx: 0,
+             ice_lite: config.ice_lite,
+@@ -619,8 +626,18 @@ impl Session {
+ 
+         trace!("Handle RTP: {:?}", header);
+ 
++        // FlexFEC repair packets name the stream they protect in their CSRC list. They are
++        // no media of their own, so they never go through stream mapping.
++        if self.is_flexfec_pt(header.payload_type) {
++            self.handle_fec_repair(now, header, buf);
++            return;
++        }
++
+         // Early repair padding has no main stream yet, but still needs transport feedback.
+         let mapped = self.mid_and_ssrc_for_header(now, &header);
++        let fec_enabled = mapped
++            .and_then(|(mid, _)| self.medias.iter().find(|m| m.mid() == mid))
++            .is_some_and(|m| flexfec_pt(&self.codec_config, m).is_some());
+         let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
+         if !can_receive {
+             trace!("No mid/SSRC for header: {:?}", header);
+@@ -705,6 +722,16 @@ impl Session {
+             }
+         };
+ 
++        // The packet exactly as it was sent, for the stream's FlexFEC decoder. Repair packets
++        // cover the header extensions, which a retransmission does not carry over, so only
++        // packets that arrived on the stream itself can take part in recovery.
++        let fec_source = (fec_enabled && stream.is_some() && !is_repair).then(|| {
++            let mut packet = Vec::with_capacity(header.header_len + data.len());
++            packet.extend_from_slice(&buf[..header.header_len]);
++            packet.extend_from_slice(data);
++            packet
++        });
++
+         let data = if header.has_padding {
+             match RtpHeader::unpad_payload(data) {
+                 Some(d) => d,
+@@ -861,7 +888,7 @@ impl Session {
+             // However only if this is a packet not seen before. This filters out spurious
+             // resends for padding.
+             if receipt.is_new_packet {
+-                self.pending_packet = Some(packet);
++                self.pending_packets.push_back(packet);
+             }
+         } else {
+             // In non-RTP mode, we let the Media use a Depayloader.
+@@ -891,6 +918,183 @@ impl Session {
+                 &self.codec_config,
+             );
+         }
++
++        if let Some(source) = fec_source {
++            let mut recovered = vec![];
++            self.fec_rx.add_source(seq_no, &source, &mut recovered);
++            self.deliver_fec_recovered(now, recovered);
++        }
++    }
++
++    fn is_flexfec_pt(&self, pt: Pt) -> bool {
++        self.codec_config
++            .iter()
++            .any(|p| p.pt() == pt && p.spec().codec.is_flexfec())
++    }
++
++    /// Whether `ssrc` is the main SSRC of a stream received on media that agreed on the
++    /// FlexFEC payload type `pt`.
++    fn is_fec_protected(&mut self, now: Instant, ssrc: Ssrc, pt: Pt) -> bool {
++        let Some((mid, main)) = self.streams.mid_ssrc_rx_by_ssrc_or_rtx(now, ssrc) else {
++            return false;
++        };
++        main == ssrc
++            && self
++                .medias
++                .iter()
++                .find(|m| m.mid() == mid)
++                .and_then(|m| flexfec_pt(&self.codec_config, m))
++                == Some(pt)
++    }
++
++    /// A FlexFEC repair packet: authenticated and accounted like any packet that arrived,
++    /// then handed to the decoder of the streams it protects.
++    fn handle_fec_repair(&mut self, now: Instant, header: RtpHeader, buf: &[u8]) {
++        let Some(srtp) = self.srtp_rx.as_mut() else {
++            trace!("Rejecting SRTP while missing SrtpContext");
++            return;
++        };
++
++        let history = self.max_rx_seq_lookup.get(&header.ssrc);
++        let seq_no = header.sequence_number(history.map(|h| h.max_seq()));
++        if !history.is_none_or(|h| h.accepts(seq_no)) {
++            trace!(
++                "Ignoring dupe FlexFEC packet ssrc: {} seq_no: {}",
++                header.ssrc, seq_no
++            );
++            return;
++        }
++
++        let Some(data) = srtp.unprotect_rtp(buf, &header, *seq_no) else {
++            trace!(
++                "Failed to unprotect FlexFEC packet for SSRC: {}",
++                header.ssrc
++            );
++            return;
++        };
++        let data = if header.has_padding {
++            match RtpHeader::unpad_payload(data) {
++                Some(d) => d,
++                None => return,
++            }
++        } else {
++            data
++        };
++        let data = data.to_vec();
++
++        // A retransmission (R=1) names its stream in the FEC header, other repair packets
++        // in the CSRC list of the RTP header.
++        let csrcs: Vec<u32> = header.csrc[..header.csrc_count].to_vec();
++        let protected = if data.first().is_some_and(|b| b & 0x80 != 0) && data.len() >= 12 {
++            vec![u32::from_be_bytes([data[8], data[9], data[10], data[11]])]
++        } else {
++            csrcs.clone()
++        };
++        let pt = header.payload_type;
++        let known: Vec<u32> = protected
++            .into_iter()
++            .filter(|s| self.is_fec_protected(now, (*s).into(), pt))
++            .collect();
++        if known.is_empty() {
++            trace!(
++                "FlexFEC packet protects no stream received: {:?}",
++                header.ssrc
++            );
++            return;
++        }
++
++        if let Some(raw_packets) = &mut self.raw_packets {
++            raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), data.clone())));
++        }
++
++        // The repair packet itself did arrive.
++        if let Some(transport_cc) = header.ext_vals.transport_cc {
++            if let Some(seq) = self.twcc_rx_register.extend_seq(transport_cc) {
++                self.twcc_rx_register.update_seq(seq, now);
++            }
++        }
++        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
++
++        // The first stream it protects reports on the repair stream.
++        if let Some(stream) = self.streams.stream_rx(&known[0].into()) {
++            stream.repair_received(
++                now,
++                header.ssrc,
++                seq_no,
++                header.timestamp,
++                Frequency::NINETY_KHZ,
++            );
++        }
++
++        let mut recovered = vec![];
++        self.fec_rx
++            .add_repair(&csrcs, &data, |s| known.contains(&s), &mut recovered);
++        self.deliver_fec_recovered(now, recovered);
++    }
++
++    /// Hands packets rebuilt from FlexFEC repair packets on like packets that arrived,
++    /// except that they never count as received: they were not on the wire.
++    fn deliver_fec_recovered(&mut self, now: Instant, recovered: Vec<(u32, Vec<u8>)>) {
++        for (ssrc, packet) in recovered {
++            let ssrc: Ssrc = ssrc.into();
++            let Some((mid, main)) = self.streams.mid_ssrc_rx_by_ssrc_or_rtx(now, ssrc) else {
++                continue;
++            };
++            if main != ssrc {
++                continue;
++            }
++            let Some(mut header) = RtpHeader::parse(&packet, &self.exts) else {
++                trace!("Rebuilt FlexFEC packet has no valid RTP header");
++                continue;
++            };
++            header.ext_vals.update_absolute_send_time(now);
++
++            // The stream's own media only, never a retransmission or a repair packet.
++            let Some(params) = main_payload_params(&self.codec_config, header.payload_type) else {
++                continue;
++            };
++            if params.pt() != header.payload_type || params.spec().codec.is_flexfec() {
++                continue;
++            }
++            let clock_rate = params.spec().rtp_clock_rate();
++
++            let Some(stream) = self.streams.stream_rx(&ssrc) else {
++                continue;
++            };
++            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
++            let seq_no = stream.extend_seq(&header, false, max_seq_lookup);
++            if !stream.is_new_rebuilt(seq_no) {
++                // The packet arrived after all, or was rebuilt before.
++                continue;
++            }
++
++            let payload = &packet[header.header_len..];
++            let payload = if header.has_padding {
++                match RtpHeader::unpad_payload(payload) {
++                    Some(p) => p,
++                    None => continue,
++                }
++            } else {
++                payload
++            };
++
++            stream.mark_fec_recovered(seq_no);
++            let time = stream.recovered_time(header.timestamp, clock_rate);
++            let rid = stream.rid();
++            let packet = stream.make_rtp_packet(now, header, Arc::from(payload), seq_no, time);
++
++            if self.rtp_mode {
++                self.pending_packets.push_back(packet);
++            } else if let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) {
++                media.depayload(
++                    rid,
++                    packet,
++                    self.reordering_size_audio,
++                    self.reordering_size_video,
++                    &self.codec_config,
++                );
++            }
++        }
+     }
+ 
+     /// Identifies candidates for padding receipt before the main SSRC is discovered.
+@@ -985,12 +1189,16 @@ impl Session {
+             }
+ 
+             if fb.is_for_rx() {
+-                let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
+-                    continue;
+-                };
+-                stream.handle_rtcp(now, fb);
++                if let Some(stream) = self.streams.stream_rx(&fb.ssrc()) {
++                    stream.handle_rtcp(now, fb);
++                } else if let RtcpFb::SenderInfo(info) = &fb {
++                    // A sender report on a repair stream, reported on by the stream it protects.
++                    if let Some(stream) = self.streams.stream_rx_by_repair(&info.ssrc) {
++                        stream.repair_sender_info(now, *info);
++                    }
++                }
+             } else {
+-                let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
++                let Some(stream) = self.streams.stream_tx_by_ssrc_or_fec(&fb.ssrc()) else {
+                     continue;
+                 };
+                 stream.handle_rtcp(now, fb);
+@@ -1055,14 +1263,14 @@ impl Session {
+             return Some(Event::AppSpecificFeedback(feedback));
+         }
+ 
+-        // This must be before pending_packet.take() since we need to emit the unpaused event
+-        // before the first packet causing the unpause.
++        // This must be before pending_packets.pop_front() since we need to emit the unpaused
++        // event before the first packet causing the unpause.
+         if let Some(paused) = self.streams.poll_stream_paused() {
+             return Some(Event::StreamPaused(paused));
+         }
+ 
+         if self.rtp_mode {
+-            if let Some(packet) = self.pending_packet.take() {
++            if let Some(packet) = self.pending_packets.pop_front() {
+                 return Some(Event::RtpPacket(packet));
+             }
+         }
+@@ -1253,7 +1461,8 @@ impl Session {
+         let twcc_enabled = exts.id_of(Extension::TransportSequenceNumber).is_some();
+         let twcc = twcc_enabled.then_some(&mut self.twcc);
+ 
+-        let receipt = stream.poll_packet(now, exts, twcc, params, buf)?;
++        let fec_pt = flexfec_pt(params, media);
++        let receipt = stream.poll_packet_with_fec(now, exts, twcc, params, fec_pt, buf)?;
+ 
+         let PacketReceipt {
+             header,
+@@ -1432,9 +1641,22 @@ impl Session {
+ 
+     pub fn remove_media(&mut self, mid: Mid) {
+         self.medias.retain(|media| media.mid() != mid);
++        self.forget_fec_for_mid(mid);
+         self.streams.remove_streams_by_mid(mid);
+     }
+ 
++    /// Drops what the FlexFEC decoder keeps for the streams received on `mid`.
++    fn forget_fec_for_mid(&mut self, mid: Mid) {
++        for stream in self.streams.streams_rx_by_mid(mid) {
++            self.fec_rx.forget(*stream.ssrc());
++        }
++    }
++
++    /// Drops what the FlexFEC decoder keeps for a stream that goes away.
++    pub(crate) fn forget_fec_stream(&mut self, ssrc: Ssrc) {
++        self.fec_rx.forget(*ssrc);
++    }
++
+     fn configure_pacer(&mut self) {
+         let Some(bwe) = self.bwe.as_mut() else {
+             return;
+@@ -1476,12 +1698,19 @@ impl Session {
+     fn do_payload(&mut self, now: Instant) -> Result<(), RtcError> {
+         let mtu = self.mtu();
+         for m in &mut self.medias {
++            // A repair packet is a little larger than the largest packet it protects, so
++            // protected media is packetized smaller to keep repair packets within the MTU.
++            let media_mtu = if flexfec_pt(&self.codec_config, m).is_some() {
++                mtu - MAX_REPAIR_OVERHEAD
++            } else {
++                mtu
++            };
+             m.do_payload(
+                 now,
+                 &mut self.streams,
+                 &self.codec_config,
+                 self.vp9_packetizer_mode,
+-                mtu,
++                media_mtu,
+                 self.codec_config.red_distances(),
+             )?;
+         }
+@@ -1514,8 +1743,9 @@ impl Session {
+             self.streams.reset_buffers_tx(mid);
+         }
+ 
+-        let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+         if old_dir.is_receiving() && !direction.is_receiving() {
++            self.forget_fec_for_mid(mid);
++            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+             self.streams.reset_buffers_rx(mid, max_seq_lookup);
+         }
+ 
+@@ -1560,6 +1790,18 @@ pub struct PacketReceipt {
+     pub payload_size: usize,
+ }
+ 
++/// The FlexFEC payload type agreed for a video media: the one among its negotiated payload
++/// types, or for Direct API media, which negotiate nothing, the one configured.
++fn flexfec_pt(c: &CodecConfig, media: &Media) -> Option<Pt> {
++    if !media.kind().is_video() {
++        return None;
++    }
++    let remote = media.remote_pts();
++    c.iter()
++        .find(|p| p.spec().codec.is_flexfec() && (remote.is_empty() || remote.contains(&p.pt())))
++        .map(|p| p.pt())
++}
++
+ /// Find the PayloadParams for the given Pt, either when the Pt is the main Pt for the Codec or
+ /// when it's the RTX Pt.
+ fn main_payload_params(c: &CodecConfig, pt: Pt) -> Option<&PayloadParams> {
+diff --git a/src/streams/mod.rs b/src/streams/mod.rs
+index 38729c5a..4f7d56aa 100644
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -345,7 +345,7 @@ impl Streams {
+     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
+         self.streams_tx
+             .values()
+-            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()))
++            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()).chain(s.fec_ssrc()))
+             .collect()
+     }
+ 
+@@ -363,6 +363,23 @@ impl Streams {
+         self.streams_tx.get_mut(ssrc)
+     }
+ 
++    /// The receive stream that reports on the FlexFEC repair stream with SSRC `ssrc`.
++    pub(crate) fn stream_rx_by_repair(&mut self, ssrc: &Ssrc) -> Option<&mut StreamRx> {
++        self.streams_rx
++            .values_mut()
++            .find(|s| s.repair_ssrc() == Some(*ssrc))
++    }
++
++    /// A send stream by its SSRC, or by the SSRC of its FlexFEC repair stream.
++    pub(crate) fn stream_tx_by_ssrc_or_fec(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
++        if self.streams_tx.contains_key(ssrc) {
++            return self.streams_tx.get_mut(ssrc);
++        }
++        self.streams_tx
++            .values_mut()
++            .find(|s| s.fec_ssrc() == Some(*ssrc))
++    }
++
+     /// Lookup the "main" SSRC and mid for a given SSRC(main or RTX).
+     pub(crate) fn mid_ssrc_rx_by_ssrc_or_rtx(
+         &mut self,
+@@ -562,6 +579,15 @@ impl Streams {
+             .collect()
+     }
+ 
++    /// The send streams of a mid that have a FlexFEC repair stream: (stream SSRC, repair SSRC).
++    pub(crate) fn fec_ssrcs_tx(&self, mid: Mid) -> Vec<(Ssrc, Ssrc)> {
++        self.streams_tx
++            .values()
++            .filter(|s| s.mid() == mid)
++            .filter_map(|s| Some((s.ssrc(), s.fec_ssrc()?)))
++            .collect()
++    }
++
+     pub(crate) fn new_ssrc(&self) -> Ssrc {
+         loop {
+             // This new guarantees we never get SSRC 0 (reserved for BWE probes)
+@@ -584,6 +610,12 @@ impl Streams {
+                 continue;
+             }
+ 
++            // And the FlexFEC repair streams.
++            let has_fec_tx = self.streams_tx.values().any(|s| s.fec_ssrc() == Some(ssrc));
++            if has_fec_tx {
++                continue;
++            }
++
+             // Not used
+             break ssrc;
+         }
+diff --git a/src/streams/receive.rs b/src/streams/receive.rs
+index 3324412e..4ee98ba7 100644
+--- a/src/streams/receive.rs
++++ b/src/streams/receive.rs
+@@ -85,6 +85,9 @@ pub struct StreamRx {
+     /// sequence number. Bounded by `RED_RECENT_PACKETS`.
+     red_recent: VecDeque<(SeqNo, u64)>,
+ 
++    /// The FlexFEC repair stream heard for this stream, reported on along with it.
++    repair: Option<RepairRx>,
++
+     /// Last observed media time in an RTP packet.
+     last_time: Option<MediaTime>,
+ 
+@@ -132,6 +135,16 @@ pub(crate) struct LastSenderInfo {
+     emitted: bool,
+ }
+ 
++/// What a [`StreamRx`] knows of the FlexFEC repair stream it reports on.
++#[derive(Debug)]
++struct RepairRx {
++    ssrc: Ssrc,
++    register: ReceiverRegister,
++    /// The middle 32 bits of the NTP time of the repair stream's last sender report, and
++    /// when it arrived.
++    last_sr: Option<(u32, Instant)>,
++}
++
+ /// Holder of stats.
+ #[derive(Debug, Default)]
+ pub(crate) struct StreamRxStats {
+@@ -176,6 +189,7 @@ impl StreamRx {
+             register: None,
+             register_rtx: None,
+             red_recent: VecDeque::new(),
++            repair: None,
+             last_time: None,
+             pending_request_keyframe: None,
+             pending_request_remb: None,
+@@ -508,6 +522,65 @@ impl StreamRx {
+         self.remember_recent(seq_no, time);
+     }
+ 
++    /// Whether a packet rebuilt from FlexFEC repair packets is one the stream has not had.
++    /// Besides what [`Self::is_new_packet`] accepts, that includes a lost first packet.
++    pub(crate) fn is_new_rebuilt(&self, seq_no: SeqNo) -> bool {
++        self.is_new_packet(false, seq_no)
++            || self
++                .register
++                .as_ref()
++                .is_some_and(|r| r.precedes_first(seq_no))
++    }
++
++    /// Record that `seq_no` was rebuilt from FlexFEC repair packets. It was never on the
++    /// wire, so it is not counted as received, but it must not be NACKed either.
++    pub(crate) fn mark_fec_recovered(&mut self, seq_no: SeqNo) {
++        if let Some(register) = &mut self.register {
++            register.mark_recovered(seq_no);
++        }
++    }
++
++    /// Record the arrival of a packet of the repair stream this stream reports on.
++    pub(crate) fn repair_received(
++        &mut self,
++        now: Instant,
++        ssrc: Ssrc,
++        seq_no: SeqNo,
++        timestamp: u32,
++        clock_rate: Frequency,
++    ) {
++        let repair = match &mut self.repair {
++            Some(r) if r.ssrc == ssrc => r,
++            _ => self.repair.insert(RepairRx {
++                ssrc,
++                register: ReceiverRegister::new(None),
++                last_sr: None,
++            }),
++        };
++        repair
++            .register
++            .update(seq_no, now, timestamp, clock_rate.get(), false);
++    }
++
++    /// The SSRC of the repair stream this stream reports on, if any.
++    pub(crate) fn repair_ssrc(&self) -> Option<Ssrc> {
++        self.repair.as_ref().map(|r| r.ssrc)
++    }
++
++    /// Record a sender report of the repair stream this stream reports on.
++    pub(crate) fn repair_sender_info(&mut self, now: Instant, info: SenderInfo) {
++        if let Some(repair) = self.repair.as_mut().filter(|r| r.ssrc == info.ssrc) {
++            let ntp = (info.ntp_time.as_ntp_64() >> 16) as u32;
++            repair.last_sr = Some((ntp, now));
++        }
++    }
++
++    /// The media time of a rebuilt packet, extended like that of the packets received.
++    pub(crate) fn recovered_time(&self, timestamp: u32, clock_rate: Frequency) -> MediaTime {
++        let previous_time = self.last_time.map(|t| t.numer());
++        MediaTime::new(extend_u32(previous_time, timestamp), clock_rate)
++    }
++
+     pub(crate) fn update_register(
+         &mut self,
+         now: Instant,
+@@ -728,8 +801,8 @@ impl StreamRx {
+         let mut rr = self.create_receiver_report(now);
+         rr.sender_ssrc = sender_ssrc;
+ 
+-        if !rr.reports.is_empty() {
+-            let report = &rr.reports[rr.reports.len() - 1];
++        // The stream's own block: a repair stream it reports on has a block of its own.
++        if let Some(report) = rr.reports.iter().find(|r| r.ssrc == self.ssrc) {
+             self.stats.update_loss(report.fraction_lost);
+             self.stats.jitter = report.jitter;
+         }
+@@ -780,9 +853,24 @@ impl StreamRx {
+             0
+         };
+ 
++        let mut reports: ReportList<_> = report.into();
++
++        // The repair stream is a stream received like any other (RFC 3550 §6.4.2).
++        if let Some(repair) = &mut self.repair {
++            if let Some(mut report) = repair.register.reception_report() {
++                report.ssrc = repair.ssrc;
++                if let Some((ntp, received_at)) = repair.last_sr {
++                    let delay = now - received_at;
++                    report.last_sr_time = ntp;
++                    report.last_sr_delay = ((delay.as_micros() * 65_536) / 1_000_000) as u32;
++                }
++                reports.push(report);
++            }
++        }
++
+         ReceiverReport {
+             sender_ssrc: 0.into(), // set one level up
+-            reports: report.into(),
++            reports,
+         }
+     }
+ 
+@@ -941,6 +1029,7 @@ impl StreamRx {
+         // Reset all SSRC-specific state
+         self.register = None;
+         self.red_recent.clear();
++        self.repair = None;
+         self.last_time = None;
+         self.last_clock_rate = None;
+         self.sender_info = None;
+diff --git a/src/streams/register.rs b/src/streams/register.rs
+index 035412c3..7bf3e6bd 100644
+--- a/src/streams/register.rs
++++ b/src/streams/register.rs
+@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
+ 
+ use crate::rtp_::{Nack, ReceptionReport, SeqNo};
+ 
+-use super::register_nack::NackRegister;
++use super::register_nack::{MAX_MISORDER, NackRegister};
+ 
+ #[derive(Debug)]
+ pub struct ReceiverRegister {
+@@ -85,9 +85,24 @@ impl ReceiverRegister {
+     /// (RFC 2198 RED) rather than arriving on the wire. It will no longer be NACKed or accepted
+     /// as new, while `count` (and thus the reception report loss) still reflects wire loss.
+     pub fn mark_recovered(&mut self, seq: SeqNo) {
++        if self.precedes_first(seq) {
++            // The stream started earlier than its first arrival showed. The loss counts.
++            self.first = Some(seq);
++            return;
++        }
+         self.nack.update(seq);
+     }
+ 
++    /// Whether `seq` comes before the first packet that arrived, close enough to the newest
++    /// to be part of the stream rather than a stale leftover. Such a packet was never seen,
++    /// but the window that tells new packets from old ones starts after it.
++    pub fn precedes_first(&self, seq: SeqNo) -> bool {
++        let (Some(first), Some(max)) = (self.first, self.max_seq()) else {
++            return false;
++        };
++        seq < first && *max - *seq <= MAX_MISORDER
++    }
++
+     pub fn update(
+         &mut self,
+         seq: SeqNo,
+diff --git a/src/streams/register_nack.rs b/src/streams/register_nack.rs
+index 5c2e5705..e074e5fc 100644
+--- a/src/streams/register_nack.rs
++++ b/src/streams/register_nack.rs
+@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
+ use crate::rtp_::{Nack, NackEntry, ReportList, SeqNo};
+ 
+ /// Number of out of order packets we keep track of for reports
+-const MAX_MISORDER: u64 = 100;
++pub(super) const MAX_MISORDER: u64 = 100;
+ 
+ /// The max number of NACKs we perform for a single packet
+ const MAX_NACKS: u8 = 5;
+diff --git a/src/streams/send.rs b/src/streams/send.rs
+index 289e402d..f389d62d 100644
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -17,10 +17,10 @@ use crate::pacer::QueueState;
+ use crate::packet::Vp8Patch;
+ use crate::rtp_::MidRid;
+ use crate::rtp_::{Bitrate, Descriptions, Extension, ExtensionMap, ExtensionValues, Frequency};
++use crate::rtp_::{FecEncoder, SRTP_BLOCK_SIZE, SeqNo};
+ use crate::rtp_::{MAX_BLANK_PADDING_PAYLOAD_SIZE, Sdes, SdesType};
+ use crate::rtp_::{MediaTime, Mid, NackEntry, ReportList, Rtcp, RtpHeader};
+ use crate::rtp_::{Pt, Rid, RtcpFb, SenderInfo, SenderReport, Ssrc};
+-use crate::rtp_::{SRTP_BLOCK_SIZE, SeqNo};
+ use crate::session::PacketReceipt;
+ use crate::stats::StatsSnapshot;
+ use crate::util::value_history::ValueHistory;
+@@ -180,6 +180,55 @@ pub struct StreamTx {
+ 
+     /// MTU warn threshold; used to cap spurious-padding RTX cache lookups.
+     mtu_warn: usize,
++
++    /// The FlexFEC repair stream, when this stream has a repair SSRC.
++    fec: Option<FecTx>,
++}
++
++/// The FlexFEC repair stream protecting a [`StreamTx`].
++#[derive(Debug)]
++struct FecTx {
++    /// SSRC the repair packets are sent on.
++    ssrc: Ssrc,
++    /// Sequence number of the next repair packet.
++    seq_no: SeqNo,
++    /// Turns the packets this stream sends into repair packets.
++    encoder: FecEncoder,
++    /// Repair payloads waiting to go out, with the time they were made.
++    queue: VecDeque<(Instant, Vec<u8>)>,
++    /// When the first repair packet was sent; the repair timestamps count from there.
++    rtp_start: Option<Instant>,
++    /// Whether the receiver has reported on the repair SSRC, so it has bound it.
++    remote_acked: bool,
++    /// Repair packets and payload octets sent, for the sender reports.
++    packets: u64,
++    octets: u64,
++}
++
++impl FecTx {
++    fn new(ssrc: Ssrc) -> Self {
++        FecTx {
++            ssrc,
++            seq_no: SeqNo::default(),
++            encoder: FecEncoder::default(),
++            queue: VecDeque::new(),
++            rtp_start: None,
++            remote_acked: false,
++            packets: 0,
++            octets: 0,
++        }
++    }
++
++    /// The repair stream's RTP time at `now`, counted from its first packet.
++    fn rtp_time(&self, now: Instant) -> Option<u32> {
++        let elapsed = now.saturating_duration_since(self.rtp_start?);
++        Some((elapsed.as_micros() * 90 / 1000) as u32)
++    }
++
++    fn reset_buffers(&mut self) {
++        self.encoder.clear();
++        self.queue.clear();
++    }
+ }
+ 
+ /// RTP packet data to enqueue on a direct RTP send stream.
+@@ -391,6 +440,7 @@ impl StreamTx {
+             remote_acked_ssrc: false,
+             remote_acked_rtx_ssrc: false,
+             mtu_warn,
++            fec: None,
+         }
+     }
+ 
+@@ -422,6 +472,23 @@ impl StreamTx {
+         self.rtx
+     }
+ 
++    /// The SSRC of this stream's FlexFEC repair stream, if it has one.
++    pub fn fec_ssrc(&self) -> Option<Ssrc> {
++        self.fec.as_ref().map(|f| f.ssrc)
++    }
++
++    /// Give this stream a FlexFEC repair stream on the SSRC `ssrc`, or remove it with `None`.
++    ///
++    /// Repair packets go out only while the stream's media has a FlexFEC payload type: one
++    /// agreed in SDP, or for the Direct API one enabled in the codec config with
++    /// [`CodecConfig::enable_flexfec`]. Changing the SSRC starts the repair stream over.
++    pub fn set_fec_ssrc(&mut self, ssrc: Option<Ssrc>) {
++        if self.fec_ssrc() == ssrc {
++            return;
++        }
++        self.fec = ssrc.map(FecTx::new);
++    }
++
+     /// Mid for this stream.
+     ///
+     /// In SDP this corresponds to m-line and "Media".
+@@ -560,6 +627,8 @@ impl StreamTx {
+         (self.ssrc.is_probe() || self.rtx.is_some()) && self.pt_for_padding.is_some()
+     }
+ 
++    /// Produces the next packet this stream sends, without FlexFEC repair packets.
++    #[cfg(test)]
+     pub(crate) fn poll_packet(
+         &mut self,
+         now: Instant,
+@@ -567,6 +636,23 @@ impl StreamTx {
+         twcc: Option<&mut u64>,
+         params: &[PayloadParams],
+         buf: &mut Vec<u8>,
++    ) -> Option<PacketReceipt> {
++        self.poll_packet_with_fec(now, exts, twcc, params, None, buf)
++    }
++
++    /// Produces the next packet this stream sends.
++    ///
++    /// `fec_pt` is the FlexFEC payload type agreed for the stream's media, if any. Repair
++    /// packets are made from the regular packets only once those are final, since a repair
++    /// packet covers the header extensions too (RFC 8627 §6.2).
++    pub(crate) fn poll_packet_with_fec(
++        &mut self,
++        now: Instant,
++        exts: &ExtensionMap,
++        twcc: Option<&mut u64>,
++        params: &[PayloadParams],
++        fec_pt: Option<Pt>,
++        buf: &mut Vec<u8>,
+     ) -> Option<PacketReceipt> {
+         let mid = self.midrid.mid();
+         let rid = self.midrid.rid();
+@@ -574,6 +660,13 @@ impl StreamTx {
+         if is_probe && twcc.is_none() {
+             return None;
+         }
++
++        // Repair packets go out before more media, the frames they protect are already sent.
++        if let Some(fec_pt) = fec_pt {
++            if self.fec.as_ref().is_some_and(|f| !f.queue.is_empty()) {
++                return self.poll_packet_fec(now, exts, twcc, fec_pt, buf);
++            }
++        }
+         let ssrc_rtx = self.rtx;
+         let remote_acked_ssrc = self.remote_acked_ssrc;
+         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
+@@ -588,6 +681,7 @@ impl StreamTx {
+         };
+ 
+         let pop_send_queue = next.kind == NextPacketKind::Regular;
++        let is_regular = pop_send_queue;
+ 
+         // Need the header for the receipt and modifications
+         // TODO: Can we remove this?
+@@ -817,6 +911,15 @@ impl StreamTx {
+             }
+         }
+ 
++        // The packet in buf is now exactly what goes on the wire, extensions and all.
++        if is_regular && fec_pt.is_some() {
++            if let Some(fec) = &mut self.fec {
++                let mut repairs = vec![];
++                fec.encoder.push(seq_no, buf, &mut repairs);
++                fec.queue.extend(repairs.into_iter().map(|r| (now, r)));
++            }
++        }
++
+         Some(PacketReceipt {
+             header,
+             seq_no,
+@@ -825,6 +928,100 @@ impl StreamTx {
+         })
+     }
+ 
++    /// Sends the oldest queued repair packet: its own SSRC and sequence numbers, the
++    /// protected SSRC in its CSRC list, and the header extensions any packet carries.
++    fn poll_packet_fec(
++        &mut self,
++        now: Instant,
++        exts: &ExtensionMap,
++        twcc: Option<&mut u64>,
++        fec_pt: Pt,
++        buf: &mut Vec<u8>,
++    ) -> Option<PacketReceipt> {
++        let mid = self.midrid.mid();
++        let rid = self.midrid.rid();
++        let protected = self.ssrc;
++
++        let fec = self.fec.as_mut()?;
++        let (_, payload) = fec.queue.pop_front()?;
++        let seq_no = fec.seq_no.inc();
++
++        // The timestamp is the repair packet's transmission time (RFC 8627 §4.2.1).
++        fec.rtp_start.get_or_insert(now);
++        let timestamp = fec.rtp_time(now).unwrap_or(0);
++        fec.packets += 1;
++        fec.octets += payload.len() as u64;
++
++        let mut header = RtpHeader {
++            payload_type: fec_pt,
++            sequence_number: *seq_no as u16,
++            timestamp,
++            ssrc: fec.ssrc,
++            csrc_count: 1,
++            ..Default::default()
++        };
++        header.csrc[0] = *protected;
++
++        // Lets a receiver without SDP SSRCs tie the repair stream to the source (RFC 8627 §7.2),
++        // until it reports on the repair SSRC, which shows it has.
++        if !fec.remote_acked {
++            header.ext_vals.mid = Some(mid);
++            header.ext_vals.rid_repair = rid;
++        }
++        if exts.id_of(Extension::AbsoluteSendTime).is_some() {
++            header.ext_vals.abs_send_time = Some(now);
++        }
++        if let Some(twcc) = twcc {
++            header.ext_vals.transport_cc = Some(*twcc as u16);
++            *twcc += 1;
++        }
++
++        buf.resize(DATAGRAM_MAX_PACKET_SIZE, 0);
++        let header_len = header.write_to(buf, exts);
++        header.header_len = header_len;
++
++        let end = header_len + payload.len();
++        if buf.len() < end {
++            buf.resize(end, 0);
++        }
++        buf[header_len..end].copy_from_slice(&payload);
++        buf.truncate(end);
++
++        self.last_used = now;
++
++        Some(PacketReceipt {
++            header,
++            seq_no,
++            is_padding: false,
++            payload_size: payload.len(),
++        })
++    }
++
++    fn queue_state_fec(&self, now: Instant) -> Option<QueueSnapshot> {
++        let fec = self.fec.as_ref()?;
++        if fec.queue.is_empty() {
++            return None;
++        }
++
++        let mut snapshot =
++            fec.queue
++                .iter()
++                .fold(QueueSnapshot::default(), |mut snapshot, (queued_at, r)| {
++                    snapshot.total_queue_time_origin += now.duration_since(*queued_at);
++                    snapshot.byte_size += r.len();
++                    snapshot.packet_count += 1;
++                    snapshot.first_unsent = snapshot
++                        .first_unsent
++                        .map(|i| i.min(*queued_at))
++                        .or(Some(*queued_at));
++                    snapshot
++                });
++        snapshot.created_at = now;
++        snapshot.update_priority(QueuePriority::Media);
++
++        Some(snapshot)
++    }
++
+     fn rtx_ratio_downsampled(&mut self, now: Instant) -> f32 {
+         assert!(
+             self.stats.bytes_transmitted.is_some(),
+@@ -1022,6 +1219,14 @@ impl StreamTx {
+         use RtcpFb::*;
+         match fb {
+             ReceptionReport(r) => {
++                if let Some(fec) = &mut self.fec {
++                    if fec.ssrc == r.ssrc {
++                        // About the repair stream, not the media.
++                        fec.remote_acked = true;
++                        return;
++                    }
++                }
++
+                 if let Some(rtx_ssrc) = self.rtx {
+                     if rtx_ssrc == r.ssrc {
+                         // Receiver has bound MidRid to RTX SSRC
+@@ -1103,6 +1308,23 @@ impl StreamTx {
+         trace!("Created feedback SR: {:?}", sr);
+         feedback.push_back(Rtcp::SenderReport(sr));
+ 
++        // The repair stream is a sender too (RFC 3550 §6.4.1), once it has sent anything.
++        if let Some(fec) = &self.fec {
++            if let Some(rtp_time) = fec.rtp_time(now) {
++                let sr = SenderReport {
++                    sender_info: SenderInfo {
++                        ssrc: fec.ssrc,
++                        ntp_time: now.to_system_time(),
++                        rtp_time: MediaTime::from_90khz(rtp_time as u64),
++                        sender_packet_count: fec.packets as u32,
++                        sender_octet_count: fec.octets as u32,
++                    },
++                    reports: ReportList::new(),
++                };
++                feedback.push_back(Rtcp::SenderReport(sr));
++            }
++        }
++
+         if let Some(ds) = self.create_sdes() {
+             feedback.push_back(Rtcp::SourceDescription(ds));
+         }
+@@ -1132,6 +1354,16 @@ impl StreamTx {
+         };
+         d.reports.push(s);
+ 
++        // The repair stream shares the CNAME of the stream it protects (RFC 8627 §4.2.1).
++        if let Some(fec) = self.fec.as_ref().filter(|f| f.rtp_start.is_some()) {
++            let mut s = Sdes {
++                ssrc: fec.ssrc,
++                values: ReportList::new(),
++            };
++            s.values.push((SdesType::CNAME, cname.to_string()));
++            d.reports.push(s);
++        }
++
+         Some(d)
+     }
+ 
+@@ -1205,6 +1437,10 @@ impl StreamTx {
+             snapshot.merge(&snapshot_padding);
+         }
+ 
++        if let Some(snapshot_fec) = self.queue_state_fec(now) {
++            snapshot.merge(&snapshot_fec);
++        }
++
+         self.queue_info = Some(snapshot);
+ 
+         QueueState {
+@@ -1339,6 +1575,9 @@ impl StreamTx {
+         self.rtx_cache.clear();
+         self.resends.clear();
+         self.padding = 0;
++        if let Some(fec) = &mut self.fec {
++            fec.reset_buffers();
++        }
+     }
+ 
+     /// Reset this stream to use a new SSRC and optionally a new RTX SSRC.

@@ -1,0 +1,3 @@
+https://github.com/rhaiscript/rhai
+
+0dc3795f6dc41fb35de9f9aafc51a316fcafe5ee

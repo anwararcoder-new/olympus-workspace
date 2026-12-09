@@ -1,0 +1,1 @@
+Let main-memory databases keep a full-text index, binaries and values

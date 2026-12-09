@@ -1,0 +1,4329 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 2713e7fc056a362149eea31716b50eb0e3558be5..3d5f3d440a6d34d0b7258dc61a01c569ac9a3bd5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -35,6 +35,7 @@ Enhancements
+ * Rhai Grain now compiles scripts with many constants, such as large object map literals, in linear instead of quadratic time, by indexing the constant pool by hash (thanks [`@luispedro`](https://github.com/luispedro) [`#1196`](https://github.com/rhaiscript/rhai/issues/1196)).
+ * Rhai Grain `Program::iter_functions` now exposes metadata for compiled functions, similar to `AST::iter_functions` ([`#1212`](https://github.com/rhaiscript/rhai/pull/1212)).
+ * Rhai Grain `Program::has_functions` checks whether a program contains compiled functions ([`#1212`](https://github.com/rhaiscript/rhai/pull/1212)).
++* Rhai Grain artifacts now carry the modules a program embeds from `Engine::compile_into_self_contained`, so a program read back with `Program::read` imports them without a module resolver. `Program::write` refuses an embedded module holding something with no meaning in another process, such as a native Rust function or a value a closure shares, instead of silently leaving it out or copying it. A module imported in several places is written once, and `Program::write_stripped` takes the positions of the modules' functions out too: its `Sidecar` resolves fault-trace frames inside them, and its debug ID covers them.
+ 
+ 
+ Version 1.27.0
+diff --git a/src/eval/eval_context.rs b/src/eval/eval_context.rs
+index 30c1ca2d0f12c839c188a86c371eecb87949e3d2..3081fd17781388435fb4b8db29b3f060764b3721 100644
+--- a/src/eval/eval_context.rs
++++ b/src/eval/eval_context.rs
+@@ -529,7 +529,36 @@ pub(crate) fn _call_fn_raw(
+ ) -> RhaiResult {
+     defer! { let orig_level = global.level; global.level += 1 }
+ 
+-    let fn_name = fn_name.as_ref();
++    dispatch_fn_raw(
++        engine,
++        global,
++        caches,
++        scope,
++        fn_name.as_ref(),
++        args,
++        native_only,
++        is_ref_mut,
++        is_method_call,
++        pos,
++    )
++}
++
++/// [`_call_fn_raw`] without the call level it adds for being called from
++/// outside: a call made from compiled script code, which Rhai counts as it
++/// counts any call in an expression (a script function adds its own level, a
++/// native none).
++pub(crate) fn dispatch_fn_raw(
++    engine: &Engine,
++    global: &mut GlobalRuntimeState,
++    caches: &mut Caches,
++    scope: &mut Scope,
++    fn_name: &str,
++    args: &mut [&mut Dynamic],
++    native_only: bool,
++    is_ref_mut: bool,
++    is_method_call: bool,
++    pos: Position,
++) -> RhaiResult {
+     let op_token = Token::lookup_symbol_from_syntax(fn_name);
+     let op_token = op_token.as_ref();
+     let args_len = args.len();
+diff --git a/src/eval/mod.rs b/src/eval/mod.rs
+index c6298eefa7368b0eb8a5bd9e3725bb89eeb46dfa..f0c37549f5d8f098c5094d93760b4ae744aa9ff2 100644
+--- a/src/eval/mod.rs
++++ b/src/eval/mod.rs
+@@ -35,7 +35,7 @@ pub use debugger::{
+     OnDebuggingInit,
+ };
+ #[cfg(feature = "grain")]
+-pub(crate) use eval_context::_call_fn_raw;
++pub(crate) use eval_context::dispatch_fn_raw;
+ pub use eval_context::EvalContext;
+ #[cfg(not(feature = "no_ast"))]
+ pub use eval_context::EvalContextFrameGuard;
+diff --git a/src/func/script.rs b/src/func/script.rs
+index 096ef4a99045cdb5145cff8c47c934255457635d..d99e1078d8bfc7cc7c62eab0bed240e2b86ef789 100644
+--- a/src/func/script.rs
++++ b/src/func/script.rs
+@@ -342,13 +342,25 @@ impl Engine {
+             .as_ref()
+             .map_or(0, |dbg| dbg.call_stack().len());
+ 
++        // A Grain body is a call the VM pushes a frame for and reports leaving,
++        // as it does for a call between its own functions: doing it here too
++        // would show the debugger, and `back_trace`, every such call twice.
++        #[cfg(feature = "debugging")]
++        let vm_reports_call = {
++            #[cfg(feature = "grain")]
++            let compiled = matches!(fn_def.body, ScriptFuncPayload::GrainVM { .. });
++            #[cfg(not(feature = "grain"))]
++            let compiled = false;
++            compiled
++        };
++
+         // Put collect function call arguments.
+         // Actually consume the arguments instead of cloning them.
+         let arg_values = args.iter_mut().map(|v| v.take()).collect::<FnArgsVec<_>>();
+ 
+         // Push a new call stack frame
+         #[cfg(feature = "debugging")]
+-        if self.is_debugger_registered() {
++        if self.is_debugger_registered() && !vm_reports_call {
+             let fn_name = fn_def.name.clone();
+             let args = arg_values
+                 .iter()
+@@ -454,11 +466,28 @@ impl Engine {
+                 // The Grain VM needs a whole `GlobalRuntimeState` and not a reference.
+                 // So if `global_mut` is `Some`, then it needs to be cloned.
+                 let global = global_ref.take_with_level_up();
+-                let level = global.level;
++                // The VM counts the call itself: undo the level already added for it.
++                let level = global.level.saturating_sub(1);
+ 
+                 let mut vm = crate::grain::Vm::with_global_state(self, global);
+ 
+-                // The value in the `this` pointer is cloned
++                // A failing frame is named as above: after the library the
++                // function was found in, when that has an id.
++                #[cfg(not(feature = "no_module"))]
++                let library = _env
++                    .and_then(|env| env.lib.last())
++                    .and_then(|lib| lib.id_raw());
++                #[cfg(feature = "no_module")]
++                let library = None;
++
++                // The value in the `this` pointer is cloned. A clone is always
++                // writable, so it is told whether the original was: a constant
++                // bound to `this` is one inside the function as well.
++                let this_value = this_ptr.as_deref_mut().map(|this| {
++                    let mut value = this.clone();
++                    value.set_access_mode(this.access_mode());
++                    value
++                });
+                 let (result, new_this_ptr) = vm.call_function_with_this(
+                     program,
+                     fn_def.name.as_str(),
+@@ -469,18 +498,31 @@ impl Engine {
+                     scope,
+                     rewind_scope,
+                     pos,
+-                    this_ptr.as_deref_mut().cloned(),
++                    this_value,
++                    library,
+                 );
+ 
+-                // Write back new value for the `this` pointer
++                // Write back new value for the `this` pointer, which stays as
++                // writable as it was: a constant is still one afterwards.
+                 if let Some(this_ptr) = this_ptr.as_deref_mut() {
+                     if let Some(new_this_ptr) = new_this_ptr {
++                        let mode = this_ptr.access_mode();
+                         *this_ptr = new_this_ptr;
++                        this_ptr.set_access_mode(mode);
+                     }
+                 }
+ 
+                 let global = vm.into_global_state();
+ 
++                // Rhai counts every `import` a function runs against the whole run, and
++                // `max_modules` with it, so the caller carries on from the callee's count.
++                // (Operations are carried over below, but charged as the VM charges any
++                // compiled code: per loop pass and call, which is fewer than the walker's.)
++                #[cfg(not(feature = "no_module"))]
++                if let GlobalRef::Mut(g) = &mut global_ref {
++                    g.num_modules_loaded = global.num_modules_loaded;
++                }
++
+                 // Update number of operations, into both potential sources
+                 #[cfg(atomic_ops_count)]
+                 global_ref.as_ref().num_operations.store(
+@@ -509,7 +551,7 @@ impl Engine {
+         let global = global_ref.as_mut_level_up();
+ 
+         #[cfg(feature = "debugging")]
+-        if self.is_debugger_registered() {
++        if self.is_debugger_registered() && !vm_reports_call {
+             let trigger = match global.debugger_mut().status {
+                 crate::eval::DebuggerStatus::FunctionExit(n) => n >= global.level,
+                 crate::eval::DebuggerStatus::Next(.., true) => true,
+diff --git a/src/grain/bytecode/code.rs b/src/grain/bytecode/code.rs
+index 597e26a4d671717a3d9f8a632f6a82ea0f00c5dd..fc3975b16126b02a77bc8388ace5e253020850a5 100644
+--- a/src/grain/bytecode/code.rs
++++ b/src/grain/bytecode/code.rs
+@@ -191,6 +191,11 @@ pub mod tag {
+     pub const EXPORT_NAMED: u8 = 0x4e;
+     /// [`Op::Import`](super::Op::Import).
+     pub const IMPORT: u8 = 0x4f;
++    /// [`Op::Import`](super::Op::Import) of a path whose module limit an
++    /// [`Op::CheckModules`](super::Op::CheckModules) checked beforehand.
++    pub const IMPORT_CHECKED: u8 = 0x50;
++    /// [`Op::CheckModules`](super::Op::CheckModules).
++    pub const CHECK_MODULES: u8 = 0x51;
+ }
+ 
+ /// How wide each tag's instruction is, with 0 for the tags that are not one.
+@@ -271,6 +276,8 @@ static WIDTHS: [u8; 256] = {
+     widths[tag::EXPORT_LOCAL as usize] = 5;
+     widths[tag::EXPORT_NAMED as usize] = 5;
+     widths[tag::IMPORT as usize] = 3;
++    widths[tag::IMPORT_CHECKED as usize] = 3;
++    widths[tag::CHECK_MODULES as usize] = 1;
+ 
+     #[cfg(not(feature = "no_ast"))]
+     {
+@@ -716,10 +723,15 @@ pub fn assemble(ops: &[Op]) -> Result<(Vec<u8>, Vec<u32>), AssembleError> {
+                 );
+             }
+ 
+-            Op::Import { alias } => {
+-                code.push(tag::IMPORT);
++            Op::Import { alias, checked } => {
++                code.push(if *checked {
++                    tag::IMPORT_CHECKED
++                } else {
++                    tag::IMPORT
++                });
+                 code.extend_from_slice(&small(*alias as usize, "names")?.to_le_bytes());
+             }
++            Op::CheckModules => code.push(tag::CHECK_MODULES),
+ 
+             #[cfg(not(feature = "no_ast"))]
+             Op::EvalAst {
+@@ -838,6 +850,7 @@ fn encoded_width(op: &Op) -> usize {
+         },
+ 
+         Op::Import { .. } => 3,
++        Op::CheckModules => 1,
+ 
+         #[cfg(not(feature = "no_ast"))]
+         Op::EvalAst { .. } => 3,
+@@ -1090,7 +1103,13 @@ pub fn decode(code: &[u8], at: usize) -> Option<Op> {
+ 
+         tag::IMPORT => Op::Import {
+             alias: u32::from(small(1)?),
++            checked: false,
++        },
++        tag::IMPORT_CHECKED => Op::Import {
++            alias: u32::from(small(1)?),
++            checked: true,
+         },
++        tag::CHECK_MODULES => Op::CheckModules,
+ 
+         #[cfg(not(feature = "no_ast"))]
+         tag::EVAL_AST => Op::EvalAst {
+diff --git a/src/grain/bytecode/op.rs b/src/grain/bytecode/op.rs
+index 9fe8e311b38e78505405cfadb1b0c4f333b7e249..6dfc8479db00296566edfa07d572f8cee2f7a253 100644
+--- a/src/grain/bytecode/op.rs
++++ b/src/grain/bytecode/op.rs
+@@ -900,7 +900,15 @@ pub enum Op {
+     Import {
+         /// Index into the name pool for the module alias, or empty string.
+         alias: u32,
++        /// Whether an [`Op::CheckModules`] before the path checked the module
++        /// limit, which this then leaves alone.
++        checked: bool,
+     },
++
++    /// Fail with too many modules if the run has loaded as many as it may:
++    /// the check Rhai makes on an `import` before it evaluates the path, for
++    /// a path whose evaluation could import modules of its own.
++    CheckModules,
+ }
+ 
+ impl Op {
+@@ -993,7 +1001,9 @@ impl Op {
+                     program.name(*alias).unwrap()
+                 )
+             }
+-            Op::Import { alias } => format!("{self:?} : {}", program.name(*alias).unwrap()),
++            Op::Import { alias, .. } => {
++                format!("{self:?} : {}", program.name(*alias).unwrap())
++            }
+ 
+             _ => format!("{self:?}"),
+         }
+diff --git a/src/grain/bytecode/positions.rs b/src/grain/bytecode/positions.rs
+index 0e09cd0f4ac66d5844c4c72301430432028b4a99..e901299fb13967a01400b7924b32e3548888cc8a 100644
+--- a/src/grain/bytecode/positions.rs
++++ b/src/grain/bytecode/positions.rs
+@@ -61,6 +61,46 @@ impl Positions {
+         Self::Sparse(entries.into_boxed_slice())
+     }
+ 
++    /// The same table for instructions that have moved: each at the address
++    /// `to` gives it, and those it gives none left out.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn moved(&self, to: impl Fn(u32) -> Option<u32>) -> Self {
++        match self {
++            Self::Stripped => Self::Stripped,
++            Self::Sparse(entries) => {
++                let mut moved: Vec<_> = entries
++                    .iter()
++                    .filter_map(|&(at, pos)| Some((to(at)?, pos)))
++                    .collect();
++                moved.sort_by_key(|&(at, _)| at);
++                Self::sparse(moved)
++            }
++        }
++    }
++
++    /// The same table with `extra` added, each only where it has no position
++    /// yet.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn with(&self, extra: impl IntoIterator<Item = (u32, Position)>) -> Self {
++        let mut entries = match self {
++            Self::Stripped => Vec::new(),
++            Self::Sparse(entries) => entries.to_vec(),
++        };
++        for (at, pos) in extra {
++            if pos.is_none() {
++                continue;
++            }
++            if let Err(i) = entries.binary_search_by_key(&at, |&(at, _)| at) {
++                entries.insert(i, (at, pos));
++            }
++        }
++        Self::sparse(entries)
++    }
++
+     /// The position recorded for `pc`, or `Position::NONE`.
+     ///
+     /// Out of range reads as no position rather than panicking: this runs while
+@@ -89,11 +129,17 @@ impl Positions {
+     /// Instructions with no position are skipped, which is most of them.
+     #[must_use]
+     pub fn to_table(&self) -> Vec<u8> {
+-        let Self::Sparse(entries) = self else {
+-            return crate::grain::pos::encode(core::iter::empty());
++        crate::grain::pos::encode(self.sites())
++    }
++
++    /// Every instruction with a position, by address, as the table holds it.
++    pub(crate) fn sites(&self) -> impl Iterator<Item = (u32, Site)> + '_ {
++        let entries = match self {
++            Self::Stripped => &[][..],
++            Self::Sparse(entries) => &entries[..],
+         };
+ 
+-        crate::grain::pos::encode(entries.iter().filter_map(|&(pc, pos)| {
++        entries.iter().filter_map(|&(pc, pos)| {
+             let line = pos.line()?;
+             Some((
+                 pc,
+@@ -102,7 +148,7 @@ impl Positions {
+                     column: pos.position().unwrap_or(0) as u32,
+                 },
+             ))
+-        }))
++        })
+     }
+ 
+     /// Expand a compact table back to an entry per instruction it names.
+diff --git a/src/grain/bytecode/sites.rs b/src/grain/bytecode/sites.rs
+index 03dc859243ba3741e65df47a430c9b896be96359..f84cfd79240c2ffc9bd1b548c6834764cead0a53 100644
+--- a/src/grain/bytecode/sites.rs
++++ b/src/grain/bytecode/sites.rs
+@@ -24,8 +24,16 @@ use crate::grain::pos::{varint, Site};
+ /// Encode every chain's positions, in pool order.
+ #[must_use]
+ pub fn encode(chains: &[Chain]) -> Vec<u8> {
++    encode_all(chains)
++}
++
++/// Encode the positions of every chain `chains` yields, in that order: the
++/// chains of several programs, one after another, numbered on from each
++/// other's slots.
++#[must_use]
++pub(crate) fn encode_all<'c>(chains: impl IntoIterator<Item = &'c Chain>) -> Vec<u8> {
+     let sites: Vec<_> = chains
+-        .iter()
++        .into_iter()
+         .flat_map(Chain::positions)
+         .map(|pos| Site {
+             line: pos.line().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+diff --git a/src/grain/bytecode/verify.rs b/src/grain/bytecode/verify.rs
+index c1b617d97b5a3106168e4324b8dcb56d45750330..e7a21da46a1e69e2a39ed16d264457261c953c47 100644
+--- a/src/grain/bytecode/verify.rs
++++ b/src/grain/bytecode/verify.rs
+@@ -672,7 +672,7 @@ fn required_caps(op: &Op, pools: &Pools) -> Caps {
+         Op::CustomSyntax(..) => Caps::CUSTOM_SYNTAX,
+ 
+         Op::ExportLocal { .. } | Op::ExportNamed { .. } => Caps::EXPORT,
+-        Op::Import { .. } => Caps::IMPORT,
++        Op::Import { .. } | Op::CheckModules => Caps::IMPORT,
+         Op::LoadNamed(name) => {
+             #[cfg(not(feature = "no_module"))]
+             let is_qualified = pools
+@@ -834,6 +834,7 @@ fn effect(op: &Op, pools: &Pools) -> (usize, usize, usize) {
+ 
+         Op::ExportLocal { .. } | Op::ExportNamed { .. } => (0, 0, 0),
+         Op::Import { .. } => (1, 1, 0),
++        Op::CheckModules => (0, 0, 0),
+ 
+         // The iterable goes onto the iterator stack, not back onto this one.
+         Op::IterInit => (1, 1, 0),
+@@ -911,7 +912,7 @@ fn check_indices(at: usize, code: &[u8], pools: &Pools) -> Result<(), VerifyErro
+             bounded(index(1), "name", pools.names.len())?;
+             bounded(index(3), "name", pools.names.len())
+         }
+-        tag::IMPORT => bounded(index(1), "name", pools.names.len()),
++        tag::IMPORT | tag::IMPORT_CHECKED => bounded(index(1), "name", pools.names.len()),
+ 
+         #[cfg(not(feature = "no_ast"))]
+         tag::EVAL_AST | tag::EVAL_AST_KEEP => bounded(index(1), "fragment", pools.residuals),
+diff --git a/src/grain/compile/mod.rs b/src/grain/compile/mod.rs
+index d12776e884731b9952b86c97c5636ce27bf8209c..bf178ee210bdbf257b3c36386af64e38916f8573 100644
+--- a/src/grain/compile/mod.rs
++++ b/src/grain/compile/mod.rs
+@@ -170,7 +170,15 @@ impl Compiler {
+         #[cfg(feature = "no_custom_syntax")]
+         let custom_syntax = Vec::new();
+ 
+-        let caps = lowering.caps;
++        #[allow(unused_mut)]
++        let mut caps = lowering.caps;
++
++        // The modules a self-contained `AST` resolved at compile time travel
++        // with the program, and only a build with modules can rebuild them.
++        #[cfg(not(feature = "no_module"))]
++        if ast.resolver.as_ref().map_or(false, |r| !r.is_empty()) {
++            caps.insert(Caps::EMBEDDED_MODULES);
++        }
+ 
+         // Rhai's own functions are carried whenever anything might still reach
+         // for them: a function this compiler skipped, or a fragment that could
+@@ -209,6 +217,9 @@ impl Compiler {
+                 lib,
+                 #[cfg(not(feature = "no_module"))]
+                 resolver: ast.resolver.clone(),
++                // Only a program read from an artifact has these as written.
++                #[cfg(not(feature = "no_module"))]
++                embedded: None,
+                 source: ast.source().map(Into::into),
+             },
+         );
+@@ -216,6 +227,12 @@ impl Compiler {
+         // `max_stack` above is an upper bound the lowering can compute without
+         // a depth walk. The verifier does the walk anyway, so take its answer.
+         program.tighten_stack();
++
++        // The modules a self-contained script carries, gathered once, so the
++        // program runs with what its artifacts will hold.
++        #[cfg(not(feature = "no_module"))]
++        program.embed_modules();
++
+         program
+     }
+ }
+@@ -1593,9 +1610,23 @@ impl Lowering {
+                 self.caps.insert(Caps::IMPORT);
+ 
+                 let (expr, alias) = &**payload;
++                // Rhai checks the module limit before it evaluates the path,
++                // which can import modules of its own on the way to a string,
++                // so anything but a string is checked for first.
++                let checked = !matches!(expr, Expr::StringConstant(..));
++                if checked {
++                    self.emit_at(Op::CheckModules, *pos);
++                }
+                 self.expression(expr);
+                 let alias = self.push_name(alias.name.clone());
+-                self.emit_at(Op::Import { alias }, *pos);
++                // Rhai reports a path that does not resolve where the path
++                // starts, a path that is not a string at the path itself, and
++                // too many modules at the statement. The instruction keeps the
++                // first; a `Unit` popped straight after it keeps the other two,
++                // the statement on the `Unit` and the path on the `Pop`.
++                self.emit_at(Op::Import { alias, checked }, expr.start_position());
++                self.emit_at(Op::Unit, *pos);
++                self.emit_at(Op::Pop, expr.position());
+                 Lowered::Empty
+             }
+ 
+diff --git a/src/grain/format/abi.rs b/src/grain/format/abi.rs
+index e4fa3be66d3e0877d9585d3d8098d402d7b2204d..57f77f76c37d901dbb3541ed7e905ee885d7d6de 100644
+--- a/src/grain/format/abi.rs
++++ b/src/grain/format/abi.rs
+@@ -47,6 +47,10 @@ bitflags! {
+         const IMPORT = 1<<14;
+         /// The script accesses [modules][crate::Module] via namespace qualifiers, which is not available under `no_module`.
+         const MODULE = 1<<15;
++        /// The script carries the [modules][crate::Module] it was compiled with by
++        /// [`Engine::compile_into_self_contained`][crate::Engine::compile_into_self_contained],
++        /// which is not available under `no_module`.
++        const EMBEDDED_MODULES = 1<<16;
+         /// The script uses custom syntax, which is not available under `no_custom_syntax`.
+         const CUSTOM_SYNTAX = 1<<24;
+     }
+@@ -100,6 +104,7 @@ const CAP_FLAGS: &[(Caps, &'static str, bool)] = &[
+     (Caps::EXPORT,      "exports from modules",             !cfg!(feature = "no_module")),
+     (Caps::IMPORT,      "imports modules",                  !cfg!(feature = "no_module")),
+     (Caps::MODULE,      "accesses modules",                 !cfg!(feature = "no_module")),
++    (Caps::EMBEDDED_MODULES, "carries embedded modules",    !cfg!(feature = "no_module")),
+     // Unsupported features below
+     (Caps::CUSTOM_SYNTAX, "uses custom syntax",             !cfg!(feature = "no_custom_syntax")),
+ ];
+diff --git a/src/grain/format/embedded.rs b/src/grain/format/embedded.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8e381ba82ab8e3bef3f8922c33d76f6c2e6159a
+--- /dev/null
++++ b/src/grain/format/embedded.rs
+@@ -0,0 +1,980 @@
++//! The modules a program carries from
++//! [`Engine::compile_into_self_contained`][crate::Engine::compile_into_self_contained].
++//!
++//! ## Section format
++//!
++//! ```text
++//! uvarint      path count
++//! per path:    str path, module
++//!
++//! module:      u8 0, then the module itself, the first time it is reached
++//!              u8 1, uvarint index, every time after that
++//! itself:      str id (empty for none)
++//!              uvarint variable count; per variable: str name, constant
++//!              uvarint sub-module count; per sub-module: str name, module
++//!              uvarint function group count; per group:
++//!                  u8 0 when the functions run in the environment below, or
++//!                  u8 1 when they have none, so what they call by name is
++//!                  found in their caller's library,
++//!                  uvarint length, the functions as an artifact of their own
++//!                  (one carrying no modules), uvarint constant count, per
++//!                  constant: str name, constant, uvarint import count, per
++//!                  import: str alias, module
++//! ```
++//!
++//! A module is numbered when it is finished, so its sub-modules and imports
++//! come before it and an index can only name a module already read.
++//!
++//! A module is written once however many times it is reached, and read back as
++//! one module shared by everything that reached it. "Once" is by content, not
++//! by identity: a self-contained [`AST`][crate::AST] keeps its own copy of each
++//! module the script imports, so a module the script imports and another
++//! module imports too is two objects by then, and only their content says they
++//! are the same module.
++//!
++//! A module's functions are grouped by the script they came from, each group
++//! with the environment it runs in, so a module combined from several scripts
++//! keeps each script's functions apart, as Rhai does.
++//!
++//! ## Diagnostics
++//!
++//! Every group of functions is a program of its own, with its own instructions
++//! and chain slots numbered from zero. In an artifact, they are laid out after
++//! the program carrying them, in the order they are written: each one's
++//! [`Origin`] is where the one before it ended. A failing frame reports its
++//! address and slot from there, and the program's [`Sidecar`] holds every
++//! program's positions at those same places, so one sidecar resolves every
++//! frame of a trace and one debug ID names all of it.
++//!
++//! The layout is decided when the program is compiled, not when it is written,
++//! so the program's debug ID, its sidecar and the artifacts written from it,
++//! stripped or not, all describe the same thing.
++//!
++//! [`Sidecar`]: super::Sidecar
++
++#[cfg(feature = "no_std")]
++use std::prelude::v1::*;
++
++use crate::grain::bytecode::Positions;
++use crate::grain::format::write::{put_constant, write_functions, Positions as Diagnostics};
++use crate::grain::format::{put_str, put_uvarint};
++use crate::grain::pos::Site;
++use crate::grain::program::{Origin, Program};
++use crate::module::resolvers::StaticModuleResolver;
++use crate::{Dynamic, Identifier, ImmutableString, Module, SharedModule};
++
++/// How deeply embedded modules may nest, counting sub-modules and imports.
++///
++/// Far deeper than chains of imports scripts build, and shallow enough for the
++/// section to be gathered, read and dropped by recursion on a thread's default
++/// stack: an artifact claiming hundreds of thousands of levels would otherwise
++/// overflow the stack of whatever loads it. Writing refuses the same depth, so
++/// nothing written fails to load.
++pub(crate) const MAX_MODULE_DEPTH: usize = 256;
++
++/// How many containers deep a module's value may nest: as deep as modules, for
++/// the same reason. Copying and dropping a value recurse once per level, so one
++/// read back any deeper could overflow the stack of whatever loads it.
++pub(crate) const MAX_VALUE_DEPTH: usize = MAX_MODULE_DEPTH;
++
++/// The modules a program carries, each once, as an artifact holds them.
++///
++/// Kept beside the resolver built from it, so taking the functions'
++/// diagnostics out, or putting them back, can build the modules again around
++/// programs that have them or not.
++#[derive(Debug, Clone)]
++pub(crate) struct Embedded {
++    /// Each module once: a module refers only to modules before it.
++    modules: Vec<Record>,
++    /// The path each module the program imports is imported by.
++    paths: Vec<(Identifier, usize)>,
++}
++
++/// One module, as written.
++#[derive(Debug, Clone)]
++struct Record {
++    id: Option<ImmutableString>,
++    variables: Vec<(Identifier, Dynamic)>,
++    sub_modules: Vec<(Identifier, usize)>,
++    #[cfg(not(feature = "no_function"))]
++    functions: Vec<Functions>,
++}
++
++/// One group of a module's functions, and what they run with.
++#[cfg(not(feature = "no_function"))]
++#[derive(Debug, Clone)]
++struct Functions {
++    program: crate::grain::SharedProgram,
++    /// The functions, by their index in `program`, the module has in the
++    /// global namespace though they declare no receiver type.
++    globals: Vec<u32>,
++    /// The public functions, by their index in `program`, the module does
++    /// not answer with: a name of theirs leads to another group's function.
++    hidden: Vec<u32>,
++    constants: std::collections::BTreeMap<ImmutableString, Dynamic>,
++    imports: Vec<(ImmutableString, usize)>,
++}
++
++impl Embedded {
++    /// Every module `resolver` holds, each once, with every module's functions
++    /// compiled and laid out after a program whose own code and chain slots
++    /// end at `end`.
++    ///
++    /// # Errors
++    ///
++    /// The path of a module that cannot be carried, and why.
++    #[cfg(not(feature = "no_ast"))]
++    pub(crate) fn collect(
++        resolver: &StaticModuleResolver,
++        end: Origin,
++    ) -> Result<Self, (String, String)> {
++        let mut collector = Collector::default();
++
++        let mut paths = Vec::new();
++        for (path, module) in resolver.iter() {
++            let index = collector
++                .module(module, 0)
++                .map_err(|refusal| (path.to_string(), refusal.into_reason()))?;
++            paths.push((path.into(), index));
++        }
++
++        #[allow(unused_mut)]
++        let mut embedded = Self {
++            modules: collector.modules,
++            paths,
++        };
++
++        // Laid out in the order an artifact holds them, which is the order
++        // they were gathered in: writing visits the modules the same way.
++        #[cfg(not(feature = "no_function"))]
++        {
++            let mut next = end;
++            for (module, group) in collector.order {
++                let functions = &mut embedded.modules[module].functions[group];
++                let mut program = (*functions.program).clone();
++                program.set_origin(next);
++                next = Origin {
++                    address: next.address + program.code_len() as u32,
++                    slot: next.slot + program.slot_count(),
++                };
++                functions.program = program.into_shared();
++            }
++        }
++        #[cfg(feature = "no_function")]
++        let _ = end;
++
++        Ok(embedded)
++    }
++
++    /// The modules, built: every module once, shared wherever it was.
++    pub(crate) fn build(&self) -> StaticModuleResolver {
++        let mut built: Vec<SharedModule> = Vec::with_capacity(self.modules.len());
++
++        for record in &self.modules {
++            let mut module = Module::new();
++            if let Some(id) = &record.id {
++                module.set_id(id.clone());
++            }
++            for (name, value) in &record.variables {
++                module.set_var(name.clone(), value.clone());
++            }
++            for (name, index) in &record.sub_modules {
++                module.set_sub_module(name.clone(), built[*index].clone());
++            }
++
++            #[cfg(not(feature = "no_function"))]
++            for functions in &record.functions {
++                let imports = functions
++                    .imports
++                    .iter()
++                    .map(|(alias, index)| (alias.clone(), built[*index].clone()))
++                    .collect();
++                let constants = (!functions.constants.is_empty())
++                    .then(|| crate::Shared::new(crate::Locked::new(functions.constants.clone())));
++                module.add_grain_exports(
++                    functions.program.clone(),
++                    imports,
++                    constants,
++                    &functions.globals,
++                    &functions.hidden,
++                );
++            }
++
++            module.build_index();
++            built.push(module.into());
++        }
++
++        let mut resolver = StaticModuleResolver::new();
++        for (path, index) in &self.paths {
++            resolver.insert_shared(path.clone(), built[*index].clone());
++        }
++        resolver
++    }
++
++    /// Every group of functions, in the order their code is laid out.
++    pub(crate) fn programs(&self) -> Vec<&crate::grain::SharedProgram> {
++        #[cfg(not(feature = "no_function"))]
++        {
++            let mut programs: Vec<_> = self
++                .modules
++                .iter()
++                .flat_map(|record| &record.functions)
++                .map(|functions| &functions.program)
++                .collect();
++            programs.sort_by_key(|program| program.origin().address);
++            programs
++        }
++        #[cfg(feature = "no_function")]
++        Vec::new()
++    }
++
++    /// The same modules, with every group of functions replaced by `f` of it.
++    pub(crate) fn map_programs(
++        &self,
++        #[allow(unused_mut, unused_variables)] mut f: impl FnMut(&Program<'static>) -> Program<'static>,
++    ) -> Self {
++        #[allow(unused_mut)]
++        let mut embedded = self.clone();
++        #[cfg(not(feature = "no_function"))]
++        for functions in embedded
++            .modules
++            .iter_mut()
++            .flat_map(|record| &mut record.functions)
++        {
++            functions.program = f(&functions.program).into_shared();
++        }
++        embedded
++    }
++
++    /// Write the section, each module's functions with or without their
++    /// diagnostics.
++    ///
++    /// # Errors
++    ///
++    /// The path of a module whose functions cannot be written, and why.
++    pub(super) fn encode(
++        &self,
++        out: &mut Vec<u8>,
++        diagnostics: Diagnostics,
++    ) -> Result<(), (String, String)> {
++        let mut encoder = Encoder {
++            embedded: self,
++            out,
++            diagnostics,
++            numbered: vec![None; self.modules.len()],
++            next: 0,
++        };
++
++        put_uvarint(encoder.out, self.paths.len() as u64);
++        for (path, index) in &self.paths {
++            put_str(encoder.out, path);
++            encoder
++                .module(*index)
++                .map_err(|reason| (path.to_string(), reason))?;
++        }
++
++        Ok(())
++    }
++}
++
++/// Why `value` cannot be carried as a module's variable or constant, if it
++/// cannot.
++///
++/// A value a closure shares cannot be: it would come back as a copy, and the
++/// closure would no longer see what the module's other users write to it.
++#[cfg(not(feature = "no_ast"))]
++fn unwritable(value: &Dynamic) -> Option<String> {
++    if nests_too_deep(value) {
++        return Some(format!(
++            "a value nested more than {MAX_VALUE_DEPTH} levels deep"
++        ));
++    }
++    #[cfg(not(feature = "no_closure"))]
++    if is_shared(value) {
++        return Some("a value shared with a closure".into());
++    }
++    put_constant(&mut Vec::new(), value)
++        .err()
++        .map(|type_name| format!("a `{type_name}`"))
++}
++
++/// Whether `value` holds containers more than [`MAX_VALUE_DEPTH`] deep, found
++/// without recursing, so that a value of any depth is refused rather than
++/// overflowing the stack on the way.
++#[cfg(not(feature = "no_ast"))]
++fn nests_too_deep(value: &Dynamic) -> bool {
++    // By reference: copying a value is what recurses once per level. A shared
++    // value is not looked into here; it is refused as shared anyway.
++    let mut pending: Vec<(&Dynamic, usize)> = vec![(value, 0)];
++    while let Some((value, depth)) = pending.pop() {
++        let mut inner: Vec<&Dynamic> = Vec::new();
++        #[cfg(not(feature = "no_index"))]
++        if let Some(array) = value.downcast_ref::<crate::Array>() {
++            inner.extend(array.iter());
++        }
++        #[cfg(not(feature = "no_object"))]
++        if let Some(map) = value.downcast_ref::<crate::Map>() {
++            inner.extend(map.values());
++        }
++        if let Some(fn_ptr) = value.downcast_ref::<crate::FnPtr>() {
++            inner.extend(fn_ptr.iter_curry());
++        }
++        if inner.is_empty() {
++            continue;
++        }
++        if depth + 1 > MAX_VALUE_DEPTH {
++            return true;
++        }
++        pending.extend(inner.into_iter().map(|value| (value, depth + 1)));
++    }
++    false
++}
++
++/// Whether `value`, or anything it holds, is shared.
++#[cfg(not(feature = "no_ast"))]
++#[cfg(not(feature = "no_closure"))]
++fn is_shared(value: &Dynamic) -> bool {
++    if value.is_shared() {
++        return true;
++    }
++    #[cfg(not(feature = "no_index"))]
++    if let Some(array) = value.read_lock::<crate::Array>() {
++        return array.iter().any(is_shared);
++    }
++    #[cfg(not(feature = "no_object"))]
++    if let Some(map) = value.read_lock::<crate::Map>() {
++        return map.values().any(is_shared);
++    }
++    if let Some(fn_ptr) = value.read_lock::<crate::FnPtr>() {
++        return fn_ptr.iter_curry().any(is_shared);
++    }
++    false
++}
++
++/// Why a module cannot be carried.
++#[cfg(not(feature = "no_ast"))]
++enum Refusal {
++    /// Nested past [`MAX_MODULE_DEPTH`]: said once, however deep it was found.
++    TooDeep,
++    /// Anything else, with the way to the module it was found in.
++    Because(String),
++}
++
++#[cfg(not(feature = "no_ast"))]
++impl From<String> for Refusal {
++    fn from(reason: String) -> Self {
++        Self::Because(reason)
++    }
++}
++
++#[cfg(not(feature = "no_ast"))]
++impl Refusal {
++    /// The same refusal, found in the module reached through `step`.
++    fn within(self, step: impl FnOnce() -> String) -> Self {
++        match self {
++            Self::TooDeep => Self::TooDeep,
++            Self::Because(reason) => Self::Because(format!("{}, {reason}", step())),
++        }
++    }
++
++    fn into_reason(self) -> String {
++        match self {
++            Self::TooDeep => format!("modules nest deeper than {MAX_MODULE_DEPTH} levels"),
++            Self::Because(reason) => reason,
++        }
++    }
++}
++
++/// Gathers the modules, each once.
++#[cfg(not(feature = "no_ast"))]
++#[derive(Default)]
++struct Collector {
++    modules: Vec<Record>,
++    /// How many levels of modules each gathered module holds, itself
++    /// included, by its index: one gathered at one depth may be reached again
++    /// at a deeper one.
++    heights: Vec<usize>,
++    /// Which group of which module each artifact of functions will be, in
++    /// the order the section will hold them.
++    #[cfg(not(feature = "no_function"))]
++    order: Vec<(usize, usize)>,
++    /// Modules already gathered, by address.
++    by_address: std::collections::BTreeMap<usize, usize>,
++    /// Modules already gathered, by a hash of what writing them would write,
++    /// with the modules they refer to as their indices.
++    by_content: std::collections::BTreeMap<u128, usize>,
++    /// What writing each module gathered would write, by its index: a hash
++    /// that matches is taken only when this does too. Kept only while
++    /// gathering.
++    contents: Vec<Vec<u8>>,
++}
++
++#[cfg(not(feature = "no_ast"))]
++impl Collector {
++    /// One module and everything it holds, as its index.
++    ///
++    /// The error is the reason alone; [`Embedded::collect`] adds the path.
++    fn module(&mut self, module: &Module, depth: usize) -> Result<usize, Refusal> {
++        let address = module as *const Module as usize;
++        if let Some(&index) = self.by_address.get(&address) {
++            return self.reached(index, depth);
++        }
++
++        if depth >= MAX_MODULE_DEPTH {
++            return Err(Refusal::TooDeep);
++        }
++        if let Some(item) = module.first_native_item() {
++            return Err(format!("it holds {item}").into());
++        }
++
++        let mut content = Vec::new();
++        put_str(&mut content, module.id().unwrap_or(""));
++
++        // Counted, as the section counts them, so no two different modules
++        // can read alike: a variable `x` holding `()` and a sub-module `x`
++        // that is the first module gathered would otherwise give equal bytes.
++        let mut variables = Vec::new();
++        put_uvarint(&mut content, module.iter_var().count() as u64);
++        for (name, value) in module.iter_var() {
++            if let Some(why) = unwritable(value) {
++                return Err(format!("variable `{name}` holds {why}").into());
++            }
++            put_str(&mut content, name);
++            let _ = put_constant(&mut content, value);
++            variables.push((name.into(), value.clone()));
++        }
++
++        let mut sub_modules = Vec::new();
++        put_uvarint(&mut content, module.iter_sub_modules().count() as u64);
++        for (name, sub_module) in module.iter_sub_modules() {
++            let index = self
++                .module(sub_module, depth + 1)
++                .map_err(|refusal| refusal.within(|| format!("in its sub-module `{name}`")))?;
++            put_str(&mut content, name);
++            put_uvarint(&mut content, index as u64);
++            sub_modules.push((name.into(), index));
++        }
++
++        // Where this module's own groups were noted in the layout. Nothing else
++        // is noted in between unless the module is new: a module equal to one
++        // gathered before holds only modules gathered before.
++        #[cfg(not(feature = "no_function"))]
++        let (functions, noted) = self.functions(module, depth, &mut content)?;
++
++        #[cfg(not(feature = "no_function"))]
++        let imported = functions
++            .iter()
++            .flat_map(|group| &group.imports)
++            .map(|&(_, index)| index);
++        #[cfg(feature = "no_function")]
++        let imported = core::iter::empty();
++        let height = 1 + sub_modules
++            .iter()
++            .map(|&(_, index)| index)
++            .chain(imported)
++            .map(|index| self.heights[index])
++            .max()
++            .unwrap_or(0);
++
++        let record = Record {
++            id: module.id().map(Into::into),
++            variables,
++            sub_modules,
++            #[cfg(not(feature = "no_function"))]
++            functions,
++        };
++
++        // Looked up by a hash of it, and only then compared whole.
++        let key = super::debug_id(&content, &[]);
++        if let Some(&index) = self
++            .by_content
++            .get(&key)
++            .filter(|&&index| self.contents[index] == content)
++        {
++            #[cfg(not(feature = "no_function"))]
++            for at in noted.into_iter().rev() {
++                self.order.remove(at);
++            }
++            self.by_address.insert(address, index);
++            return Ok(index);
++        }
++
++        self.modules.push(record);
++        self.heights.push(height);
++        let index = self.modules.len() - 1;
++        #[cfg(not(feature = "no_function"))]
++        for at in noted {
++            self.order[at].0 = index;
++        }
++        // Two different modules hashing alike are both kept; the first keeps
++        // the key.
++        self.by_content.entry(key).or_insert(index);
++        self.contents.push(content);
++        self.by_address.insert(address, index);
++        Ok(index)
++    }
++
++    /// A module gathered before, reached again at `depth`: refused when the
++    /// levels it holds go past [`MAX_MODULE_DEPTH`] from there, as they would
++    /// have had it been gathered there first.
++    fn reached(&self, index: usize, depth: usize) -> Result<usize, Refusal> {
++        if depth + self.heights[index] > MAX_MODULE_DEPTH {
++            Err(Refusal::TooDeep)
++        } else {
++            Ok(index)
++        }
++    }
++
++    /// A module's functions, one group per script they came from, compiled,
++    /// and where each group was noted in the layout, its module filled in
++    /// once that is known.
++    #[cfg(not(feature = "no_function"))]
++    fn functions(
++        &mut self,
++        module: &Module,
++        depth: usize,
++        content: &mut Vec<u8>,
++    ) -> Result<(Vec<Functions>, Vec<usize>), Refusal> {
++        let groups = module.artifact_functions().map_err(Refusal::Because)?;
++        put_uvarint(content, groups.len() as u64);
++
++        let mut functions = Vec::with_capacity(groups.len());
++        let mut noted = Vec::with_capacity(groups.len());
++        for (group, (program, env, globals, hidden)) in groups.into_iter().enumerate() {
++            let artifact = write_functions(&program, Diagnostics::Keep)
++                .map_err(|err| Refusal::Because(err.to_string()))?;
++            // Compared as a round trip leaves them, so functions that came
++            // through an artifact match those they were written from.
++            let settled = settled(artifact);
++            content.push(u8::from(!program.binds_calls()));
++            put_uvarint(content, settled.len() as u64);
++            content.extend_from_slice(&settled);
++            put_indices(content, &globals);
++            put_indices(content, &hidden);
++            self.order.push((usize::MAX, group));
++            noted.push(self.order.len() - 1);
++
++            let mut constants = std::collections::BTreeMap::new();
++            if let Some(locked) = env
++                .as_ref()
++                .and_then(|env| env.constants.as_ref())
++                .and_then(|constants| crate::func::locked_read(constants))
++            {
++                for (name, value) in locked.iter() {
++                    if let Some(why) = unwritable(value) {
++                        return Err(format!("constant `{name}` holds {why}").into());
++                    }
++                    constants.insert(name.clone(), value.clone());
++                }
++            }
++            put_uvarint(content, constants.len() as u64);
++            for (name, value) in &constants {
++                put_str(content, name);
++                let _ = put_constant(content, value);
++            }
++
++            let mut imports = Vec::new();
++            for (alias, import) in env.as_ref().map_or(&[][..], |env| &env.imports[..]) {
++                let index = self.module(import, depth + 1).map_err(|refusal| {
++                    refusal.within(|| format!("in the module it imports as `{alias}`"))
++                })?;
++                put_str(content, alias);
++                put_uvarint(content, index as u64);
++                imports.push((alias.clone(), index));
++            }
++
++            functions.push(Functions {
++                program,
++                globals,
++                hidden,
++                constants,
++                imports,
++            });
++        }
++
++        Ok((functions, noted))
++    }
++}
++
++/// A group's written functions as reading and writing them again leaves them:
++/// what is written of a program read back is not always byte for byte what
++/// the program it came from wrote: a module made from one has had its
++/// top-level code taken out, which one compiled from a script still has
++/// empty. Taken out here too, and laid out again, the two settle alike.
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "no_ast"))]
++fn settled(mut artifact: Vec<u8>) -> Vec<u8> {
++    for _ in 0..3 {
++        let again = crate::grain::format::read::read_functions(&artifact)
++            .ok()
++            .and_then(|program| match program.without_main() {
++                Ok(Some(functions)) => write_functions(&functions, Diagnostics::Keep).ok(),
++                Ok(None) => write_functions(&program, Diagnostics::Keep).ok(),
++                Err(_) => None,
++            });
++        match again {
++            Some(again) if again != artifact => artifact = again,
++            _ => break,
++        }
++    }
++    artifact
++}
++
++/// Some of a group's functions, by their index.
++#[cfg(not(feature = "no_function"))]
++fn put_indices(out: &mut Vec<u8>, indices: &[u32]) {
++    put_uvarint(out, indices.len() as u64);
++    for &index in indices {
++        put_uvarint(out, u64::from(index));
++    }
++}
++
++/// Writes the section.
++struct Encoder<'e> {
++    embedded: &'e Embedded,
++    out: &'e mut Vec<u8>,
++    diagnostics: Diagnostics,
++    /// The index each module was given in the section, once written.
++    numbered: Vec<Option<u64>>,
++    next: u64,
++}
++
++impl Encoder<'_> {
++    /// One module, or the index it was given if it has been written already.
++    fn module(&mut self, index: usize) -> Result<(), String> {
++        if let Some(number) = self.numbered[index] {
++            self.out.push(1);
++            put_uvarint(self.out, number);
++            return Ok(());
++        }
++        self.out.push(0);
++
++        let record = &self.embedded.modules[index];
++        put_str(self.out, record.id.as_deref().unwrap_or(""));
++
++        put_uvarint(self.out, record.variables.len() as u64);
++        for (name, value) in &record.variables {
++            put_str(self.out, name);
++            put_constant(self.out, value)?;
++        }
++
++        put_uvarint(self.out, record.sub_modules.len() as u64);
++        for (name, sub_module) in &record.sub_modules {
++            put_str(self.out, name);
++            self.module(*sub_module)?;
++        }
++
++        #[cfg(not(feature = "no_function"))]
++        {
++            put_uvarint(self.out, record.functions.len() as u64);
++            for functions in &record.functions {
++                let artifact = write_functions(&functions.program, self.diagnostics)
++                    .map_err(|err| err.to_string())?;
++                self.out.push(u8::from(!functions.program.binds_calls()));
++                put_uvarint(self.out, artifact.len() as u64);
++                self.out.extend_from_slice(&artifact);
++                put_indices(self.out, &functions.globals);
++                put_indices(self.out, &functions.hidden);
++
++                put_uvarint(self.out, functions.constants.len() as u64);
++                for (name, value) in &functions.constants {
++                    put_str(self.out, name);
++                    put_constant(self.out, value)?;
++                }
++
++                put_uvarint(self.out, functions.imports.len() as u64);
++                for (alias, import) in &functions.imports {
++                    put_str(self.out, alias);
++                    self.module(*import)?;
++                }
++            }
++        }
++        #[cfg(feature = "no_function")]
++        {
++            let _ = (write_functions, self.diagnostics);
++            put_uvarint(self.out, 0);
++        }
++
++        self.numbered[index] = Some(self.next);
++        self.next += 1;
++        Ok(())
++    }
++}
++
++/// Both diagnostic tables of several programs, each laid out at its own
++/// address: the position table and the chain site stream a [`Sidecar`] holds.
++///
++/// The programs come in the order their code is laid out, which is also the
++/// order of their chain slots.
++///
++/// [`Sidecar`]: super::Sidecar
++pub(crate) fn combine<'p, 'a: 'p>(
++    programs: impl IntoIterator<Item = (u32, &'p Program<'a>)>,
++) -> (Vec<u8>, Vec<u8>) {
++    let mut entries = Vec::new();
++    let mut chains = Vec::new();
++    for (base, program) in programs {
++        entries.extend(
++            program
++                .positions()
++                .sites()
++                .map(|(address, site)| (address + base, site)),
++        );
++        chains.extend(program.chains());
++    }
++    (
++        crate::grain::pos::encode(entries),
++        crate::grain::bytecode::sites::encode_all(chains),
++    )
++}
++
++/// Each program's share of a sidecar's two tables, checked against that
++/// program before anything is applied.
++///
++/// The programs come as [`combine`] takes them, each with its origin.
++pub(crate) fn split<'p, 'a: 'p>(
++    programs: &[(Origin, &'p Program<'a>)],
++    table: &[u8],
++    stream: &[u8],
++) -> Result<Vec<(Positions, Vec<Option<Site>>)>, crate::grain::bytecode::TableError> {
++    use crate::grain::bytecode::TableError;
++
++    let entries = crate::grain::pos::decode(table).map_err(TableError::Malformed)?;
++    let sites = crate::grain::bytecode::sites::decode(stream).map_err(TableError::ChainStream)?;
++
++    let slots: u32 = programs
++        .iter()
++        .map(|(_, program)| program.slot_count())
++        .sum();
++    if sites.len() != slots as usize {
++        return Err(TableError::ChainCount {
++            sites: sites.len(),
++            slots: slots as usize,
++        });
++    }
++
++    let mut shares = Vec::with_capacity(programs.len());
++    let mut matched = 0;
++    for (origin, program) in programs {
++        let start = origin.address;
++        let end = start.saturating_add(program.code_len() as u32);
++        let own: Vec<_> = entries
++            .iter()
++            .filter(|(address, _)| (start..end).contains(address))
++            .map(|&(address, site)| (address - start, site))
++            .collect();
++        matched += own.len();
++        let positions = Positions::from_table(&crate::grain::pos::encode(own), program.code())?;
++
++        let first = origin.slot as usize;
++        let own_sites = sites[first..first + program.slot_count() as usize].to_vec();
++        shares.push((positions, own_sites));
++    }
++
++    // An entry no program's code covers belongs to some other artifact.
++    if matched != entries.len() {
++        return Err(TableError::PastTheEnd {
++            entries: entries.len(),
++            matched,
++            instructions: programs.iter().map(|(_, program)| program.code_len()).sum(),
++        });
++    }
++
++    Ok(shares)
++}
++
++/// The embedded-modules section, being read.
++pub(super) mod read {
++    use super::{Embedded, Origin, Record, MAX_MODULE_DEPTH};
++    use crate::grain::format::read::{get_value, read_functions, ReadError, StringsInterner};
++    use crate::grain::format::Cursor;
++
++    #[cfg(feature = "no_std")]
++    use std::prelude::v1::*;
++
++    struct Reader {
++        modules: Vec<Record>,
++        /// Where the next group of functions begins.
++        #[cfg(not(feature = "no_function"))]
++        next: Origin,
++    }
++
++    /// Read the section of an artifact whose own code and chain slots end at
++    /// `end`.
++    pub(in crate::grain::format) fn read(
++        cursor: &mut Cursor,
++        strings_interner: &mut StringsInterner,
++        end: Origin,
++    ) -> Result<Embedded, ReadError> {
++        let mut reader = Reader {
++            modules: Vec::new(),
++            #[cfg(not(feature = "no_function"))]
++            next: end,
++        };
++        #[cfg(feature = "no_function")]
++        let _ = end;
++
++        let mut paths = Vec::new();
++        for _ in 0..cursor.count()? {
++            let path = cursor.str()?;
++            let index = reader.module(cursor, strings_interner, 0)?;
++            paths.push((path.into(), index));
++        }
++
++        Ok(Embedded {
++            modules: reader.modules,
++            paths,
++        })
++    }
++
++    impl Reader {
++        /// One module, or a module already read, as its index.
++        fn module(
++            &mut self,
++            cursor: &mut Cursor,
++            strings_interner: &mut StringsInterner,
++            depth: usize,
++        ) -> Result<usize, ReadError> {
++            match cursor.byte()? {
++                0 => (),
++                1 => {
++                    let index = cursor.uvarint()?;
++                    return usize::try_from(index)
++                        .ok()
++                        .filter(|&index| index < self.modules.len())
++                        .ok_or(ReadError::ModuleReference { index });
++                }
++                tag => {
++                    return Err(ReadError::UnknownTag {
++                        section: "embedded modules",
++                        tag,
++                    })
++                }
++            }
++
++            if depth >= MAX_MODULE_DEPTH {
++                return Err(ReadError::ModulesTooDeep);
++            }
++
++            let id = cursor.str()?;
++            let id = (!id.is_empty()).then(|| id.into());
++
++            let mut variables = Vec::new();
++            for _ in 0..cursor.count()? {
++                let name = cursor.str()?;
++                let value = get_value(cursor, strings_interner)?;
++                variables.push((name.into(), value));
++            }
++
++            let mut sub_modules = Vec::new();
++            for _ in 0..cursor.count()? {
++                let name = cursor.str()?;
++                let index = self.module(cursor, strings_interner, depth + 1)?;
++                sub_modules.push((name.into(), index));
++            }
++
++            #[cfg(not(feature = "no_function"))]
++            let mut functions = Vec::new();
++            for _ in 0..cursor.count()? {
++                #[cfg(not(feature = "no_function"))]
++                functions.push(self.functions(cursor, strings_interner, depth)?);
++                // Without functions, an artifact declaring some could not have
++                // loaded: this build refuses that capability.
++                #[cfg(feature = "no_function")]
++                return Err(ReadError::UnknownTag {
++                    section: "module functions",
++                    tag: 1,
++                });
++            }
++            #[cfg(feature = "no_function")]
++            let _ = read_functions;
++
++            self.modules.push(Record {
++                id,
++                variables,
++                sub_modules,
++                #[cfg(not(feature = "no_function"))]
++                functions,
++            });
++            Ok(self.modules.len() - 1)
++        }
++
++        /// One group of a module's functions, laid out where the last ones
++        /// ended.
++        #[cfg(not(feature = "no_function"))]
++        fn functions(
++            &mut self,
++            cursor: &mut Cursor,
++            strings_interner: &mut StringsInterner,
++            depth: usize,
++        ) -> Result<super::Functions, ReadError> {
++            let free = match cursor.byte()? {
++                0 => false,
++                1 => true,
++                tag => {
++                    return Err(ReadError::UnknownTag {
++                        section: "embedded modules",
++                        tag,
++                    })
++                }
++            };
++            let len = usize::try_from(cursor.uvarint()?).map_err(|_| ReadError::Truncated)?;
++            let mut program = read_functions(cursor.take(len)?)?.into_owned();
++            if free {
++                program.free_calls();
++            }
++
++            let count = program.functions().len();
++            let mut indices = || -> Result<Vec<u32>, ReadError> {
++                let mut indices = Vec::new();
++                for _ in 0..cursor.count()? {
++                    let index = cursor.uvarint()?;
++                    indices.push(
++                        u32::try_from(index)
++                            .ok()
++                            .filter(|&i| (i as usize) < count)
++                            .ok_or(ReadError::FunctionIndex { index })?,
++                    );
++                }
++                Ok(indices)
++            };
++            let globals = indices()?;
++            let hidden = indices()?;
++
++            program.set_origin(self.next);
++            self.next = Origin {
++                address: u32::try_from(program.code_len())
++                    .ok()
++                    .and_then(|len| self.next.address.checked_add(len))
++                    .ok_or(ReadError::Truncated)?,
++                slot: self
++                    .next
++                    .slot
++                    .checked_add(program.slot_count())
++                    .ok_or(ReadError::Truncated)?,
++            };
++
++            let mut constants = std::collections::BTreeMap::new();
++            for _ in 0..cursor.count()? {
++                let name = cursor.str()?;
++                let value = get_value(cursor, strings_interner)?;
++                constants.insert(crate::ImmutableString::from(name), value);
++            }
++
++            let mut imports = Vec::new();
++            for _ in 0..cursor.count()? {
++                let alias = cursor.str()?;
++                let index = self.module(cursor, strings_interner, depth + 1)?;
++                imports.push((crate::ImmutableString::from(alias), index));
++            }
++
++            Ok(super::Functions {
++                program: program.into_shared(),
++                globals,
++                hidden,
++                constants,
++                imports,
++            })
++        }
++    }
++}
+diff --git a/src/grain/format/mod.rs b/src/grain/format/mod.rs
+index 36d1e50aa3ca2f23e3bbd974afd2c441fc34a250..4408b5bedcd3f18d91befe18f2df68f14b0abe15 100644
+--- a/src/grain/format/mod.rs
++++ b/src/grain/format/mod.rs
+@@ -22,6 +22,7 @@
+ //! section         switch tables
+ //! varint          declared max stack
+ //! section         code, verbatim
++//! section         embedded modules, only with `Caps::EMBEDDED_MODULES`
+ //! section         position table, empty when stripped
+ //! ```
+ //!
+@@ -38,15 +39,36 @@
+ //! same reason: Rhai keeps its own copy of that one, as an AST. Both failures
+ //! name what blocked them, because "cannot serialize" without the construct is
+ //! not something a script author can act on.
++//!
++//! ## Embedded modules
++//!
++//! A program compiled from
++//! [`Engine::compile_into_self_contained`][crate::Engine::compile_into_self_contained]
++//! carries the modules it imports, and so does its artifact: each module's
++//! variables and sub-modules, and its script functions as an artifact of their
++//! own, so that a program read back imports what it was compiled against
++//! without a module resolver. A module that only exists in the writing process
++//! — a native Rust function, a value of a host type — is refused under the path
++//! the program imports it by.
++//!
++//! A module reached along several paths is written once and read back as one
++//! module, and the functions' diagnostics are laid out after the carrying
++//! program's, so one [`Sidecar`] covers every frame of a fault trace. See
++//! `embedded.rs` for the layout.
+ 
+ use std::convert::TryFrom;
+ #[cfg(feature = "no_std")]
+ use std::prelude::v1::*;
+ 
+ mod abi;
++#[cfg(not(feature = "no_module"))]
++mod embedded;
+ mod read;
+ mod write;
+ 
++#[cfg(not(feature = "no_module"))]
++pub(crate) use embedded::{split as split_diagnostics, Embedded};
++
+ pub use abi::{Abi, AbiMismatch, Caps};
+ pub use read::ReadError;
+ pub use write::WriteError;
+@@ -110,6 +132,8 @@ mod constant {
+     pub const RANGE_INCLUSIVE: u8 = 0x0b;
+     pub const DECIMAL: u8 = 0x0c;
+     pub const FN_PTR: u8 = 0x0d;
++    /// A value whose tag is not zero: the tag as an ivarint, then the value.
++    pub const TAGGED: u8 = 0x0e;
+ 
+     pub const FN_PTR_TYPE_NORMAL: u8 = 0x81;
+     #[cfg(not(feature = "no_function"))]
+@@ -234,6 +258,18 @@ impl<'a> Program<'a> {
+     #[inline]
+     #[must_use]
+     pub fn sidecar(&self) -> Sidecar {
++        // With the functions of the modules it carries, each where its code
++        // was laid out.
++        #[cfg(not(feature = "no_module"))]
++        if let Some(embedded) = self.embedded() {
++            let (positions, chains) = self.diagnostics_with(embedded);
++            return Sidecar {
++                positions,
++                chains,
++                debug_id: self.debug_id(),
++            };
++        }
++
+         Sidecar {
+             positions: self.positions().to_table(),
+             chains: crate::grain::bytecode::sites::encode(self.chains()),
+@@ -241,13 +277,28 @@ impl<'a> Program<'a> {
+         }
+     }
+ 
++    /// The position table and chain stream of this program together with the
++    /// functions of the modules in `embedded`, each where its code was laid out.
++    #[cfg(not(feature = "no_module"))]
++    pub(crate) fn diagnostics_with(&self, embedded: &Embedded) -> (Vec<u8>, Vec<u8>) {
++        let nested = embedded.programs();
++        embedded::combine(
++            core::iter::once((0, self)).chain(
++                nested
++                    .iter()
++                    .map(|nested| (nested.origin().address, &***nested as &Program<'a>)),
++            ),
++        )
++    }
++
+     /// Encode this [`Program`], diagnostics included.
+     ///
+     /// # Errors
+     ///
+     /// Fails if the program still holds anything that cannot cross a process
+-    /// boundary: an un-lowered fragment, a script function, or a constant
+-    /// carrying a host type.
++    /// boundary: an un-lowered fragment, a script function, a constant
++    /// carrying a host type, or an embedded module holding any of these or a
++    /// native Rust function.
+     #[inline(always)]
+     pub fn write(&self) -> Result<Vec<u8>, WriteError> {
+         write::write(self, write::Positions::Keep)
+@@ -326,6 +377,11 @@ impl<'a> Cursor<'a> {
+         Ok(self.take(1)?[0])
+     }
+ 
++    /// The next byte, left unread.
++    fn peek(&self) -> Option<u8> {
++        self.bytes.get(self.pos).copied()
++    }
++
+     /// A count that has to be reserved for before it is read.
+     ///
+     /// Nothing is encoded in less than a byte, so a count larger than what is
+diff --git a/src/grain/format/read.rs b/src/grain/format/read.rs
+index f79cca315fd805ec359e63e758f5b16d09abed8d..0deaf32f3a31ea8bed28a812d3eb1238555ba9ba 100644
+--- a/src/grain/format/read.rs
++++ b/src/grain/format/read.rs
+@@ -1,5 +1,6 @@
+ use crate::func::{calc_switch_value_hash, FnAccess, StraightHashMap};
+-use crate::types::{fn_ptr::FnPtrType, StringsInterner, Token};
++pub(super) use crate::types::StringsInterner;
++use crate::types::{fn_ptr::FnPtrType, Token};
+ use crate::{Dynamic, FnPtr, ThinVec};
+ use std::convert::{TryFrom, TryInto};
+ #[cfg(feature = "no_std")]
+@@ -78,6 +79,24 @@ pub enum ReadError {
+     Positions(TableError),
+     /// The name table's spans do not fit its blob.
+     Names(BadTable),
++    /// Embedded modules nested too deeply to rebuild.
++    ModulesTooDeep,
++    /// A value of an embedded module nested too deeply to copy or drop.
++    ValuesTooDeep,
++    /// A module's functions carrying modules of their own, which they are
++    /// never written with.
++    ModulesInFunctions,
++    /// An embedded module refers to one that has not been read.
++    ModuleReference {
++        /// The index it refers to
++        index: u64,
++    },
++    /// An embedded module names one of its functions by an index its
++    /// functions do not have.
++    FunctionIndex {
++        /// The index it names
++        index: u64,
++    },
+ }
+ 
+ impl core::fmt::Display for ReadError {
+@@ -108,11 +127,43 @@ impl core::fmt::Display for ReadError {
+             Self::Unverifiable(err) => write!(f, "chunk failed verification: {err:?}"),
+             Self::Positions(err) => write!(f, "{err}"),
+             Self::Names(err) => write!(f, "name table is malformed: {err:?}"),
++            Self::ModulesTooDeep => f.write_str("embedded modules nest too deeply"),
++            Self::ValuesTooDeep => f.write_str("a value of an embedded module nests too deeply"),
++            Self::ModulesInFunctions => {
++                f.write_str("the functions of an embedded module carry modules of their own")
++            }
++            Self::ModuleReference { index } => {
++                write!(
++                    f,
++                    "an embedded module refers to module {index}, not yet read"
++                )
++            }
++            Self::FunctionIndex { index } => {
++                write!(
++                    f,
++                    "an embedded module names function {index}, which its functions do not have"
++                )
++            }
+         }
+     }
+ }
+ 
+ pub(super) fn read(bytes: &[u8]) -> Result<Program<'_>, ReadError> {
++    read_artifact(bytes, false)
++}
++
++/// [`read`], for a module's functions inside the artifact carrying the module.
++///
++/// Those are written without modules of their own, so one that carries some
++/// is refused rather than read: its functions would have no place in the
++/// carrying artifact's layout, and artifacts nested in modules nested in
++/// artifacts would recurse as far as the bytes allowed.
++#[cfg(not(feature = "no_module"))]
++pub(super) fn read_functions(bytes: &[u8]) -> Result<Program<'_>, ReadError> {
++    read_artifact(bytes, true)
++}
++
++fn read_artifact(bytes: &[u8], functions_only: bool) -> Result<Program<'_>, ReadError> {
+     // Use a strings interner to avoid allocating string constants (as `Dynamic`) multiple times.
+     // Notice that this is not used for other strings, which are all borrowed from the byte stream.
+     // Therefore, a small number of interned strings should be enough for most programs.
+@@ -224,6 +275,29 @@ pub(super) fn read(bytes: &[u8]) -> Result<Program<'_>, ReadError> {
+     let code_len = usize::try_from(cursor.uvarint()?).map_err(|_| ReadError::Truncated)?;
+     let code = cursor.take(code_len)?;
+ 
++    // Only there when the artifact says so. Without modules a build refuses
++    // that capability above, so it never gets here. Its modules' functions are
++    // laid out after this program's own code and chain slots.
++    #[cfg(not(feature = "no_module"))]
++    let embedded = if artifact_abi.caps.contains(Caps::EMBEDDED_MODULES) {
++        if functions_only {
++            return Err(ReadError::ModulesInFunctions);
++        }
++        let end = crate::grain::program::Origin {
++            address: u32::try_from(code.len()).map_err(|_| ReadError::Truncated)?,
++            slot: chains.iter().map(Chain::position_slots).sum(),
++        };
++        Some(super::embedded::read::read(
++            &mut cursor,
++            &mut strings_interner,
++            end,
++        )?)
++    } else {
++        None
++    };
++    #[cfg(feature = "no_module")]
++    let _ = functions_only;
++
+     // Absent means stripped, which is the normal shape for something that
+     // reached a device. `from_table` refuses a table belonging to another
+     // program, so a mismatched pair fails here rather than misreporting later.
+@@ -261,7 +335,11 @@ pub(super) fn read(bytes: &[u8]) -> Result<Program<'_>, ReadError> {
+             // that has any and a loaded one never does.
+             lib: None,
+             #[cfg(not(feature = "no_module"))]
+-            resolver: None,
++            resolver: embedded
++                .as_ref()
++                .map(|embedded| crate::Shared::new(embedded.build())),
++            #[cfg(not(feature = "no_module"))]
++            embedded: embedded.map(crate::Shared::new),
+             source,
+         },
+     );
+@@ -436,6 +514,204 @@ fn get_custom_syntax(cursor: &mut Cursor) -> Result<Vec<CustomSyntaxSite>, ReadE
+     Ok(custom_syntax)
+ }
+ 
++/// A value's tag, as [`constant::TAGGED`] carries it.
++fn get_tag(cursor: &mut Cursor) -> Result<crate::types::dynamic::Tag, ReadError> {
++    crate::types::dynamic::Tag::try_from(cursor.ivarint()?).map_err(|_| ReadError::MalformedVarint)
++}
++
++/// The rest of a [`constant::FN_PTR`] once its curried values are read.
++fn fn_ptr(
++    cursor: &mut Cursor,
++    name: crate::ImmutableString,
++    curry: ThinVec<Dynamic>,
++) -> Result<Dynamic, ReadError> {
++    let typ = match cursor.byte()? {
++        constant::FN_PTR_TYPE_NORMAL => FnPtrType::Normal,
++        #[cfg(not(feature = "no_function"))]
++        constant::FN_PTR_TYPE_SCRIPT => {
++            let num_params = cursor.uvarint()? as usize;
++            FnPtrType::Script {
++                num_params,
++                hash: crate::calc_fn_hash(None, &name, num_params),
++            }
++        }
++        tag => {
++            return Err(ReadError::UnknownTag {
++                section: "constant",
++                tag,
++            })
++        }
++    };
++    Ok(Dynamic::from(FnPtr {
++        name,
++        curry,
++        #[cfg(not(feature = "no_function"))]
++        env: None,
++        typ,
++    }))
++}
++
++/// A value of a module an artifact carries: [`get_constant`] with the depth
++/// limit writing keeps to, [`MAX_VALUE_DEPTH`](super::embedded::MAX_VALUE_DEPTH)
++/// containers. It keeps its own stack of what is still open instead of
++/// recursing, so reading cannot exhaust the thread's whatever the input; the
++/// limit is for what is done with the value afterwards, copying and dropping
++/// it, which recurse.
++#[cfg(not(feature = "no_module"))]
++pub(super) fn get_value(
++    cursor: &mut Cursor,
++    strings_interner: &mut StringsInterner,
++) -> Result<Dynamic, ReadError> {
++    /// A value begun and not finished.
++    enum Open {
++        #[cfg(not(feature = "no_index"))]
++        Array {
++            left: u64,
++            items: rhai::Array,
++        },
++        #[cfg(not(feature = "no_object"))]
++        Map {
++            left: u64,
++            key: crate::Identifier,
++            map: rhai::Map,
++        },
++        FnPtr {
++            name: crate::ImmutableString,
++            left: u64,
++            curry: ThinVec<Dynamic>,
++        },
++        Tagged(crate::types::dynamic::Tag),
++    }
++
++    let mut open: Vec<Open> = Vec::new();
++    // Containers open, not counting tags.
++    let mut depth = 0usize;
++    loop {
++        if depth > super::embedded::MAX_VALUE_DEPTH {
++            return Err(ReadError::ValuesTooDeep);
++        }
++        // A container opens with a count, a map entry with its key; every
++        // other value is read whole.
++        let mut value = match cursor.peek() {
++            #[cfg(not(feature = "no_index"))]
++            Some(constant::ARRAY) => {
++                cursor.byte()?;
++                let left = cursor.uvarint()?;
++                if left > 0 {
++                    open.push(Open::Array {
++                        left,
++                        items: rhai::Array::new(),
++                    });
++                    depth += 1;
++                    continue;
++                }
++                Dynamic::from(rhai::Array::new())
++            }
++            #[cfg(not(feature = "no_object"))]
++            Some(constant::MAP) => {
++                cursor.byte()?;
++                let left = cursor.uvarint()?;
++                if left > 0 {
++                    let key = cursor.str()?.into();
++                    open.push(Open::Map {
++                        left,
++                        key,
++                        map: rhai::Map::new(),
++                    });
++                    depth += 1;
++                    continue;
++                }
++                Dynamic::from(rhai::Map::new())
++            }
++            Some(constant::FN_PTR) => {
++                cursor.byte()?;
++                let name = strings_interner.get(cursor.str()?);
++                let left = cursor.uvarint()?;
++                if left > 0 {
++                    open.push(Open::FnPtr {
++                        name,
++                        left,
++                        curry: ThinVec::new(),
++                    });
++                    depth += 1;
++                    continue;
++                }
++                fn_ptr(cursor, name, ThinVec::new())?
++            }
++            Some(constant::TAGGED) => {
++                cursor.byte()?;
++                if matches!(open.last(), Some(Open::Tagged(..))) {
++                    return Err(ReadError::UnknownTag {
++                        section: "constant",
++                        tag: constant::TAGGED,
++                    });
++                }
++                open.push(Open::Tagged(get_tag(cursor)?));
++                continue;
++            }
++            _ => get_constant(cursor, strings_interner, 0)?,
++        };
++
++        // Hand the finished value to what is open, closing each container it
++        // completes.
++        loop {
++            let Some(top) = open.pop() else {
++                return Ok(value);
++            };
++            match top {
++                Open::Tagged(tag) => {
++                    value.set_tag(tag);
++                }
++                #[cfg(not(feature = "no_index"))]
++                Open::Array { left, mut items } => {
++                    items.push(value);
++                    if left > 1 {
++                        open.push(Open::Array {
++                            left: left - 1,
++                            items,
++                        });
++                        break;
++                    }
++                    value = Dynamic::from(items);
++                    depth -= 1;
++                }
++                #[cfg(not(feature = "no_object"))]
++                Open::Map { left, key, mut map } => {
++                    map.insert(key, value);
++                    if left > 1 {
++                        let key = cursor.str()?.into();
++                        open.push(Open::Map {
++                            left: left - 1,
++                            key,
++                            map,
++                        });
++                        break;
++                    }
++                    value = Dynamic::from(map);
++                    depth -= 1;
++                }
++                Open::FnPtr {
++                    name,
++                    left,
++                    mut curry,
++                } => {
++                    curry.push(value);
++                    if left > 1 {
++                        open.push(Open::FnPtr {
++                            name,
++                            left: left - 1,
++                            curry,
++                        });
++                        break;
++                    }
++                    value = fn_ptr(cursor, name, curry)?;
++                    depth -= 1;
++                }
++            }
++        }
++    }
++}
++
+ /// Narrow a written bound back to this build's `INT`.
+ ///
+ /// The ABI fingerprint has already promised the widths agree, so this can only
+@@ -459,7 +735,7 @@ fn get_token(cursor: &mut Cursor) -> Result<Token, ReadError> {
+     })
+ }
+ 
+-fn get_constant(
++pub(super) fn get_constant(
+     cursor: &mut Cursor,
+     strings_interner: &mut StringsInterner,
+     depth: usize,
+@@ -549,6 +825,21 @@ fn get_constant(
+             Dynamic::from(start..=bounded_int(cursor.ivarint()?)?)
+         }
+ 
++        // The tag wraps a value at the same level, and never another tag, so
++        // the depth limit still bounds how far this recurses.
++        constant::TAGGED => {
++            let tag = get_tag(cursor)?;
++            if cursor.peek() == Some(constant::TAGGED) {
++                return Err(ReadError::UnknownTag {
++                    section: "constant",
++                    tag: constant::TAGGED,
++                });
++            }
++            let mut value = get_constant(cursor, strings_interner, depth)?;
++            value.set_tag(tag);
++            value
++        }
++
+         constant::FN_PTR => {
+             let name = strings_interner.get(cursor.str()?);
+             let count = cursor.uvarint()?;
+@@ -556,30 +847,7 @@ fn get_constant(
+             for _ in 0..count {
+                 curry.push(get_constant(cursor, strings_interner, depth + 1)?);
+             }
+-            let typ = match cursor.byte()? {
+-                constant::FN_PTR_TYPE_NORMAL => FnPtrType::Normal,
+-                #[cfg(not(feature = "no_function"))]
+-                constant::FN_PTR_TYPE_SCRIPT => {
+-                    let num_params = cursor.uvarint()? as usize;
+-                    FnPtrType::Script {
+-                        num_params,
+-                        hash: crate::calc_fn_hash(None, &name, num_params),
+-                    }
+-                }
+-                tag => {
+-                    return Err(ReadError::UnknownTag {
+-                        section: "constant",
+-                        tag,
+-                    })
+-                }
+-            };
+-            Dynamic::from(FnPtr {
+-                name,
+-                curry,
+-                #[cfg(not(feature = "no_function"))]
+-                env: None,
+-                typ,
+-            })
++            fn_ptr(cursor, name, curry)?
+         }
+ 
+         #[cfg(not(feature = "no_index"))]
+diff --git a/src/grain/format/write.rs b/src/grain/format/write.rs
+index 5ac69c4589d3e879502215bcc0aa494dcfe9ff41..ce050eb71a057d0106c58ec8e1d2b7201a6b1777 100644
+--- a/src/grain/format/write.rs
++++ b/src/grain/format/write.rs
+@@ -54,6 +54,16 @@ pub enum WriteError {
+         /// The token's syntax
+         token: String,
+     },
++    /// A module the program carries from
++    /// [`Engine::compile_into_self_contained`][crate::Engine::compile_into_self_contained]
++    /// holds something that has no meaning in another process, or functions
++    /// that cannot be written.
++    UnserializableModule {
++        /// The path the program imports the module by
++        path: String,
++        /// What stopped it, and where in the module
++        reason: String,
++    },
+ }
+ 
+ impl core::fmt::Display for WriteError {
+@@ -78,6 +88,9 @@ impl core::fmt::Display for WriteError {
+             Self::AmbiguousToken { token } => {
+                 write!(f, "operator token `{token}` does not survive a round trip")
+             }
++            Self::UnserializableModule { path, reason } => {
++                write!(f, "embedded module `{path}` cannot be written: {reason}")
++            }
+         }
+     }
+ }
+@@ -89,7 +102,44 @@ pub(super) enum Positions {
+     Strip,
+ }
+ 
++/// Encode `program`, with the modules it carries.
+ pub(super) fn write(program: &Program, positions: Positions) -> Result<Vec<u8>, WriteError> {
++    #[cfg(not(feature = "no_module"))]
++    {
++        if let Some((path, reason)) = program.unwritable_module() {
++            return Err(WriteError::UnserializableModule {
++                path: path.clone(),
++                reason: reason.clone(),
++            });
++        }
++        if let Some(embedded) = program.embedded() {
++            let mut section = Vec::new();
++            embedded
++                .encode(&mut section, positions)
++                .map_err(|(path, reason)| WriteError::UnserializableModule { path, reason })?;
++            return encode(program, positions, Some(&section));
++        }
++    }
++
++    encode(program, positions, None)
++}
++
++/// Encode a module's functions: an artifact of their own, carrying no modules
++/// itself, since the imports the functions need travel beside it.
++#[cfg(not(feature = "no_module"))]
++pub(super) fn write_functions(
++    program: &Program,
++    positions: Positions,
++) -> Result<Vec<u8>, WriteError> {
++    encode(program, positions, None)
++}
++
++/// The artifact itself, with the embedded-modules section if there is one.
++fn encode(
++    program: &Program,
++    positions: Positions,
++    modules: Option<&[u8]>,
++) -> Result<Vec<u8>, WriteError> {
+     // Refuse before encoding anything, so a rejection cannot leave a caller
+     // holding a half-written buffer that happens to parse.
+     #[cfg(not(feature = "no_ast"))]
+@@ -111,10 +161,19 @@ pub(super) fn write(program: &Program, positions: Positions) -> Result<Vec<u8>,
+     out.extend_from_slice(&MAGIC);
+     out.extend_from_slice(&VERSION.to_le_bytes());
+ 
++    // The bit that says modules travel is set from the section rather than
++    // trusted, so it cannot promise one that is not there.
++    #[allow(unused_mut)]
++    let mut caps = program.caps();
++    #[cfg(not(feature = "no_module"))]
++    caps.set(super::Caps::EMBEDDED_MODULES, modules.is_some());
++    #[cfg(feature = "no_module")]
++    let _ = modules;
++
+     let abi = Abi::host();
+     out.push(abi.int_bytes);
+     out.push(abi.float_bytes);
+-    out.extend_from_slice(&program.caps().bits().to_le_bytes());
++    out.extend_from_slice(&caps.bits().to_le_bytes());
+ 
+     // All artifacts must know their debug ID in case they are stripped
+     out.extend_from_slice(&program.debug_id().to_le_bytes());
+@@ -187,6 +246,11 @@ pub(super) fn write(program: &Program, positions: Positions) -> Result<Vec<u8>,
+     put_uvarint(&mut out, code.len() as u64);
+     out.extend_from_slice(code);
+ 
++    // Ahead of the position table, which stays last.
++    if let Some(section) = modules {
++        out.extend_from_slice(section);
++    }
++
+     // Last, and length-prefixed, so removing it is a truncation rather than a
+     // re-encode — and so a reader that finds nothing there is reading a
+     // deliberately stripped artifact, not a damaged one.
+@@ -377,7 +441,15 @@ fn put_assign_op(out: &mut Vec<u8>, entry: &AssignOp) -> Result<(), WriteError>
+ /// The accepted set is `compile::poolable::is_poolable`'s, which the compiler
+ /// already applies when filling the pool — so a rejection here means the two
+ /// have drifted apart, not that a script did something exotic.
+-fn put_constant(out: &mut Vec<u8>, value: &Dynamic) -> Result<(), String> {
++pub(super) fn put_constant(out: &mut Vec<u8>, value: &Dynamic) -> Result<(), String> {
++    // A script can read a value's tag, and a module's variables keep theirs.
++    if value.tag() != 0 {
++        out.push(constant::TAGGED);
++        put_ivarint(out, i64::from(value.tag()));
++        let mut plain = value.clone();
++        plain.set_tag(0);
++        return put_constant(out, &plain);
++    }
+     if value.is_unit() {
+         out.push(constant::UNIT);
+         return Ok(());
+diff --git a/src/grain/pos/mod.rs b/src/grain/pos/mod.rs
+index ddd28bb849dd5c01806675f8a8e92e9de819d25c..f5d364c10b13de77406649431c4d2a9efa589633 100644
+--- a/src/grain/pos/mod.rs
++++ b/src/grain/pos/mod.rs
+@@ -156,6 +156,30 @@ pub fn check(table: &[u8]) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// Every entry of a table, by address.
++///
++/// # Errors
++///
++/// As [`check`].
++#[cfg(not(feature = "no_module"))]
++pub(crate) fn decode(table: &[u8]) -> Result<alloc::vec::Vec<(u32, Site)>, Error> {
++    check(table)?;
++
++    let mut at = 0usize;
++    let count = varint::u32(table, &mut at)?;
++    let mut entries = alloc::vec::Vec::with_capacity(count as usize);
++    let mut current = 0u32;
++    for _ in 0..count {
++        current = current
++            .checked_add(varint::u32(table, &mut at)?)
++            .ok_or(Error::Overflow)?;
++        let line = varint::u32(table, &mut at)?;
++        let column = varint::u32(table, &mut at)?;
++        entries.push((current, Site { line, column }));
++    }
++    Ok(entries)
++}
++
+ /// Build a table from sites in ascending address order.
+ ///
+ /// Entries with a zero line are dropped: they carry no information, and
+diff --git a/src/grain/program.rs b/src/grain/program.rs
+index 3cb7192e9cc37e5dc1001ba5a96d9fcbd058ca57..3665a8399bf92a8e76fbe0b7a465293c1f58184c 100644
+--- a/src/grain/program.rs
++++ b/src/grain/program.rs
+@@ -86,6 +86,7 @@ pub type SharedProgram = Shared<Program<'static>>;
+ /// [`AST`]: crate::AST
+ /// [`Engine`]: crate::Engine
+ /// [`Vm`]: crate::grain::Vm
++#[derive(Clone)]
+ pub struct Program<'a> {
+     /// The capabilities required by this program's instructions.
+     caps: Caps,
+@@ -174,8 +175,161 @@ pub struct Program<'a> {
+     #[cfg(not(feature = "no_module"))]
+     resolver: Option<Shared<StaticModuleResolver>>,
+ 
++    /// The modules an artifact carried, as it carried them: `resolver` is
++    /// built from these, and built again when their diagnostics are taken out
++    /// or put back. `None` for a program that did not come from an artifact
++    /// carrying modules.
++    #[cfg(not(feature = "no_module"))]
++    embedded: Option<Shared<crate::grain::format::Embedded>>,
++
++    /// The path of a module this program imports that no artifact can carry,
++    /// and why, so writing can refuse with it. `None` when every module can
++    /// be carried.
++    #[cfg(not(feature = "no_module"))]
++    unwritable_module: Option<(String, String)>,
++
++    /// Whether this program runs the modules `embedded` builds: true for one
++    /// read from an artifact, false for one compiled here, which runs the
++    /// modules it was compiled against.
++    #[cfg(not(feature = "no_module"))]
++    runs_embedded: bool,
++
++    /// Where this program's instructions and chain slots sit among those of
++    /// the artifact that carried it. Zero, except for the functions of a
++    /// module an artifact carried, whose code is laid out after the program
++    /// carrying them. A failing frame reports its address from here, so one
++    /// [`Sidecar`] resolves every frame of a trace.
++    origin: Origin,
++
+     /// Names the script in error messages and `NativeCallContext::call_source`.
+     source: Option<ImmutableString>,
++
++    /// This program shared, with its functions as wrappers, for a run that
++    /// lets the modules it imports call back into it. See [`Callbacks`].
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_function"))]
++    callbacks: Callbacks,
++
++    /// The modules a compiled program imports, as an artifact would carry them.
++    /// See [`Gathered`].
++    #[cfg(not(feature = "no_module"))]
++    gathered: Gathered,
++
++    /// Where each function's body ends. See [`FunctionEnds`].
++    #[cfg(feature = "debugging")]
++    function_ends: FunctionEnds,
++
++    /// Whether this program's functions find what they call by name in their
++    /// caller's library rather than among themselves, as Rhai's do when they
++    /// belong to a module and come with no environment.
++    #[cfg(not(feature = "no_module"))]
++    free_calls: bool,
++}
++
++/// The address of each function's last instruction, by the address its body
++/// starts at, found for all of them the first time a debugger hears a call end.
++/// The instructions never change once a [`Program`] is built.
++#[cfg(feature = "debugging")]
++#[derive(Default)]
++struct FunctionEnds(once_cell::race::OnceBox<Vec<(u32, Option<u32>)>>);
++
++#[cfg(feature = "debugging")]
++impl Clone for FunctionEnds {
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++/// The modules a compiled [`Program`] imports, gathered the way an artifact
++/// carries them only the first time something needs them that way: writing it,
++/// its diagnostics or its debug ID. Running it never does, since a compiled
++/// program runs the modules it was compiled against.
++///
++/// A clone gathers again if it needs to, as a program changed in place would.
++#[cfg(not(feature = "no_module"))]
++#[derive(Default)]
++struct Gathered {
++    /// Whether this program imports modules that `embedded` does not hold yet.
++    pending: bool,
++    once: once_cell::race::OnceBox<Gathering>,
++}
++
++#[cfg(not(feature = "no_module"))]
++impl Clone for Gathered {
++    fn clone(&self) -> Self {
++        Self {
++            pending: self.pending,
++            once: once_cell::race::OnceBox::new(),
++        }
++    }
++}
++
++/// What gathering a [`Program`]'s modules found.
++#[cfg(not(feature = "no_module"))]
++struct Gathering {
++    embedded: Option<Shared<crate::grain::format::Embedded>>,
++    /// The path of a module no artifact can carry, and why.
++    unwritable_module: Option<(String, String)>,
++    /// The program's debug ID, the modules' functions included.
++    debug_id: u128,
++}
++
++/// A [`Program`] shared, with wrappers for its functions, made the first time a
++/// run needs them and kept for the next: a module the program imports may call
++/// back into it, and the wrappers need a program of their own to call.
++///
++/// A clone starts empty, as does a program changed in place: what was made
++/// copied the program as it then was.
++#[cfg(not(feature = "no_module"))]
++#[cfg(not(feature = "no_function"))]
++#[derive(Default)]
++struct Callbacks(once_cell::race::OnceBox<(SharedProgram, crate::SharedModule)>);
++
++#[cfg(not(feature = "no_module"))]
++#[cfg(not(feature = "no_function"))]
++impl Clone for Callbacks {
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++/// The entries of one pool that are kept, numbered afresh in the order they
++/// are first referred to.
++#[cfg(not(feature = "no_module"))]
++#[cfg(not(feature = "no_ast"))]
++#[cfg(not(feature = "no_function"))]
++#[derive(Default)]
++struct Kept {
++    /// Each kept entry's new index, by its old one.
++    new: std::collections::BTreeMap<u32, u32>,
++    /// Each kept entry's old index, by its new one.
++    old: Vec<u32>,
++}
++
++#[cfg(not(feature = "no_module"))]
++#[cfg(not(feature = "no_ast"))]
++#[cfg(not(feature = "no_function"))]
++impl Kept {
++    /// The new index of the entry at `old`, kept from now on.
++    fn keep(&mut self, old: u32) -> u32 {
++        if let Some(&new) = self.new.get(&old) {
++            return new;
++        }
++        let new = self.old.len() as u32;
++        self.old.push(old);
++        self.new.insert(old, new);
++        new
++    }
++}
++
++/// Where a [`Program`]'s instructions and chain slots begin, among all of
++/// those in the artifact that carried it.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct Origin {
++    /// Added to every instruction address a failing frame reports.
++    pub address: u32,
++    /// Added to every chain slot a failing frame reports.
++    pub slot: u32,
+ }
+ 
+ /// A summary rather than a dump: the library alone would render every script
+@@ -263,6 +417,8 @@ pub(crate) struct Parts<'a> {
+     pub lib: Option<SharedModule>,
+     #[cfg(not(feature = "no_module"))]
+     pub resolver: Option<Shared<StaticModuleResolver>>,
++    #[cfg(not(feature = "no_module"))]
++    pub embedded: Option<Shared<crate::grain::format::Embedded>>,
+     pub source: Option<ImmutableString>,
+ }
+ 
+@@ -286,6 +442,9 @@ impl<'a> Program<'a> {
+             )
+         });
+ 
++        #[cfg(not(feature = "no_module"))]
++        let runs_embedded = parts.embedded.is_some();
++
+         let mut program = Self {
+             caps,
+             code,
+@@ -307,7 +466,23 @@ impl<'a> Program<'a> {
+             lib: parts.lib,
+             #[cfg(not(feature = "no_module"))]
+             resolver: parts.resolver,
++            #[cfg(not(feature = "no_module"))]
++            embedded: parts.embedded,
++            #[cfg(not(feature = "no_module"))]
++            unwritable_module: None,
++            #[cfg(not(feature = "no_module"))]
++            runs_embedded,
++            origin: Origin::default(),
+             source: parts.source,
++            #[cfg(not(feature = "no_module"))]
++            #[cfg(not(feature = "no_function"))]
++            callbacks: Callbacks::default(),
++            #[cfg(not(feature = "no_module"))]
++            gathered: Gathered::default(),
++            #[cfg(feature = "debugging")]
++            function_ends: FunctionEnds::default(),
++            #[cfg(not(feature = "no_module"))]
++            free_calls: false,
+         };
+         program.recompute_max_stack();
+         program
+@@ -338,8 +513,511 @@ impl<'a> Program<'a> {
+             lib: self.lib,
+             #[cfg(not(feature = "no_module"))]
+             resolver: self.resolver,
++            #[cfg(not(feature = "no_module"))]
++            embedded: self.embedded,
++            #[cfg(not(feature = "no_module"))]
++            unwritable_module: self.unwritable_module,
++            #[cfg(not(feature = "no_module"))]
++            runs_embedded: self.runs_embedded,
++            origin: self.origin,
+             source: self.source,
++            #[cfg(not(feature = "no_module"))]
++            #[cfg(not(feature = "no_function"))]
++            callbacks: Callbacks::default(),
++            #[cfg(not(feature = "no_module"))]
++            gathered: self.gathered,
++            #[cfg(feature = "debugging")]
++            function_ends: self.function_ends,
++            #[cfg(not(feature = "no_module"))]
++            free_calls: self.free_calls,
++        }
++    }
++
++    /// Note that the modules this program imports are to be gathered into the
++    /// form an artifact carries them in, the first time something needs them
++    /// that way (see [`Gathered`]), so the program's diagnostics and debug ID
++    /// and every artifact written from it agree. The program itself still runs
++    /// the modules it was compiled against.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    pub(crate) fn embed_modules(&mut self) {
++        self.gathered.pending = self
++            .resolver
++            .as_ref()
++            .map_or(false, |resolver| !resolver.is_empty());
++    }
++
++    /// The modules this program imports as an artifact carries them, gathered
++    /// now if nothing has needed them yet. `None` when there is nothing to
++    /// gather, or it has been moved into the program already.
++    #[cfg(not(feature = "no_module"))]
++    fn gathering(&self) -> Option<&Gathering> {
++        if !self.gathered.pending {
++            return None;
++        }
++        #[cfg(not(feature = "no_ast"))]
++        return self.resolver.as_ref().map(|resolver| {
++            self.gathered
++                .once
++                .get_or_init(|| Box::new(self.gather(resolver)))
++        });
++        // Nothing compiles a program to gather for without the AST.
++        #[cfg(feature = "no_ast")]
++        return self.gathered.once.get();
++    }
++
++    /// Gather the modules. A module no artifact can carry is kept as the
++    /// reason for [`Program::write`] to refuse.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    fn gather(&self, resolver: &Shared<StaticModuleResolver>) -> Gathering {
++        let end = Origin {
++            address: self.code_len() as u32,
++            slot: self.slot_count(),
++        };
++
++        match crate::grain::format::Embedded::collect(resolver, end) {
++            Ok(embedded) => {
++                // The modules' functions are part of what this program's
++                // diagnostics name.
++                let (positions, chains) = self.diagnostics_with(&embedded);
++                Gathering {
++                    debug_id: crate::grain::format::debug_id(&positions, &chains),
++                    embedded: Some(Shared::new(embedded)),
++                    unwritable_module: None,
++                }
++            }
++            Err(refusal) => Gathering {
++                embedded: None,
++                unwritable_module: Some(refusal),
++                debug_id: self.debug_id,
++            },
++        }
++    }
++
++    /// Move what gathering found into the program itself, before it is changed
++    /// in place.
++    #[cfg(not(feature = "no_module"))]
++    fn settle_gathering(&mut self) {
++        let Some((embedded, unwritable_module, debug_id)) = self.gathering().map(|gathering| {
++            (
++                gathering.embedded.clone(),
++                gathering.unwritable_module.clone(),
++                gathering.debug_id,
++            )
++        }) else {
++            return;
++        };
++        self.embedded = embedded;
++        self.unwritable_module = unwritable_module;
++        self.debug_id = debug_id;
++        self.gathered = Gathered::default();
++    }
++
++    /// This program's functions alone, for a module made by running it: its
++    /// top-level code has already run, so none of it is kept, nor anything only
++    /// that code used. The functions' instructions are laid out again after a
++    /// main chunk that just returns, and every pool keeps only the entries
++    /// they refer to.
++    ///
++    /// `Ok(None)` when a function cannot be carried this way: one that still
++    /// evaluates a fragment, or a function Rhai's own copy holds uncompiled.
++    /// The program is then carried whole, and writing it refuses with what
++    /// that function is.
++    ///
++    /// # Errors
++    ///
++    /// Why the functions could not be laid out again: an instruction, a jump
++    /// target or a pool entry that does not hold together. The program is
++    /// malformed, so there is nothing to fall back on.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn without_main(&self) -> Result<Option<Program<'static>>, String> {
++        use crate::grain::bytecode::code::{decode, width};
++        use crate::grain::bytecode::Op;
++
++        // Rhai's own copy of the functions is there for the fragments to call;
++        // without them it is needed only for a function left uncompiled.
++        if let Some(lib) = &self.lib {
++            if lib.iter_script_fn().any(|(_, _, name, arity, def)| {
++                // A method for a receiver type is matched with its type too.
++                #[cfg(not(feature = "no_object"))]
++                let this_type = def.this_type.as_deref();
++                #[cfg(feature = "no_object")]
++                let this_type: Option<&str> = {
++                    let _ = def;
++                    None
++                };
++                !self.functions.iter().any(|f| {
++                    f.params.len() == arity
++                        && self.name(f.name) == Some(name)
++                        && f.this_type.and_then(|t| self.name(t)) == this_type
++                })
++            }) {
++                return Ok(None);
++            }
+         }
++
++        let malformed = || "its functions could not be laid out again".to_string();
++        let code: &[u8] = &self.code;
++        for function in &self.functions {
++            let mut at = function.chunk.entry() as usize;
++            while at < function.chunk.end() as usize {
++                if matches!(decode(code, at).ok_or_else(malformed)?, Op::EvalAst { .. }) {
++                    return Ok(None);
++                }
++                at += width(code, at).ok_or_else(malformed)?;
++            }
++        }
++
++        self.functions_laid_out().map(Some).ok_or_else(malformed)
++    }
++
++    /// Give the instruction each function's body ends with the position `end`
++    /// has for that function, where it has none: the place Rhai reports a
++    /// call into the function as finished. Only the functions of a module an
++    /// artifact carries get this, so a program without modules keeps its bytes.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn mark_function_ends(
++        &mut self,
++        end: impl Fn(&str, usize, Option<&str>) -> Option<crate::Position>,
++    ) {
++        let ends: Vec<_> = self
++            .functions
++            .iter()
++            .filter_map(|function| {
++                let this_type = function.this_type.and_then(|t| self.name(t));
++                let pos = end(self.name(function.name)?, function.params.len(), this_type)?;
++                Some((self.last_instruction(function.chunk)?, pos))
++            })
++            .collect();
++        self.positions = self.positions.with(ends);
++    }
++
++    /// The address of the last instruction in `chunk`: the `Return` a body
++    /// ends with. `None` if the chunk does not decode.
++    #[cfg(any(
++        feature = "debugging",
++        all(
++            not(feature = "no_module"),
++            not(feature = "no_ast"),
++            not(feature = "no_function")
++        )
++    ))]
++    pub(crate) fn last_instruction(&self, chunk: Chunk) -> Option<u32> {
++        use crate::grain::bytecode::code::width;
++
++        let code: &[u8] = &self.code;
++        let (mut at, end) = (chunk.entry() as usize, chunk.end() as usize);
++        let mut last = None;
++        while at < end {
++            last = Some(at as u32);
++            at += width(code, at).filter(|&width| width > 0)?;
++        }
++        last
++    }
++
++    /// [`Program::last_instruction`] of a function's body, found for every
++    /// function at once the first time one is asked for.
++    #[cfg(feature = "debugging")]
++    pub(crate) fn function_end(&self, chunk: Chunk) -> Option<u32> {
++        let ends = self.function_ends.0.get_or_init(|| {
++            let mut ends: Vec<_> = self
++                .functions
++                .iter()
++                .map(|function| {
++                    (
++                        function.chunk.entry(),
++                        self.last_instruction(function.chunk),
++                    )
++                })
++                .collect();
++            ends.sort_unstable_by_key(|&(entry, _)| entry);
++            Box::new(ends)
++        });
++        match ends.binary_search_by_key(&chunk.entry(), |&(entry, _)| entry) {
++            Ok(index) => ends[index].1,
++            Err(_) => self.last_instruction(chunk),
++        }
++    }
++
++    /// [`Program::without_main`] for a program whose every function is
++    /// compiled, or `None` if its code does not hold together.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(not(feature = "no_function"))]
++    fn functions_laid_out(&self) -> Option<Program<'static>> {
++        use crate::grain::bytecode::code::{assemble, decode, resolve_switch_targets, width};
++        use crate::grain::bytecode::{Op, Receiver, Root, Step, Tail};
++
++        // Every function's instructions in order, after the new main chunk,
++        // and the index each old address now has: jumps name addresses.
++        let code: &[u8] = &self.code;
++        let mut ops = vec![Op::Return];
++        let mut index_of = vec![u32::MAX; code.len() + 1];
++        let mut spans = Vec::with_capacity(self.functions.len());
++        for function in &self.functions {
++            let first = ops.len();
++            let (entry, end) = (
++                function.chunk.entry() as usize,
++                function.chunk.end() as usize,
++            );
++            let mut at = entry;
++            while at < end {
++                *index_of.get_mut(at)? = ops.len() as u32;
++                ops.push(decode(code, at)?);
++                at += width(code, at)?;
++            }
++            *index_of.get_mut(end)? = ops.len() as u32;
++            spans.push((first, ops.len()));
++        }
++        let to = |at: u32| {
++            index_of
++                .get(at as usize)
++                .copied()
++                .filter(|&index| index != u32::MAX)
++        };
++
++        let mut consts = Kept::default();
++        let mut names = Kept::default();
++        let mut tokens = Kept::default();
++        let mut assign_ops = Kept::default();
++        let mut chains = Kept::default();
++        let mut switches = Kept::default();
++        let mut custom_syntax = Kept::default();
++
++        for op in &mut ops {
++            match op {
++                Op::Const(index) => *index = consts.keep(*index),
++                Op::LoadNamed(name)
++                | Op::ShareNamed(name)
++                | Op::LoadSharedNamed(name)
++                | Op::MakeClosure(name)
++                | Op::DeclareLocal { name, .. }
++                | Op::ExportLocal { alias: name, .. }
++                | Op::Import { alias: name, .. } => *name = names.keep(*name),
++                Op::ExportNamed { name, alias } => {
++                    *name = names.keep(*name);
++                    *alias = names.keep(*alias);
++                }
++                Op::AssignNamed { name, op }
++                | Op::AssignLocal {
++                    var_name: name, op, ..
++                } => {
++                    *name = names.keep(*name);
++                    if let Some(op) = op {
++                        *op = assign_ops.keep(*op);
++                    }
++                }
++                Op::AssignThis { op: Some(op) } => *op = assign_ops.keep(*op),
++                Op::Call { name, op, .. } => {
++                    *name = names.keep(*name);
++                    if let Some(op) = op {
++                        *op = tokens.keep(*op);
++                    }
++                }
++                Op::CallRef { name, receiver, .. } => {
++                    *name = names.keep(*name);
++                    if let Receiver::Named(name) = receiver {
++                        *name = names.keep(*name);
++                    }
++                }
++                Op::CallFnPtr {
++                    receiver: Some(Receiver::Named(name)),
++                    ..
++                } => *name = names.keep(*name),
++                Op::Chain(index) => *index = chains.keep(*index),
++                Op::Switch(index) => *index = switches.keep(*index),
++                Op::CustomSyntax(index) => *index = custom_syntax.keep(*index),
++                Op::PushHandler { target, catch_var } => {
++                    *target = to(*target)?;
++                    if let Some(name) = catch_var {
++                        *name = names.keep(*name);
++                    }
++                }
++                Op::Jump(target)
++                | Op::JumpIfTrue { target }
++                | Op::JumpIfFalse { target }
++                | Op::SkipIfNotUnit { target }
++                | Op::IterNext { exit: target, .. } => *target = to(*target)?,
++                // Nothing in a pool and nowhere to jump. Listed, not left to a
++                // wildcard, so an instruction added with such an operand
++                // cannot be laid out without being renumbered here.
++                Op::Unit
++                | Op::Bool(..)
++                | Op::LoadLocal(..)
++                | Op::StoreLocal { .. }
++                | Op::Pop
++                | Op::Rotate(..)
++                | Op::Share(..)
++                | Op::LoadShared(..)
++                | Op::StoreShared(..)
++                | Op::LoadThis
++                | Op::LoadThisShared
++                | Op::RequireThis
++                | Op::AssignThis { op: None }
++                | Op::IsShared
++                | Op::MakeFnPtr
++                | Op::Curry(..)
++                | Op::CallFnPtr {
++                    receiver: None | Some(Receiver::Local(..) | Receiver::This),
++                    ..
++                }
++                | Op::InterpolateStart
++                | Op::InterpolateAppend
++                | Op::InterpolateEnd
++                | Op::MakeArray(..)
++                | Op::MakeMap(..)
++                | Op::CheckSize { .. }
++                | Op::UnwindTo(..)
++                | Op::Tick
++                | Op::Checkpoint
++                | Op::Statement { .. }
++                | Op::PopHandler
++                | Op::IterInit
++                | Op::IterDrop
++                | Op::Throw
++                | Op::CheckModules
++                | Op::Return => (),
++                // Its fragment is the program's, and stays with it.
++                Op::EvalAst { .. } => return None,
++            }
++        }
++
++        // The entries kept refer to other pools in turn. Chains come before
++        // the op-assignments, which a chain's tail can name.
++        let mut kept_chains = Vec::with_capacity(chains.old.len());
++        for &old in &chains.old {
++            let mut chain = self.chains.get(old as usize)?.clone();
++            if let Root::Local { name, .. } | Root::Named { name, .. } = &mut chain.root {
++                *name = names.keep(*name);
++            }
++            for step in &mut chain.steps {
++                match step {
++                    Step::Property {
++                        name,
++                        getter,
++                        setter,
++                        ..
++                    } => {
++                        *name = names.keep(*name);
++                        *getter = names.keep(*getter);
++                        *setter = names.keep(*setter);
++                    }
++                    Step::Method { name, .. } => *name = names.keep(*name),
++                    Step::Index { .. } => (),
++                }
++            }
++            if let Tail::Assign { op: Some(op) } = &mut chain.tail {
++                *op = assign_ops.keep(*op);
++            }
++            kept_chains.push(chain);
++        }
++        let mut kept_switches = Vec::with_capacity(switches.old.len());
++        for &old in &switches.old {
++            let mut switch = self.switches.get(old as usize)?.clone();
++            if let Some(cases) = &mut switch.cases {
++                for (target, value) in cases.values_mut() {
++                    *target = to(*target)?;
++                    *value = consts.keep(*value);
++                }
++            }
++            for range in &mut switch.ranges {
++                range.target = to(range.target)?;
++            }
++            switch.default = to(switch.default)?;
++            kept_switches.push(switch);
++        }
++        let mut kept_custom_syntax = Vec::with_capacity(custom_syntax.old.len());
++        for &old in &custom_syntax.old {
++            let mut site = self.custom_syntax.get(old as usize)?.clone();
++            site.key = names.keep(site.key);
++            site.state = consts.keep(site.state);
++            for (chunk, literal) in &mut site.inputs {
++                *chunk = Chunk::new(to(chunk.entry())?, to(chunk.end())?, chunk.max_stack());
++                if let Some(literal) = literal {
++                    *literal = consts.keep(*literal);
++                }
++            }
++            kept_custom_syntax.push(site);
++        }
++        let mut kept_assign_ops = Vec::with_capacity(assign_ops.old.len());
++        for &old in &assign_ops.old {
++            let mut entry = self.assign_ops.get(old as usize)?.clone();
++            entry.op_assign_name = names.keep(entry.op_assign_name);
++            entry.op_name = names.keep(entry.op_name);
++            kept_assign_ops.push(entry);
++        }
++        let mut functions = self.functions.clone();
++        for function in &mut functions {
++            function.name = names.keep(function.name);
++            for param in &mut function.params {
++                *param = names.keep(*param);
++            }
++            if let Some(this_type) = &mut function.this_type {
++                *this_type = names.keep(*this_type);
++            }
++        }
++
++        // Jump targets are instruction indices until assembled.
++        let (bytes, offsets) = assemble(&ops).ok()?;
++        resolve_switch_targets(&mut kept_switches, &offsets).ok()?;
++        let at = |index: u32| offsets.get(index as usize).copied();
++        for site in &mut kept_custom_syntax {
++            for (chunk, _) in &mut site.inputs {
++                *chunk = Chunk::new(at(chunk.entry())?, at(chunk.end())?, chunk.max_stack());
++            }
++        }
++        for (function, &(first, end)) in functions.iter_mut().zip(&spans) {
++            function.chunk = Chunk::new(
++                at(first as u32)?,
++                at(end as u32)?,
++                function.chunk.max_stack(),
++            );
++        }
++
++        let mut program = self.clone().into_owned();
++        program.code = Code::Owned(bytes);
++        program.main = Chunk::new(0, at(1)?, 0);
++        program.functions = functions;
++        program.positions = self.positions.moved(|old| at(to(old)?));
++        program.consts = consts
++            .old
++            .iter()
++            .map(|&old| self.consts.get(old as usize).cloned())
++            .collect::<Option<_>>()?;
++        program.names = Strings::new(
++            names
++                .old
++                .iter()
++                .map(|&old| self.names.get(old))
++                .collect::<Option<Vec<_>>>()?,
++        );
++        program.tokens = tokens
++            .old
++            .iter()
++            .map(|&old| self.tokens.get(old as usize).cloned())
++            .collect::<Option<_>>()?;
++        program.assign_ops = kept_assign_ops;
++        program.chains = kept_chains;
++        program.switches = kept_switches;
++        program.custom_syntax = kept_custom_syntax;
++        program.residuals.clear();
++        program.lib = None;
++        program.recompute_max_stack();
++        Some(program)
++    }
++
++    /// The path of a module this program imports that no artifact can carry,
++    /// and why.
++    #[cfg(not(feature = "no_module"))]
++    pub(crate) fn unwritable_module(&self) -> Option<&(String, String)> {
++        self.unwritable_module
++            .as_ref()
++            .or_else(|| self.gathering()?.unwritable_module.as_ref())
+     }
+ 
+     /// Convert the [`Program`] into a shared, read-only version.
+@@ -436,6 +1114,28 @@ impl<'a> Program<'a> {
+         self.caps
+     }
+ 
++    /// Whether anything this program's code names (a call, a function pointer,
++    /// `is_def_fn`, a function used as a value) can reach one of its own
++    /// functions. Not for functions that, like those of a module with no
++    /// environment, find all of that in their caller's library. Every lookup
++    /// by name below answers `None` for such a program.
++    #[inline(always)]
++    #[must_use]
++    pub(crate) fn binds_calls(&self) -> bool {
++        #[cfg(not(feature = "no_module"))]
++        return !self.free_calls;
++        #[cfg(feature = "no_module")]
++        return true;
++    }
++
++    /// Make this program's functions find what they call by name in their
++    /// caller's library, as Rhai's do when they come with no environment.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn free_calls(&mut self) {
++        self.free_calls = true;
++    }
++
+     /// _(internals)_ The compiled script functions.
+     /// Exported under the `internals` feature only.
+     #[expose_under_internals]
+@@ -510,6 +1210,9 @@ impl<'a> Program<'a> {
+     #[expose_under_internals]
+     #[inline(always)]
+     fn function(&self, name: u32, argc: usize) -> Option<&Function> {
++        if !self.binds_calls() {
++            return None;
++        }
+         self.functions
+             .iter()
+             .find(|f| f.name == name && f.params.len() == argc && f.this_type.is_none())
+@@ -527,6 +1230,9 @@ impl<'a> Program<'a> {
+     /// wins, and an untyped one of the same name and arity is the fallback —
+     /// Rhai's order, minus the hashing.
+     pub(crate) fn method(&self, name: u32, argc: usize, typed: &str) -> Option<&Function> {
++        if !self.binds_calls() {
++            return None;
++        }
+         let matching = |f: &&Function| f.name == name && f.params.len() == argc;
+ 
+         // Nearly every program has no typed method at all, and this is a linear
+@@ -552,6 +1258,9 @@ impl<'a> Program<'a> {
+     /// A linear scan, which at these sizes beats a map and
+     /// keeps the common indexed lookup untouched.
+     pub(crate) fn function_name_index(&self, name: &str, argc: usize) -> Option<u32> {
++        if !self.binds_calls() {
++            return None;
++        }
+         self.functions
+             .iter()
+             .find(|f| {
+@@ -565,6 +1274,9 @@ impl<'a> Program<'a> {
+     /// A linear scan, which at these sizes beats a map and
+     /// keeps the common indexed lookup untouched.
+     pub(crate) fn function_named(&self, name: &str, argc: usize) -> Option<&Function> {
++        if !self.binds_calls() {
++            return None;
++        }
+         self.functions.iter().find(|f| {
+             f.params.len() == argc && f.this_type.is_none() && self.name(f.name) == Some(name)
+         })
+@@ -684,6 +1396,10 @@ impl<'a> Program<'a> {
+     #[inline(always)]
+     #[must_use]
+     pub fn debug_id(&self) -> u128 {
++        #[cfg(not(feature = "no_module"))]
++        if let Some(gathering) = self.gathering() {
++            return gathering.debug_id;
++        }
+         self.debug_id
+     }
+ 
+@@ -692,16 +1408,37 @@ impl<'a> Program<'a> {
+     /// See [`Program::attach_positions`] for the inverse.
+     #[inline]
+     pub fn strip_positions(&mut self) -> Sidecar {
++        #[cfg(not(feature = "no_module"))]
++        self.settle_gathering();
+         let sidecar = self.sidecar();
++        self.forget_callbacks();
++
++        self.strip_own_positions();
++
++        // And from the functions of the modules it carries, which it runs from
++        // now on, as an artifact written stripped would: their frames report
++        // no positions and appear in its fault traces.
++        #[cfg(not(feature = "no_module"))]
++        if let Some(embedded) = self.embedded.clone() {
++            self.runs_embedded = true;
++            self.install_embedded(embedded.map_programs(|program| {
++                let mut program = program.clone();
++                program.strip_own_positions();
++                program
++            }));
++        }
+ 
++        sidecar
++    }
++
++    /// Drop this program's own diagnostics, leaving any modules it carries alone.
++    fn strip_own_positions(&mut self) {
+         self.positions = Positions::Stripped;
+         for chain in &mut self.chains {
+             for pos in chain.positions_mut() {
+                 *pos = rhai::Position::NONE;
+             }
+         }
+-
+-        sidecar
+     }
+ 
+     /// Put a [`Sidecar`] back, so this [`Program`] reports positions again.
+@@ -711,19 +1448,59 @@ impl<'a> Program<'a> {
+     /// Refuses a malformed [`Sidecar`], or one from another [`Program`].
+     /// Attaching the wrong one would misreport every error rather than reporting none.
+     pub fn attach_positions(&mut self, sidecar: &Sidecar) -> Result<(), TableError> {
++        #[cfg(not(feature = "no_module"))]
++        self.settle_gathering();
+         if sidecar.debug_id != self.debug_id {
+             return Err(TableError::WrongProgram {
+                 expected: sidecar.debug_id,
+                 found: self.debug_id,
+             });
+         }
++        self.forget_callbacks();
++
++        // The functions of the modules it carries take their share of both
++        // tables, every share checked before any is applied.
++        #[cfg(not(feature = "no_module"))]
++        if let Some(embedded) = self.embedded.clone() {
++            let nested = embedded.programs();
++            let mut layout = vec![(Origin::default(), &*self)];
++            layout.extend(
++                nested
++                    .iter()
++                    .map(|nested| (nested.origin(), &***nested as &Program<'a>)),
++            );
++            let shares = crate::grain::format::split_diagnostics(
++                &layout,
++                &sidecar.positions,
++                &sidecar.chains,
++            )?;
++
++            // Each share goes to the program laid out where it was taken from.
++            let mut shares: std::collections::BTreeMap<_, _> = layout
++                .iter()
++                .map(|(origin, _)| origin.address)
++                .zip(shares)
++                .collect();
++            if let Some((positions, sites)) = shares.remove(&0) {
++                self.apply_diagnostics(positions, sites);
++            }
++            self.runs_embedded = true;
++            self.install_embedded(embedded.map_programs(|program| {
++                let mut program = program.clone();
++                if let Some((positions, sites)) = shares.remove(&program.origin().address) {
++                    program.apply_diagnostics(positions, sites);
++                }
++                program
++            }));
++            return Ok(());
++        }
+ 
+         // Both decoded before either is applied, so a sidecar sound in one half
+         // and not the other leaves the program as it was.
+         let positions = Positions::from_table(&sidecar.positions, &self.code)?;
+         let sites = sites::decode(&sidecar.chains).map_err(TableError::ChainStream)?;
+ 
+-        let slots = self.chains.iter().map(Chain::position_slots).sum::<u32>() as usize;
++        let slots = self.slot_count() as usize;
+         if sites.len() != slots {
+             return Err(TableError::ChainCount {
+                 sites: sites.len(),
+@@ -731,6 +1508,16 @@ impl<'a> Program<'a> {
+             });
+         }
+ 
++        self.apply_diagnostics(positions, sites);
++        Ok(())
++    }
++
++    /// Put positions back into this program's own instructions and chains.
++    fn apply_diagnostics(
++        &mut self,
++        positions: Positions,
++        sites: Vec<Option<crate::grain::pos::Site>>,
++    ) {
+         let mut sites = sites.into_iter();
+         for chain in &mut self.chains {
+             for pos in chain.positions_mut() {
+@@ -742,7 +1529,49 @@ impl<'a> Program<'a> {
+         }
+ 
+         self.positions = positions;
+-        Ok(())
++    }
++
++    /// Rebuild the modules this program carries from `embedded`.
++    #[cfg(not(feature = "no_module"))]
++    fn install_embedded(&mut self, embedded: crate::grain::format::Embedded) {
++        if self.runs_embedded {
++            self.resolver = Some(Shared::new(embedded.build()));
++        }
++        self.embedded = Some(Shared::new(embedded));
++    }
++
++    /// The modules an artifact carried, if this program came from one that did.
++    #[cfg(not(feature = "no_module"))]
++    pub(crate) fn embedded(&self) -> Option<&crate::grain::format::Embedded> {
++        self.embedded
++            .as_deref()
++            .or_else(|| self.gathering()?.embedded.as_deref())
++    }
++
++    /// Where this program's instructions and chain slots sit in the artifact
++    /// that carried it.
++    #[inline(always)]
++    pub(crate) fn origin(&self) -> Origin {
++        self.origin
++    }
++
++    /// Lay this program out at `origin` in the artifact carrying it.
++    #[cfg(not(any(feature = "no_function", feature = "no_module")))]
++    #[inline(always)]
++    pub(crate) fn set_origin(&mut self, origin: Origin) {
++        self.origin = origin;
++    }
++
++    /// How many bytes of instructions this program has.
++    #[cfg(not(feature = "no_module"))]
++    #[inline(always)]
++    pub(crate) fn code_len(&self) -> usize {
++        self.code.len()
++    }
++
++    /// How many chain positions this program's chains carry: one slot each.
++    pub(crate) fn slot_count(&self) -> u32 {
++        self.chains.iter().map(Chain::position_slots).sum()
+     }
+ 
+     pub(crate) fn consts(&self) -> &[Dynamic] {
+@@ -858,8 +1687,35 @@ impl<'a> Program<'a> {
+     /// Set the script source name.
+     pub fn set_source(&mut self, source: impl Into<ImmutableString>) -> &mut Self {
+         self.source = Some(source.into());
++        self.forget_callbacks();
+         self
+     }
++
++    /// This program shared, and its functions as wrappers that `wrap` makes of
++    /// it: made on the first call, and kept for the next. See [`Callbacks`].
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_function"))]
++    pub(crate) fn callbacks(
++        &self,
++        wrap: impl FnOnce(&SharedProgram) -> crate::SharedModule,
++    ) -> &(SharedProgram, crate::SharedModule) {
++        self.callbacks.0.get_or_init(|| {
++            let shared = self.clone().into_shared();
++            let wrappers = wrap(&shared);
++            Box::new((shared, wrappers))
++        })
++    }
++
++    /// Drop what [`callbacks`](Self::callbacks) made: it copied this program as
++    /// it was before a change.
++    #[inline]
++    fn forget_callbacks(&mut self) {
++        #[cfg(not(feature = "no_module"))]
++        #[cfg(not(feature = "no_function"))]
++        {
++            self.callbacks = Callbacks::default();
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -905,6 +1761,8 @@ mod tests {
+                 lib: None,
+                 #[cfg(not(feature = "no_module"))]
+                 resolver: None,
++                #[cfg(not(feature = "no_module"))]
++                embedded: None,
+                 source: None,
+             },
+         )
+diff --git a/src/grain/vm/mod.rs b/src/grain/vm/mod.rs
+index 6875a20f0cea916564afef3a0f24b43540e5f3f4..45d98e98a7b4b5cce0e5aa7dd8288c05908f2228 100644
+--- a/src/grain/vm/mod.rs
++++ b/src/grain/vm/mod.rs
+@@ -56,7 +56,11 @@ macro_rules! is_shared {
+     }};
+ }
+ 
+-/// Make a function call into Rhai using [`_call_fn_raw`](crate::eval::_call_fn_raw).
++/// Make a function call into Rhai using [`dispatch_fn_raw`](crate::eval::dispatch_fn_raw).
++///
++/// Counted as Rhai counts a call in an expression: a script function adds its
++/// own call level, a native none, so recursion through a native callback runs
++/// out at the same call it does under the walker.
+ #[inline(always)]
+ fn call_engine(
+     engine: &Engine,
+@@ -73,7 +77,7 @@ fn call_engine(
+     #[cfg(not(feature = "no_function"))]
+     let native_only = native_only && !crate::func::is_anonymous_fn(fn_name);
+ 
+-    crate::eval::_call_fn_raw(
++    crate::eval::dispatch_fn_raw(
+         engine,
+         global,
+         caches,
+@@ -110,6 +114,24 @@ fn rewind_after_stop(scope: &mut Scope, before: usize) {
+     }
+ }
+ 
++/// Where a compiled call comes from, which decides the source its body runs
++/// under and the name its failing frame is given.
++#[derive(Clone, Copy)]
++enum Entry<'a> {
++    /// Another function of the same program: the body runs under the
++    /// program's own source, and the frame is named after it.
++    Within,
++    /// Outside the program: the body runs under the caller's source, and the
++    /// frame is named after `library`, the id of the library the caller found
++    /// the function in, if it has one, and otherwise after that source.
++    ///
++    /// Never, without functions to call from outside.
++    #[cfg_attr(feature = "no_function", allow(dead_code))]
++    Outside {
++        library: Option<&'a ImmutableString>,
++    },
++}
++
+ /// A scope entry, addressed the way whatever wants it was written.
+ ///
+ /// A slot always names one and a name may name nothing, which is the whole of
+@@ -533,11 +555,17 @@ impl<'e> Vm<'e> {
+         self.fault_trace().first().map(|fault| fault.address)
+     }
+ 
+-    /// Note that a frame stopped at `address`, as an error leaves it.
+-    fn record_fault(&mut self, address: usize) {
++    /// Note that a frame running `program` stopped at `address`, as an error
++    /// leaves it.
++    ///
++    /// Both numbers are reported from where `program` sits in the artifact
++    /// that carried it, so a frame inside a carried module's functions is told
++    /// apart from one in the program carrying them.
++    fn record_fault(&mut self, program: &Program, address: usize) {
++        let origin = program.origin();
+         let fault = Fault {
+-            address,
+-            slot: self.pending_slot.take(),
++            address: address + origin.address as usize,
++            slot: self.pending_slot.take().map(|slot| slot + origin.slot),
+         };
+ 
+         // Normally already there, from `Vm::new` or from a re-entrant call's
+@@ -606,7 +634,7 @@ impl<'e> Vm<'e> {
+         let scope = &mut Scope::new();
+ 
+         self.call_function_with_this(
+-            program, name, params, chunk, args, level, scope, true, pos, None,
++            program, name, params, chunk, args, level, scope, true, pos, None, None,
+         )
+         .0
+     }
+@@ -615,6 +643,10 @@ impl<'e> Vm<'e> {
+     ///
+     /// The receiver comes back however the call ended, for the caller to put
+     /// where it took it from — see [`bind_this`] and [`unbind_this`].
++    ///
++    /// `library` is the id of the library the caller found the function in,
++    /// if it has one: as with any script function Rhai calls, a failing frame
++    /// is named after it, while the body runs under the caller's source.
+     pub(crate) fn call_function_with_this(
+         &mut self,
+         program: &Program,
+@@ -627,6 +659,7 @@ impl<'e> Vm<'e> {
+         rewind: bool,
+         pos: Position,
+         this: Option<Dynamic>,
++        library: Option<&ImmutableString>,
+     ) -> (RhaiResult, Option<Dynamic>) {
+         // An entry point in its own right so the trace starts here rather than at `run_main`.
+         self.clear_faults();
+@@ -641,7 +674,16 @@ impl<'e> Vm<'e> {
+ 
+         let restore = mem::replace(&mut self.global.level, level);
+         let (result, this) = self.call_compiled_with_this(
+-            program, name, params, chunk, first, scope, rewind, pos, this,
++            program,
++            name,
++            params,
++            chunk,
++            first,
++            scope,
++            rewind,
++            pos,
++            this,
++            Entry::Outside { library },
+         );
+         self.global.level = restore;
+ 
+@@ -714,6 +756,9 @@ impl<'e> Vm<'e> {
+     ///
+     /// [`CallFnOptions::in_all_namespaces`] is ignored: this looks only in the
+     /// [`Program`]'s own compiled functions.
++    ///
++    /// As with [`eval_with_scope`](Self::eval_with_scope), the functions of a
++    /// [`Program`] that imports modules can be called back from those modules.
+     #[cfg(not(feature = "no_function"))]
+     pub fn call_fn_with_options<T: Variant + Clone>(
+         &mut self,
+@@ -739,17 +784,35 @@ impl<'e> Vm<'e> {
+         let bound = this_ptr.as_deref_mut().map(bind_this);
+         let (this, write_back) = bound.map_or((None, false), |(v, w)| (Some(v), w));
+ 
++        // As for `eval_with_scope`: a module's functions may call back into the
++        // [`Program`] that imported them.
++        #[cfg(not(feature = "no_module"))]
++        let callbacks = Self::module_callbacks(program);
++        #[cfg(not(feature = "no_module"))]
++        let (program, wrappers) = match callbacks {
++            None => (program, None),
++            Some((ref shared, ref wrappers)) => (&**shared, Some(wrappers.clone())),
++        };
++        #[cfg(feature = "no_module")]
++        let wrappers = None;
++
+         // The [`Program`]'s environment stays installed for the *call*, not only for
+         // the main chunk that may precede it: the function being called can
+         // reach whatever the compiler left Rhai to interpret, and Rhai looks for
+         // it in `global.lib`.
+         let mut evaluated = Ok(());
+-        let (result, returned) = self.with_environment(program, None, |vm| {
++        let (result, returned) = self.with_environment(program, wrappers, |vm| {
+             if options.eval_ast {
+                 // Run for the scope it leaves behind; the body's own value is
+                 // not what the caller asked for. The main chunk gets no
+                 // receiver, as `eval_global_statements` does not either.
+                 evaluated = unwind_exit(vm.run_main(program, scope)).map(|_| ());
++                // What the top level declared is gone before the call, as
++                // `Engine::call_fn_with_options` rewinds it, so the function
++                // sees the caller's scope and not the program's.
++                if options.rewind_scope {
++                    scope.rewind(orig_scope_len);
++                }
+             }
+ 
+             if let Some(function) = program.function_named(name, arg_values.len()) {
+@@ -765,6 +828,7 @@ impl<'e> Vm<'e> {
+                         options.rewind_scope,
+                         Position::NONE,
+                         this,
++                        None,
+                     )
+                 } else {
+                     (Ok(Dynamic::UNIT), this)
+@@ -811,11 +875,36 @@ impl<'e> Vm<'e> {
+     }
+ 
+     /// Evaluate a [`Program`]'s with own scope, yielding its value.
+-    #[inline(always)]
++    ///
++    /// A [`Program`] that imports modules has its functions looked up, when
++    /// called back, as [`eval_with_lazy_callbacks`](Self::eval_with_lazy_callbacks)
++    /// does: a module's functions may call back into the script that imported
++    /// them, a closure it handed them or a function they name, as Rhai lets them.
++    /// The shared copy that takes is made on the first run and kept with the
++    /// [`Program`] for the next.
+     pub fn eval_with_scope(&mut self, scope: &mut Scope, program: &Program) -> RhaiResult {
++        #[cfg(not(feature = "no_module"))]
++        #[cfg(not(feature = "no_function"))]
++        if let Some((shared, wrappers)) = Self::module_callbacks(program) {
++            return self.run_with(&shared, scope, Some(wrappers));
++        }
+         self.run_with(program, scope, None)
+     }
+ 
++    /// The shared copy of a [`Program`] that imports modules, and the wrappers
++    /// its functions are called back through, so that its modules' functions can
++    /// reach them. `None` for any other [`Program`].
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_function"))]
++    fn module_callbacks(program: &Program) -> Option<(SharedProgram, SharedModule)> {
++        if program.resolver().is_none() || program.functions().is_empty() {
++            return None;
++        }
++        let (shared, wrappers) =
++            program.callbacks(|shared| callback::wrappers(shared, true).into());
++        Some((shared.clone(), wrappers.clone()))
++    }
++
+     /// Evaluate a [`Program`], yielding its value.
+     #[inline(always)]
+     pub fn eval(&mut self, program: &Program) -> RhaiResult {
+@@ -852,7 +941,8 @@ impl<'e> Vm<'e> {
+     /// Usually, this call is only worth the shared [`Program`] when
+     /// [`Program::makes_fn_pointers`] says a [function pointer][crate::FnPtr]
+     /// can escape; [`eval_with_scope`](Self::eval_with_scope) is otherwise
+-    /// identical and copies nothing.
++    /// identical and copies nothing, except once for a program that imports
++    /// modules, which may call back into it.
+     ///
+     /// A [`Program`] that needs this and does not get it still runs —
+     /// the [function pointer][crate::FnPtr] simply fails to resolve, as
+@@ -962,6 +1052,15 @@ impl<'e> Vm<'e> {
+             if let Some(wrappers) = wrappers {
+                 self.global.lib.push(wrappers);
+             }
++            // Rhai keeps the script's own library first even when it is empty,
++            // and a pointer linked to a script function is looked up in that
++            // one alone. A program that imports modules keeps the place filled,
++            // or the first library a module call pushes would take it, and a
++            // closure the module makes would be called as the script's own.
++            #[cfg(not(feature = "no_module"))]
++            if self.global.lib.len() == orig_lib_len && program.resolver().is_some() {
++                self.global.lib.push(crate::Module::new().into());
++            }
+         }
+         // Without script functions there is no library to stack them in, and
+         // `wrappers` is `None` for want of anything to wrap.
+@@ -1000,7 +1099,7 @@ impl<'e> Vm<'e> {
+         if result.is_err() {
+             // Whatever failed deeper already recorded itself,
+             // and this is the outermost frame of the same failure.
+-            self.record_fault(pc);
++            self.record_fault(program, pc);
+         }
+         result
+     }
+@@ -1496,6 +1595,7 @@ impl<'e> Vm<'e> {
+                         true,
+                         step_pos,
+                         Some(bound),
++                        Entry::Within,
+                     );
+                     self.stack.truncate(at);
+                     // Before `?`: a body that mutated and then raised has
+@@ -1597,15 +1697,13 @@ impl<'e> Vm<'e> {
+                 true,
+                 pos,
+                 bound.take(),
++                Entry::Within,
+             );
+             self.stack.truncate(at);
+             bound = returned;
+             result
+         } else {
+-            let context = (self.engine, pointer.fn_name(), None, &self.global, pos).into();
+-            pointer
+-                .call_raw(&context, bound.as_mut(), args)
+-                .map_err(|err| err.fill_position(pos))
++            self.call_pointer_through_rhai(&pointer, bound.as_mut(), args, pos)
+         };
+ 
+         if has_receiver {
+@@ -1615,6 +1713,31 @@ impl<'e> Vm<'e> {
+         result
+     }
+ 
++    /// Call `pointer`, whose function this program does not hold, through
++    /// Rhai: a native function, or another program's function, such as the
++    /// script's own called from one of its modules. Rhai counts a level for
++    /// reaching a pointer from a native function and another for the script
++    /// function it reaches; a script's own `f.call(..)` costs only the second,
++    /// so the first is given back for the call.
++    fn call_pointer_through_rhai(
++        &mut self,
++        pointer: &FnPtr,
++        this: Option<&mut Dynamic>,
++        args: &mut [Dynamic],
++        pos: Position,
++    ) -> RhaiResult {
++        let level = self.global.level;
++        self.global.level = level.saturating_sub(1);
++        let result = {
++            let context = (self.engine, pointer.fn_name(), None, &self.global, pos).into();
++            pointer
++                .call_raw(&context, this, args)
++                .map_err(|err| err.fill_position(pos))
++        };
++        self.global.level = level;
++        result
++    }
++
+     /// One `[i]` step, taken through a reference into the container.
+     ///
+     /// Returns [`Indexed::NoReference`] when there is no reference to be had —
+@@ -2125,17 +2248,34 @@ impl<'e> Vm<'e> {
+             return Ok(value);
+         }
+ 
+-        // A compiled function.
+-        if let Some(value) = program
+-            .functions()
+-            .iter()
+-            .any(|f| program.name(f.name) == Some(name))
+-            .then(|| FnPtr::new(name).ok())
+-            .flatten()
++        // A compiled function, unless this program's functions find what they
++        // name in their caller's library.
++        if let Some(value) = (program.binds_calls()
++            && program
++                .functions()
++                .iter()
++                .any(|f| program.name(f.name) == Some(name)))
++        .then(|| FnPtr::new(name).ok())
++        .flatten()
+         {
+             return Ok(value.into());
+         }
+ 
++        // A script function of the caller's, for one that does, as Rhai looks
++        // for it in the library it runs with.
++        #[cfg(not(feature = "no_function"))]
++        if !program.binds_calls()
++            && self
++                .global
++                .lib
++                .iter()
++                .any(|module| module.get_script_fn_named(name, None).is_some())
++        {
++            if let Ok(value) = FnPtr::new(name) {
++                return Ok(value.into());
++            }
++        }
++
+         Err(missing(name, pos))
+     }
+ 
+@@ -2382,6 +2522,7 @@ impl<'e> Vm<'e> {
+                 true,
+                 pos,
+                 bound.take(),
++                Entry::Within,
+             );
+             bound = returned;
+             result
+@@ -2389,10 +2530,7 @@ impl<'e> Vm<'e> {
+             // Anything else is Rhai's: a native function, a name registered
+             // elsewhere, or a pointer it built itself.
+             let mut args: FnArgsVec<Dynamic> = self.stack.drain(at + 1..).collect();
+-            let context = (self.engine, pointer.fn_name(), None, &self.global, pos).into();
+-            pointer
+-                .call_raw(&context, bound.as_mut(), &mut args)
+-                .map_err(|err| err.fill_position(pos))
++            self.call_pointer_through_rhai(&pointer, bound.as_mut(), &mut args, pos)
+         };
+ 
+         // Before `?`, as everywhere else: Rhai binds the receiver by reference,
+@@ -2639,8 +2777,14 @@ impl<'e> Vm<'e> {
+                     }
+                 };
+ 
+-                // Check if there is a compiled function.
+-                for f in program.functions() {
++                // Check if there is a compiled function, unless this program's
++                // functions find what they name in their caller's library.
++                let own = if program.binds_calls() {
++                    program.functions()
++                } else {
++                    &[]
++                };
++                for f in own {
+                     let local_name = program
+                         .name(f.name)
+                         .ok_or_else(|| malformed(format!("no name {}", f.name)))?;
+@@ -3104,8 +3248,19 @@ impl<'e> Vm<'e> {
+         scope: &mut Scope,
+         pos: Position,
+     ) -> RhaiResult {
+-        self.call_compiled_with_this(program, name, params, chunk, first, scope, true, pos, None)
+-            .0
++        self.call_compiled_with_this(
++            program,
++            name,
++            params,
++            chunk,
++            first,
++            scope,
++            true,
++            pos,
++            None,
++            Entry::Within,
++        )
++        .0
+     }
+ 
+     /// The same, against a receiver the callee owns for the duration.
+@@ -3123,6 +3278,12 @@ impl<'e> Vm<'e> {
+     /// Kept out of the dispatch loop. Inlined, it is enough extra code to change
+     /// register allocation across every other instruction — measured as a
+     /// uniform slowdown on benchmarks that call no functions at all.
++    ///
++    /// A call from another function of `program` runs under `program`'s source,
++    /// as Rhai's resolution gives a call the source of the library it found the
++    /// function in. That is checked on every such call, because a function
++    /// entered from outside runs under its caller's source, and its own calls
++    /// are the first to switch.
+     fn call_compiled_with_this(
+         &mut self,
+         program: &Program,
+@@ -3134,18 +3295,37 @@ impl<'e> Vm<'e> {
+         rewind: bool,
+         pos: Position,
+         this: Option<Dynamic>,
++        entry: Entry,
+     ) -> (RhaiResult, Option<Dynamic>) {
+         if let Err(err) = self.engine.track_operation(&mut self.global, pos) {
+             return (Err(err), this);
+         }
+ 
++        // By pointer alone: an equal string held twice costs only a needless
++        // switch to the same name.
++        let (library, switch) = match entry {
++            Entry::Outside { library } => (library, false),
++            Entry::Within => (
++                None,
++                match (self.global.source.as_ref(), program.source()) {
++                    (Some(current), Some(own)) => !current.ptr_eq(own),
++                    (current, own) => current.is_some() || own.is_some(),
++                },
++            ),
++        };
++        let source =
++            switch.then(|| mem::replace(&mut self.global.source, program.source().cloned()));
+         let saved = mem::replace(&mut self.this, this);
+ 
+         self.global.level += 1;
+-        let result =
+-            self.call_compiled_body(program, name, params, chunk, first, scope, rewind, pos);
++        let result = self.call_compiled_body(
++            program, name, params, chunk, first, scope, rewind, pos, library,
++        );
+         self.global.level -= 1;
+ 
++        if let Some(source) = source {
++            self.global.source = source;
++        }
+         (result, mem::replace(&mut self.this, saved))
+     }
+ 
+@@ -3159,6 +3339,7 @@ impl<'e> Vm<'e> {
+         scope: &mut Scope,
+         rewind_scope: bool,
+         pos: Position,
++        library: Option<&ImmutableString>,
+     ) -> RhaiResult {
+         #[cfg(not(feature = "unchecked"))]
+         {
+@@ -3233,10 +3414,14 @@ impl<'e> Vm<'e> {
+             // call rather than at whatever raised them.
+             EvalAltResult::Exit(..) => Err(reposition(err, pos)),
+             _ if err.is_system_exception() => Err(reposition(err, pos)),
+-            // Everything else is attributed to the call.
++            // Everything else is attributed to the call, named after the
++            // function's library when that has an id, as Rhai names it.
+             _ => Err(Box::new(EvalAltResult::ErrorInFunctionCall(
+                 name.to_string(),
+-                self.global.source().unwrap_or("").to_string(),
++                library
++                    .or(self.global.source.as_ref())
++                    .map_or("", |source| source.as_str())
++                    .to_string(),
+                 err,
+                 pos,
+             ))),
+@@ -3245,18 +3430,22 @@ impl<'e> Vm<'e> {
+         // Mapped first, then reported: Rhai tells the debugger what the *caller*
+         // will see, with the body's locals still in scope for the callback to read.
+         #[cfg(feature = "debugging")]
+-        let result = self.at_function_exit(scope, result, orig_call_stack_len, pos);
++        let result = self.at_function_exit(scope, result, orig_call_stack_len, pos, program, chunk);
+ 
+         // Rewind scope.
+         if rewind_scope {
+             scope.rewind(scope_start_len);
+-        } else if scope_end_len != scope_start_len {
+-            // Remove arguments only, leaving new variables in the scope
+-            scope.remove_range(scope_start_len, scope_end_len - scope_start_len);
++        } else {
++            // Remove arguments only, leaving new variables in the scope. A body
++            // that failed may already have unwound the scope below its end.
++            let end = scope.len().min(scope_end_len);
++            if end > scope_start_len {
++                scope.remove_range(scope_start_len, end - scope_start_len);
++            }
+         }
+ 
+         if failed {
+-            self.record_fault(reached);
++            self.record_fault(program, reached);
+         }
+ 
+         result
+@@ -3273,6 +3462,8 @@ impl<'e> Vm<'e> {
+         result: RhaiResult,
+         orig_call_stack_len: usize,
+         pos: Position,
++        program: &Program,
++        chunk: Chunk,
+     ) -> RhaiResult {
+         if !self.engine.is_debugger_registered() {
+             return result;
+@@ -3288,10 +3479,14 @@ impl<'e> Vm<'e> {
+         };
+ 
+         let result = if trigger {
+-            // The call site, where Rhai has the body's closing brace: a chunk
+-            // keeps no position for the end of itself, and the call is the place
+-            // Rhai falls back to when the body has none either.
+-            let node = crate::ast::Stmt::Noop(pos);
++            // The body's closing brace, where Rhai reports it, when the program
++            // kept it on the instruction the body ends with (a module's
++            // functions do); otherwise the call site, the place Rhai falls back
++            // to when the body has no end either.
++            let end = program
++                .function_end(chunk)
++                .map_or(Position::NONE, |at| program.position(at as usize));
++            let node = crate::ast::Stmt::Noop(end.or_else(pos));
+             let event = match result {
+                 Ok(ref value) => crate::eval::DebuggerEvent::FunctionExitWithValue(value),
+                 Err(ref err) => crate::eval::DebuggerEvent::FunctionExitWithError(err),
+@@ -4874,7 +5069,17 @@ impl<'e> Vm<'e> {
+                 }
+ 
+                 #[cfg(not(feature = "no_module"))]
+-                code::tag::IMPORT => {
++                code::tag::CHECK_MODULES => {
++                    // Before the path is evaluated, as Rhai checks it, and
++                    // reported at the statement, which is where this is.
++                    #[cfg(not(feature = "unchecked"))]
++                    if self.global.num_modules_loaded >= self.engine.max_modules() {
++                        return Err(Box::new(EvalAltResult::ErrorTooManyModules(pos())));
++                    }
++                }
++
++                #[cfg(not(feature = "no_module"))]
++                code::tag::IMPORT | code::tag::IMPORT_CHECKED => {
+                     use crate::ModuleResolver;
+ 
+                     let alias = u32::from(small(1)?);
+@@ -4882,18 +5087,44 @@ impl<'e> Vm<'e> {
+                         .name(alias)
+                         .ok_or_else(|| malformed(format!("no name {alias}")))?;
+ 
+-                    // Guard against too many modules
++                    // Rhai reports too many modules at the statement, and a
++                    // path that is not a string at the path itself. The compiler
++                    // puts those on the `Unit` it pops straight after this
++                    // instruction and on that `Pop`; a program written without
++                    // them has the statement on this instruction for both. A
++                    // failure there is recorded there, so a stripped program's
++                    // trace resolves to the same place.
++                    let next = pc + code::width(code, pc).unwrap_or_default();
++                    let trailer = code.get(next) == Some(&code::tag::UNIT)
++                        && code.get(next + 1) == Some(&code::tag::POP);
++
++                    // Checked already when a `CheckModules` came before the
++                    // path: what evaluating the path imported is not held
++                    // against it, as Rhai does not hold it.
+                     #[cfg(not(feature = "unchecked"))]
+-                    if self.global.num_modules_loaded >= self.engine.max_modules() {
+-                        return Err(Box::new(EvalAltResult::ErrorTooManyModules(pos())));
++                    if tag == code::tag::IMPORT
++                        && self.global.num_modules_loaded >= self.engine.max_modules()
++                    {
++                        if trailer {
++                            *reached = next;
++                        }
++                        let statement = program.position(*reached);
++                        return Err(Box::new(EvalAltResult::ErrorTooManyModules(statement)));
+                     }
+ 
+                     let v = self.pop()?.flatten();
++                    // A path that does not resolve is reported where the path
++                    // starts: this instruction's own position.
+                     let path_pos = pos();
+ 
+                     let path = v.try_cast_result::<ImmutableString>().map_err(|v| {
+-                        self.engine
+-                            .make_type_mismatch_err::<ImmutableString>(v.type_name(), path_pos)
++                        if trailer {
++                            *reached = next + 1;
++                        }
++                        self.engine.make_type_mismatch_err::<ImmutableString>(
++                            v.type_name(),
++                            program.position(*reached),
++                        )
+                     })?;
+ 
+                     let resolver = self.global.embedded_module_resolver.clone();
+@@ -5082,6 +5313,8 @@ mod tests {
+                 lib: None,
+                 #[cfg(not(feature = "no_module"))]
+                 resolver: None,
++                #[cfg(not(feature = "no_module"))]
++                embedded: None,
+                 source: None,
+             },
+         )
+diff --git a/src/module/grain.rs b/src/module/grain.rs
+index e8635c9168b6334c8eb86c39bebc2e23d031b426..68f84627ed174a53d7618d6515cb9264c1e80d6b 100644
+--- a/src/module/grain.rs
++++ b/src/module/grain.rs
+@@ -34,6 +34,14 @@ pub(crate) struct GrainFunctions {
+     /// Each function's hash under no namespace, made on the first lookup and
+     /// shared as `defs` is.
+     hashes: Shared<OnceBox<Vec<u64>>>,
++    /// Which functions, by their index in the program, are in the global
++    /// namespace though they declare no receiver type: those a module had put
++    /// there before it was written. `None` when there are none.
++    globals: Option<Shared<[bool]>>,
++    /// Which public functions, by their index in the program, a module's
++    /// exports leave out because the module answers their names with other
++    /// functions. `None` when there are none.
++    hidden: Option<Shared<[bool]>>,
+ }
+ 
+ impl GrainFunctions {
+@@ -47,30 +55,83 @@ impl GrainFunctions {
+             public_only: false,
+             defs: defs.into(),
+             hashes: Shared::new(OnceBox::new()),
++            globals: None,
++            hidden: None,
+         }
+     }
+ 
++    /// The same functions, with those at `indices` in the global namespace.
++    /// An index the program has no function at is ignored.
++    #[cfg(not(feature = "no_module"))]
++    #[must_use]
++    pub(crate) fn with_globals(mut self, indices: &[u32]) -> Self {
++        if !indices.is_empty() {
++            let mut globals = vec![false; self.program.functions().len()];
++            for &i in indices {
++                if let Some(global) = globals.get_mut(i as usize) {
++                    *global = true;
++                }
++            }
++            self.globals = Some(globals.into());
++        }
++        self
++    }
++
++    /// The same functions, without those at `indices` among what this holds.
++    /// An index the program has no function at is ignored.
++    #[cfg(not(feature = "no_module"))]
++    #[must_use]
++    pub(crate) fn with_hidden(mut self, indices: &[u32]) -> Self {
++        if !indices.is_empty() {
++            let mut hidden = vec![false; self.program.functions().len()];
++            for &i in indices {
++                if let Some(slot) = hidden.get_mut(i as usize) {
++                    *slot = true;
++                }
++            }
++            self.hidden = Some(hidden.into());
++        }
++        self
++    }
++
+     /// The public functions only, run in `env`: what a module exports.
+     #[cfg(not(feature = "no_module"))]
+     #[must_use]
+     pub(crate) fn exports(&self, env: Shared<EncapsulatedEnviron>) -> Self {
+         Self {
+-            program: self.program.clone(),
+             env: Some(env),
++            ..self.exports_alone()
++        }
++    }
++
++    /// The public functions only, with no environment: what a module exports
++    /// of functions that came with none.
++    #[cfg(not(feature = "no_module"))]
++    #[must_use]
++    pub(crate) fn exports_alone(&self) -> Self {
++        Self {
++            program: self.program.clone(),
++            env: None,
+             public_only: true,
+             defs: self.defs.clone(),
+             hashes: self.hashes.clone(),
++            globals: self.globals.clone(),
++            hidden: self.hidden.clone(),
+         }
+     }
+ 
+     /// The functions this holds, with their index in the program.
+     fn iter(&self) -> impl Iterator<Item = (usize, &Function)> {
+         let public_only = self.public_only;
++        let hidden = self.hidden.as_deref();
+         self.program
+             .functions()
+             .iter()
+             .enumerate()
+             .filter(move |(_, f)| !public_only || f.access == FnAccess::Public)
++            .filter(move |&(i, _)| {
++                !hidden.map_or(false, |hidden| hidden.get(i).copied().unwrap_or(false))
++            })
+     }
+ 
+     /// How many functions this holds.
+@@ -83,17 +144,35 @@ impl GrainFunctions {
+         self.program.name(f.name).unwrap_or("")
+     }
+ 
+-    /// A method declared for a receiver type is in the global namespace, as
+-    /// [`Module::set_script_fn`] puts it.
+-    fn namespace(f: &Function) -> FnNamespace {
++    /// Function `i`'s namespace. A method declared for a receiver type is in
++    /// the global namespace, as [`Module::set_script_fn`] puts it, and so is
++    /// any function a module had put there.
++    fn namespace(&self, i: usize, f: &Function) -> FnNamespace {
+         #[cfg(not(feature = "no_object"))]
+         if f.this_type.is_some() {
+             return FnNamespace::Global;
+         }
+         let _ = f;
++        if self
++            .globals
++            .as_ref()
++            .map_or(false, |globals| globals.get(i).copied().unwrap_or(false))
++        {
++            return FnNamespace::Global;
++        }
+         FnNamespace::Internal
+     }
+ 
++    /// The namespace of the function [`Module::set_script_fn`] would have put
++    /// under `hash`, if this holds one.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    fn namespace_of(&self, hash: u64) -> Option<FnNamespace> {
++        self.iter()
++            .find(|&(i, _)| self.unqualified_hash(i) == hash)
++            .map(|(i, f)| self.namespace(i, f))
++    }
++
+     /// The hash [`Module::set_script_fn`] gives `f` under no namespace, or
+     /// [`Module::build_index`] gives it under `path`.
+     fn hash<'a>(&self, f: &Function, path: impl IntoIterator<Item = &'a str>) -> u64 {
+@@ -182,7 +261,7 @@ impl GrainFunctions {
+         self.iter()
+             .find(|&(i, f)| {
+                 self.hash(f, path.iter().copied()) == hash
+-                    || (Self::namespace(f) == FnNamespace::Global
++                    || (self.namespace(i, f) == FnNamespace::Global
+                         && self.unqualified_hash(i) == hash)
+             })
+             .map(|(i, _)| self.func(i))
+@@ -192,7 +271,7 @@ impl GrainFunctions {
+     #[must_use]
+     pub(super) fn has_global(&self) -> bool {
+         self.iter()
+-            .any(|(_, f)| Self::namespace(f) == FnNamespace::Global)
++            .any(|(i, f)| self.namespace(i, f) == FnNamespace::Global)
+     }
+ 
+     /// The first function named `name` that takes `num_params`, or any
+@@ -216,7 +295,7 @@ impl GrainFunctions {
+     ) -> impl Iterator<Item = (FnNamespace, FnAccess, &str, usize, &Shared<ScriptFuncDef>)> {
+         self.iter().map(move |(i, f)| {
+             (
+-                Self::namespace(f),
++                self.namespace(i, f),
+                 f.access,
+                 self.name(f),
+                 f.params.len(),
+@@ -228,11 +307,16 @@ impl GrainFunctions {
+     /// Register every function into `module` as [`Module::set_script_fn`]
+     /// does, in place of any it already has.
+     pub(super) fn register_into(&self, module: &mut Module) {
+-        for (i, _) in self.iter() {
++        for (i, f) in self.iter() {
+             let hash = module.set_script_fn(self.def(i).clone());
+             if let Some(RhaiFunc::Script { env, .. }) = module.get_script_fn_by_hash_mut(hash) {
+                 env.clone_from(&self.env);
+             }
++            if self.namespace(i, f) == FnNamespace::Global {
++                if let Some(metadata) = module.get_fn_metadata_mut(hash) {
++                    metadata.namespace = FnNamespace::Global;
++                }
++            }
+         }
+     }
+ }
+@@ -296,6 +380,265 @@ impl Module {
+         self.push_lazy_sources([LazySource::Grain(functions)]);
+     }
+ 
++    /// Export the public functions of `program`, run where the functions of a
++    /// module made from it would run: among the program's own functions, with
++    /// `imports` and `constants`.
++    ///
++    /// This is [`Module::eval_grain_as_new`] without the run, for a module
++    /// whose variables and imports arrive already made — one that a Grain
++    /// artifact carried. The functions at `globals`, by their index in the
++    /// program, are in the global namespace, where the module had them, and
++    /// those at `hidden` are left out of what it exports, as the module had
++    /// answered their names with other functions.
++    #[cfg(not(feature = "no_module"))]
++    pub(crate) fn add_grain_exports(
++        &mut self,
++        program: SharedProgram,
++        imports: crate::ThinVec<(ImmutableString, crate::SharedModule)>,
++        constants: Option<crate::eval::SharedGlobalConstants>,
++        globals: &[u32],
++        hidden: &[u32],
++    ) {
++        let functions = GrainFunctions::new(&program).with_globals(globals);
++        // Functions that came with no environment get none: what they call by
++        // name is found where Rhai finds it for them, in their caller's library.
++        if !program.binds_calls() {
++            self.add_grain_functions(functions.exports_alone().with_hidden(hidden));
++            return;
++        }
++        let mut lib: crate::StaticVec<_> = program.lib().cloned().into_iter().collect();
++        lib.push(Self::from_grain_functions(functions.clone()).into());
++        let env = Shared::new(EncapsulatedEnviron {
++            lib,
++            imports,
++            constants,
++        });
++        self.add_grain_functions(functions.exports(env).with_hidden(hidden));
++    }
++
++    /// The namespace of the script function this [`Module`] holds under
++    /// `hash`, if it holds one: as a lookup would find it, the functions of
++    /// Grain programs first.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    fn script_fn_namespace(&self, hash: u64) -> Option<FnNamespace> {
++        self.grain_functions()
++            .rev()
++            .find_map(|functions| functions.namespace_of(hash))
++            .or_else(|| {
++                self.functions
++                    .as_ref()
++                    .and_then(|functions| functions.get(&hash))
++                    .map(|(_, metadata)| metadata.namespace)
++            })
++    }
++
++    /// The script functions this [`Module`] holds, as Grain programs: one per
++    /// script they came from, each with the environment its functions run in,
++    /// the indices of those it has in the global namespace though they
++    /// declare no receiver type, and the indices of the public ones it does
++    /// not answer with, because a name of theirs leads elsewhere in it. Empty
++    /// if it holds none.
++    ///
++    /// Functions still held as Rhai's AST are compiled here. A module made
++    /// from one script has one group; one combined from several has one for
++    /// each, so every function still runs among its own script's functions.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    pub(crate) fn artifact_functions(
++        &self,
++    ) -> Result<
++        Vec<(
++            SharedProgram,
++            Option<Shared<EncapsulatedEnviron>>,
++            Vec<u32>,
++            Vec<u32>,
++        )>,
++        String,
++    > {
++        /// Where a group's code lives.
++        enum Part {
++            /// A Grain program.
++            Program(SharedProgram),
++            /// A script's whole library, which its environment holds.
++            Lib(crate::SharedModule),
++            /// Lone definitions with no environment: what they call by name,
++            /// Rhai finds in the library of whatever calls them.
++            Free(Vec<Shared<ScriptFuncDef>>),
++        }
++
++        let same_env = |a: &Option<Shared<EncapsulatedEnviron>>,
++                        b: &Option<Shared<EncapsulatedEnviron>>| match (a, b)
++        {
++            (None, None) => true,
++            (Some(a), Some(b)) => Shared::ptr_eq(a, b),
++            _ => false,
++        };
++
++        let mut groups: Vec<(Part, Option<Shared<EncapsulatedEnviron>>)> = Vec::new();
++        // The group a part belongs to, made for it if there is none yet.
++        let mut add = |part: Part, env: &Option<Shared<EncapsulatedEnviron>>| -> usize {
++            let found = groups.iter().position(|(other, other_env)| {
++                same_env(env, other_env)
++                    && match (&part, other) {
++                        (Part::Program(a), Part::Program(b)) => Shared::ptr_eq(a, b),
++                        (Part::Lib(a), Part::Lib(b)) => Shared::ptr_eq(a, b),
++                        (Part::Free(..), Part::Free(..)) => true,
++                        _ => false,
++                    }
++            });
++            match (found, part) {
++                (Some(at), Part::Free(more)) => {
++                    if let (Part::Free(defs), _) = &mut groups[at] {
++                        defs.extend(more);
++                    }
++                    at
++                }
++                (Some(at), _) => at,
++                (None, part) => {
++                    groups.push((part, env.clone()));
++                    groups.len() - 1
++                }
++            }
++        };
++
++        // In name order: the map's own order differs from one process to the
++        // next, and the groups are laid out, and so written, in the order they
++        // are first met.
++        let mut scripts: Vec<_> = self
++            .functions
++            .iter()
++            .flat_map(|functions| functions.iter())
++            .filter_map(|(&hash, (f, _))| match f {
++                RhaiFunc::Script { fn_def, env } => Some((hash, fn_def, env)),
++                _ => None,
++            })
++            .collect();
++        scripts.sort_by(|(_, a, _), (_, b, _)| {
++            #[cfg(not(feature = "no_object"))]
++            let (a_this, b_this) = (a.this_type.as_deref(), b.this_type.as_deref());
++            #[cfg(feature = "no_object")]
++            let (a_this, b_this) = (None::<&str>, None::<&str>);
++            (a.name.as_str(), a.params.len(), a_this).cmp(&(
++                b.name.as_str(),
++                b.params.len(),
++                b_this,
++            ))
++        });
++        // Which group each name the module answers leads to: a lookup looks
++        // at the registered functions first, then the functions of Grain
++        // programs from the latest held. A group exports only the names that
++        // lead to it, so the module read back answers each as this one does,
++        // whatever order its groups come in.
++        let mut claims = std::collections::BTreeMap::new();
++        for functions in self.grain_functions() {
++            add(Part::Program(functions.program.clone()), &functions.env);
++        }
++        for (hash, fn_def, env) in scripts {
++            let part = match fn_def.body {
++                crate::func::ScriptFuncPayload::Statements(..) => {
++                    match env.as_ref().and_then(|env| env.lib.first()) {
++                        Some(lib) => Part::Lib(lib.clone()),
++                        None => Part::Free(vec![fn_def.clone()]),
++                    }
++                }
++                ScriptFuncPayload::GrainVM { ref program, .. } => Part::Program(program.clone()),
++            };
++            let group = add(part, env);
++            claims.insert(hash, group);
++        }
++        for functions in self.grain_functions().rev() {
++            let group = add(Part::Program(functions.program.clone()), &functions.env);
++            for hash in functions.hashes() {
++                claims.entry(hash).or_insert(group);
++            }
++        }
++
++        // No source of its own: as with Rhai, a call made inside a module
++        // reports the caller's, and only the call into it names the module.
++        let compile = |lib: crate::SharedModule, free: bool| -> SharedProgram {
++            let mut program =
++                crate::grain::Compiler::new().compile(&crate::AST::new_from_module(lib.clone()));
++            // Compiled together, they still must not find each other by name.
++            if free {
++                program.free_calls();
++            }
++            // Where each body ends, which Rhai reports a call into it as
++            // finishing at, and which the compiled code keeps nowhere else.
++            program.mark_function_ends(|name, arity, this_type| {
++                lib.iter_script_fn()
++                    .find(|&(_, _, other, other_arity, def)| {
++                        #[cfg(not(feature = "no_object"))]
++                        let same_type = def.this_type.as_deref() == this_type;
++                        #[cfg(feature = "no_object")]
++                        let same_type = {
++                            let _ = (def, this_type);
++                            true
++                        };
++                        other == name && other_arity == arity && same_type
++                    })
++                    .map(|(.., def)| def.body.end_position())
++            });
++            program.into_shared()
++        };
++
++        groups
++            .into_iter()
++            .enumerate()
++            .map(|(group, (part, env))| {
++                let program = match part {
++                    // Made by running the program: its top-level code is done.
++                    Part::Program(program) => match program.without_main()? {
++                        Some(mut functions) => {
++                            if !program.binds_calls() {
++                                functions.free_calls();
++                            }
++                            functions.into_shared()
++                        }
++                        None => program,
++                    },
++                    Part::Lib(lib) => compile(lib, false),
++                    Part::Free(defs) => {
++                        let mut lib = Self::new();
++                        for def in defs {
++                            lib.set_script_fn(def);
++                        }
++                        compile(lib.into(), true)
++                    }
++                };
++                // Where this module has them, which the program alone does not
++                // say: a method is global anyway.
++                let functions = GrainFunctions::new(&program);
++                let globals = program
++                    .functions()
++                    .iter()
++                    .enumerate()
++                    .filter(|&(i, f)| {
++                        #[cfg(not(feature = "no_object"))]
++                        if f.this_type.is_some() {
++                            return false;
++                        }
++                        let _ = f;
++                        self.script_fn_namespace(functions.unqualified_hash(i))
++                            == Some(FnNamespace::Global)
++                    })
++                    .map(|(i, _)| i as u32)
++                    .collect();
++                let hidden = program
++                    .functions()
++                    .iter()
++                    .enumerate()
++                    .filter(|&(i, f)| {
++                        f.access == FnAccess::Public
++                            && claims.get(&functions.unqualified_hash(i)) != Some(&group)
++                    })
++                    .map(|(i, _)| i as u32)
++                    .collect();
++                Ok((program, env, globals, hidden))
++            })
++            .collect()
++    }
++
+     /// Register the Grain functions this holds as ordinary script functions.
+     /// Functions already registered take precedence.
+     pub(super) fn register_grain_functions(&mut self) {
+diff --git a/src/module/lazy.rs b/src/module/lazy.rs
+index 9b33869a0a25d041beea4e6ca3f8c9575fe055e1..ca5f3540a2cebb6bde3bad57831599c7a337bcc9 100644
+--- a/src/module/lazy.rs
++++ b/src/module/lazy.rs
+@@ -85,6 +85,15 @@ impl LazyFunctions {
+             LazySource::Grain(ref functions) => grain(functions),
+         })
+     }
++    /// Is any source a plugin module manifest?
++    #[cfg(feature = "grain")]
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    pub(super) fn has_manifest(&self) -> bool {
++        self.sources
++            .iter()
++            .any(|source| matches!(source, LazySource::Manifest(..)))
++    }
+     /// Is any function in the global namespace?
+     pub(super) fn has_global(&self) -> bool {
+         self.sources.iter().any(|source| match *source {
+diff --git a/src/module/mod.rs b/src/module/mod.rs
+index 8c775087db59a97510210f62a34c604a5284cb23..e97e37f538f671d430ef898a761025ba80862e56 100644
+--- a/src/module/mod.rs
++++ b/src/module/mod.rs
+@@ -2586,6 +2586,37 @@ impl Module {
+         Ok(module)
+     }
+ 
++    /// _(grain)_ The first thing this [`Module`] holds that only exists in the running process: a
++    /// native Rust function, a type iterator, or the functions of a plugin.
++    ///
++    /// A Grain artifact rebuilds the modules it carries somewhere else, so it refuses one holding
++    /// any of these, and says which.
++    #[cfg(not(feature = "no_module"))]
++    #[cfg(not(feature = "no_ast"))]
++    #[cfg(feature = "grain")]
++    #[must_use]
++    pub(crate) fn first_native_item(&self) -> Option<String> {
++        if let Some((_, meta)) = self
++            .functions
++            .iter()
++            .flat_map(|functions| functions.values())
++            .find(|(f, _)| !f.is_script())
++        {
++            return Some(format!("a native function `{}`", meta.name));
++        }
++        if !self.type_iterators.is_empty() {
++            return Some("a native type iterator".into());
++        }
++        if self
++            .lazy_functions
++            .as_ref()
++            .map_or(false, lazy::LazyFunctions::has_manifest)
++        {
++            return Some("the functions of a plugin".into());
++        }
++        None
++    }
++
+     /// Create a new [`Module`] by evaluating a Rhai Grain program.
+     ///
+     /// The entire program is encapsulated into each function,
+diff --git a/src/module/resolvers/stat.rs b/src/module/resolvers/stat.rs
+index 489112047adf2247186d47ff957080a61ef468c5..263183d130a8cc26bf3895655f4720eeef6b375f 100644
+--- a/src/module/resolvers/stat.rs
++++ b/src/module/resolvers/stat.rs
+@@ -64,6 +64,15 @@ impl StaticModuleResolver {
+         module.build_index();
+         self.0.insert(path, module.into());
+     }
++    /// Add a [module][Module] that is shared with other modules, keyed to a path.
++    ///
++    /// Unlike [`insert`][Self::insert], the module is neither named after the
++    /// path nor indexed: it is the same module wherever else it is held.
++    #[cfg(feature = "grain")]
++    #[inline(always)]
++    pub(crate) fn insert_shared(&mut self, path: impl Into<Identifier>, module: SharedModule) {
++        self.0.insert(path.into(), module);
++    }
+     /// Remove a [module][Module] given its path.
+     #[inline(always)]
+     pub fn remove(&mut self, path: &str) -> Option<SharedModule> {

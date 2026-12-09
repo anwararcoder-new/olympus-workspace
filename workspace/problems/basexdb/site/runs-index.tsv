@@ -1,0 +1,18 @@
+run	agent	status	verdict	sequence_length	compacted	re_eval_round	state	created_utc	files
+rd716qwww8ydzfcvpx0a12kj1h8kh74h	Orion	completed	FAIL_MISSED_REQUIREMENT	377442.0	compacted		stale	2026-12-05 11:16	7
+rd72gdfy37btgpvbmbmpyw7ey58kh773	Vega	completed	FAIL_MISSED_REQUIREMENT	563267.0			stale	2026-12-05 11:59	7
+rd70y0w4dv3ztdhdxw41tnwd0h8khgey	Orion	completed	PASS_LEGITIMATE	240632.0			stale	2026-12-05 13:20	7
+rd79p6afvk160t9by2jgyh8t0h8kgdk2	Vega	completed	FAIL_MISSED_REQUIREMENT	621892.0			stale	2026-12-05 13:20	7
+rd70fhb65asxvd38w1p7da427d8kkjnw	Orion	completed	FAIL_UNVERIFIED	240632.0		1.0	stale	2026-12-06 15:41	6
+rd723n56tzwfsdsrgd1pfxpbr18kk7jx	Vega	completed	FAIL_UNVERIFIED	621892.0		1.0	stale	2026-12-06 15:41	6
+rd724yj3zekskerp529td8pfxs8kjhj2	Orion	completed	FAIL_UNVERIFIED	377442.0	compacted	1.0	stale	2026-12-06 15:41	6
+rd7bvsa175p2wxr8809wnbx7h58kkk28	Vega	completed	FAIL_UNVERIFIED	563267.0		1.0	stale	2026-12-06 15:41	6
+rd73szk6cbd5xpfajvmyb5qs358kk93f	Vega	completed	FAIL_MISSED_REQUIREMENT	636729.0			stale	2026-12-06 15:44	7
+rd76z4nyg1tr4eh4f25n3ykd2x8kj089	Orion	completed	FAIL_MISSED_REQUIREMENT	431710.0	compacted		stale	2026-12-06 15:44	7
+rd79sjw1aj4j0sd9qhft4gs6wn8kk6a0	Vega	completed	FAIL_MISSED_REQUIREMENT	866425.0			stale	2026-12-06 15:44	7
+rd7cdk5mq80xbxa7vf4rh4qhfs8kkpj0	Orion	completed	FAIL_REGRESSION	416590.0	compacted		stale	2026-12-06 15:44	7
+rd74n4t6wt6e6nkpzaf6484d918knkvc	Orion	completed	FAIL_UNVERIFIED	431710.0	compacted	1.0	stale	2026-12-07 00:18	6
+rd77zajv6d7sqhbmczkee8swws8knvwq	Vega	completed	FAIL_UNVERIFIED	636729.0		1.0	stale	2026-12-07 00:18	6
+rd7dr0dapz0rehxb5n5a8xw8d18kn5ns	Vega	completed	FAIL_UNVERIFIED	866425.0		1.0	stale	2026-12-07 00:18	6
+rd7ekg63p8q1awdkhg31v80yf58km1t3	Orion	completed	FAIL_UNVERIFIED	416590.0	compacted	1.0	stale	2026-12-07 00:18	6
+rd7d224302xs1s1zhpdwfa5awd8kq2ve	Orion	completed	FAIL_REGRESSION	422749.0	compacted		stale	2026-12-08 21:01	7

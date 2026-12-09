@@ -1,0 +1,11 @@
+Run ID: rd73szk6cbd5xpfajvmyb5qs358kk93f
+Solver: Vega
+Run: Vega #3
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 636729.0
+Compacted: no
+Re-eval round: 
+Created: 2026-12-06 15:44 UTC
+Summary: The agent implemented substantial in-memory full-text and resource support and passed all 967 graded baseline tests and 12 of 14 new tests. Two new tests fail because nested writes below a binary resource report a different offending path than the equivalent disk operation, missing the explicit error-parity requirement. Missing offline dependencies separately prevented validation of dependent modules, but do not explain the graded failures.

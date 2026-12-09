@@ -1,0 +1,8 @@
+{
+  "title": "Map generated SQL expressions back to PRQL",
+  "language": "rust",
+  "category": "feature_request",
+  "difficulty": "hard",
+  "githubRepoUrl": "https://github.com/prql/prql",
+  "githubCommitHash": "cb23303a3e0f654d06797c5fabd78cc80487b78f"
+}

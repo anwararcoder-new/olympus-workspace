@@ -1,0 +1,2950 @@
+diff --git a/geode-core/src/main/java/org/apache/geode/cache/Region.java b/geode-core/src/main/java/org/apache/geode/cache/Region.java
+index b787dc6..bbc47ea 100644
+--- a/geode-core/src/main/java/org/apache/geode/cache/Region.java
++++ b/geode-core/src/main/java/org/apache/geode/cache/Region.java
+@@ -354,6 +354,37 @@ public interface Region<K, V> extends ConcurrentMap<K, V> {
+    */
+   void localDestroyRegion(Object aCallbackArgument);
+ 
++  /**
++   * Moves this persistent region to another disk store while it stays in use. The region object,
++   * its entries, attributes, entry statistics, expiration times and indexes are unchanged and no
++   * entry events are raised; only {@link RegionAttributes#getDiskStoreName()} changes. Everything
++   * the region keeps on disk moves: its entries, including values that had overflowed to disk, the
++   * buckets of a partitioned region and the region's Lucene indexes. Afterwards the old disk store
++   * holds nothing for the region, and the region recovers from the new disk store when the cache is
++   * created again. Subregions and colocated regions keep their own disk stores.
++   *
++   * <p>
++   * Cache operations on the region wait while the region moves. Moves run one at a time, and the
++   * region cannot be closed or destroyed while it moves; closing the cache waits for the move to
++   * finish.
++   *
++   * @param diskStoreName the name of the disk store to move to
++   * @throws IllegalArgumentException if there is no disk store with that name
++   * @throws IllegalStateException if the disk store already holds persisted data for a region with
++   *         this region's path or for one of the region's Lucene indexes, which includes the
++   *         region's current disk store; if it is called from within an operation on the region;
++   *         if the buckets of the region are still being recovered from disk; or if the
++   *         directories of the disk store cannot be written or have no room for the region's data
++   * @throws UnsupportedOperationException if the region is not persistent, its disk directories
++   *         were set on the region itself, it is hosted on another member as well, or other members
++   *         have persisted data for it
++   * @throws RegionDestroyedException if the region has been destroyed
++   * @since Geode 2.1
++   */
++  default void moveToDiskStore(String diskStoreName) {
++    throw new UnsupportedOperationException();
++  }
++
+   /**
+    * Does a localDestroyRegion, but leaves behind the disk files if this is a region with
+    * persistBackup set to true. Calls {@link CacheListener#afterRegionDestroy} on each cache
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractDiskRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractDiskRegion.java
+index cfc911e..0c71af0 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractDiskRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractDiskRegion.java
+@@ -55,8 +55,9 @@ import org.apache.geode.logging.internal.log4j.api.LogService;
+ public abstract class AbstractDiskRegion implements DiskRegionView {
+   private static final Logger logger = LogService.getLogger();
+ 
+-  private final DiskStoreImpl ds;
+-  private final long id;
++  /** The disk store and the id in it; both change when the region moves to another disk store. */
++  private volatile DiskStoreImpl ds;
++  private volatile long id;
+   private long clearOplogEntryId = DiskStoreImpl.INVALID_ID;
+   private RegionVersionVector clearRVV;
+   private byte lruAlgorithm;
+@@ -243,6 +244,27 @@ public abstract class AbstractDiskRegion implements DiskRegionView {
+     return ds;
+   }
+ 
++  /**
++   * Makes this disk region a new, empty region of the given disk store, with the given persistent
++   * id if the region has one. The caller has already removed it from its previous disk store.
++   */
++  void moveTo(DiskStoreImpl target, PersistentMemberID newId) {
++    ds = target;
++    id = target.generateRegionId();
++    clearOplogEntryId = DiskStoreImpl.INVALID_ID;
++    clearRVV = null;
++    isRecreated = false;
++    configChanged = false;
++    aboutToDestroy = false;
++    aboutToDestroyDataStorage = false;
++    versionVector = new DiskRegionVersionVector(target.getDiskStoreID());
++    target.addDiskRegion((DiskRegion) this);
++    if (newId != null) {
++      setInitializing(newId);
++      setInitialized();
++    }
++  }
++
+   abstract void beginDestroyRegion(LocalRegion region);
+ 
+   public void resetRVV() {
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractRegion.java
+index d39e2fb..e3b6782 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/AbstractRegion.java
+@@ -224,7 +224,7 @@ public abstract class AbstractRegion implements InternalRegion, AttributesMutato
+ 
+   protected File[] diskDirs;
+   protected int[] diskSizes;
+-  protected String diskStoreName;
++  protected volatile String diskStoreName;
+   protected boolean isDiskSynchronous;
+   private boolean indexMaintenanceSynchronous = false;
+ 
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/CacheDistributionAdvisor.java b/geode-core/src/main/java/org/apache/geode/internal/cache/CacheDistributionAdvisor.java
+index 4970efd..2418e17 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/CacheDistributionAdvisor.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/CacheDistributionAdvisor.java
+@@ -121,6 +121,50 @@ public class CacheDistributionAdvisor extends DistributionAdvisor {
+   private volatile long inRecoveryVersion = 0;
+   private volatile long adviseInRecoveryVersion = -1;
+ 
++  /** The moves of the region to another disk store in progress, guarded by this advisor. */
++  private int diskStoreMoves;
++
++  /**
++   * Runs the check that no other member hosts the region and, unless it throws, makes members that
++   * start hosting the region wait until {@link #endDiskStoreMove()}. A member that joined during a
++   * move would otherwise keep the persistent id the region had before the move.
++   */
++  public synchronized void beginDiskStoreMove(Runnable notHostedElsewhere) {
++    notHostedElsewhere.run();
++    diskStoreMoves++;
++  }
++
++  public synchronized void endDiskStoreMove() {
++    diskStoreMoves--;
++    notifyAll();
++  }
++
++  /** Whether the member with this profile keeps data of the region. */
++  protected boolean hostsData(CacheProfile profile) {
++    return !profile.dataPolicy.isEmpty();
++  }
++
++  @Override
++  public synchronized boolean putProfile(Profile profile, boolean forceProfile) {
++    boolean interrupted = false;
++    try {
++      while (diskStoreMoves > 0 && profile instanceof CacheProfile
++          && hostsData((CacheProfile) profile)) {
++        getAdvisee().getCancelCriterion().checkCancelInProgress(null);
++        try {
++          wait(100);
++        } catch (InterruptedException e) {
++          interrupted = true;
++        }
++      }
++    } finally {
++      if (interrupted) {
++        Thread.currentThread().interrupt();
++      }
++    }
++    return super.putProfile(profile, forceProfile);
++  }
++
+   public synchronized void incInRecoveryVersion() {
+     inRecoveryVersion++;
+   }
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskInitFile.java b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskInitFile.java
+index c6baad2..66386b8 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskInitFile.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskInitFile.java
+@@ -511,7 +511,12 @@ public class DiskInitFile implements DiskInitFileInterpreter {
+     DiskStoreID ownerId = parent.getDiskStoreID();
+     // Create a fake RVV for clear purposes. We only need to memberToVersion information
+     RegionVersionHolder<DiskStoreID> ownerExceptions = memberToVersion.remove(ownerId);
+-    long ownerVersion = ownerExceptions == null ? 0 : ownerExceptions.getVersion();
++    if (ownerExceptions == null) {
++      // a region that moved here from another disk store keeps that store as its version owner
++      // until it is recreated, so a clear it recorded here has no versions of this store yet
++      ownerExceptions = new RegionVersionHolder<>(ownerId);
++    }
++    long ownerVersion = ownerExceptions.getVersion();
+     DiskRegionVersionVector rvv =
+         new DiskRegionVersionVector(ownerId, memberToVersion, ownerVersion,
+             new ConcurrentHashMap<>(), 0L, false, ownerExceptions);
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskRegion.java
+index 0bca3f1..4e5b3d0 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskRegion.java
+@@ -132,7 +132,18 @@ public class DiskRegion extends AbstractDiskRegion {
+     this.cancel = cancel;
+     this.exceptionHandler = exceptionHandler;
+     // this.lock = new StoppableReentrantLock(ds.getCancelCriterion());
+-    rwLock = new StoppableReentrantReadWriteLock(ds.getCancelCriterion());
++    // the region can move to another disk store, so follow the store it is in now
++    rwLock = new StoppableReentrantReadWriteLock(new CancelCriterion() {
++      @Override
++      public String cancelInProgress() {
++        return getDiskStore().getCancelCriterion().cancelInProgress();
++      }
++
++      @Override
++      public RuntimeException generateCancelledException(Throwable throwable) {
++        return getDiskStore().getCancelCriterion().generateCancelledException(throwable);
++      }
++    });
+ 
+     if (ra != null) {
+       byte raLruAlgorithm = (byte) (ra.getEvictionAttributes().getAlgorithm().getValue());
+@@ -329,7 +340,10 @@ public class DiskRegion extends AbstractDiskRegion {
+    */
+   public void put(DiskEntry entry, InternalRegion region, ValueWrapper value, boolean async)
+       throws RegionClearedException {
+-    getDiskStore().put(region, entry, value, async);
++    inCurrentDiskStore(store -> {
++      store.put(region, entry, value, async);
++      return null;
++    });
+   }
+ 
+   /**
+@@ -339,7 +353,7 @@ public class DiskRegion extends AbstractDiskRegion {
+    * @see #getBytesAndBitsWithoutLock(DiskId, boolean, boolean)
+    */
+   Object get(DiskId id) {
+-    return getDiskStore().get(this, id);
++    return inCurrentDiskStore(store -> store.get(this, id));
+   }
+ 
+   /**
+@@ -362,14 +376,14 @@ public class DiskRegion extends AbstractDiskRegion {
+   }
+ 
+   public BytesAndBits getBytesAndBits(DiskId id, boolean faultingIn) {
+-    return getDiskStore().getBytesAndBits(this, id, faultingIn);
++    return inCurrentDiskStore(store -> store.getBytesAndBits(this, id, faultingIn));
+   }
+ 
+   /**
+    * @since GemFire 3.2.1
+    */
+   byte getBits(DiskId id) {
+-    return getDiskStore().getBits(this, id);
++    return inCurrentDiskStore(store -> store.getBits(this, id));
+   }
+ 
+   /**
+@@ -384,7 +398,7 @@ public class DiskRegion extends AbstractDiskRegion {
+    * @throws IllegalArgumentException If <code>id</code> is less than zero, no action is taken.
+    */
+   public Object getNoBuffer(DiskId id) {
+-    return getDiskStore().getNoBuffer(this, id);
++    return inCurrentDiskStore(store -> store.getNoBuffer(this, id));
+   }
+ 
+   /**
+@@ -396,12 +410,18 @@ public class DiskRegion extends AbstractDiskRegion {
+    *         less than zero, no action is taken.
+    */
+   void remove(LocalRegion region, DiskEntry entry) throws RegionClearedException {
+-    getDiskStore().remove(region, entry, false, false);
++    inCurrentDiskStore(store -> {
++      store.remove(region, entry, false, false);
++      return null;
++    });
+   }
+ 
+   public void remove(InternalRegion region, DiskEntry entry, boolean async, boolean isClear)
+       throws RegionClearedException {
+-    getDiskStore().remove(region, entry, async, isClear);
++    inCurrentDiskStore(store -> {
++      store.remove(region, entry, async, isClear);
++      return null;
++    });
+   }
+ 
+   ////////////////////// Access Methods for DiskRegionSegment ///////////////
+@@ -420,21 +440,27 @@ public class DiskRegion extends AbstractDiskRegion {
+    * @since GemFire 5.7
+    */
+   public Object getSerializedData(DiskId id) {
+-    return getDiskStore().getSerializedData(this, id);
++    return inCurrentDiskStore(store -> store.getSerializedData(this, id));
+   }
+ 
+   /**
+    * @since GemFire prPersistSprint1
+    */
+   public void scheduleAsyncWrite(AsyncDiskEntry ade) {
+-    getDiskStore().scheduleAsyncWrite(ade);
++    inCurrentDiskStore(store -> {
++      store.scheduleAsyncWrite(ade);
++      return null;
++    });
+   }
+ 
+   /**
+    * @since GemFire prPersistSprint1
+    */
+   public void unscheduleAsyncWrite(DiskId did) {
+-    getDiskStore().unscheduleAsyncWrite(did);
++    inCurrentDiskStore(store -> {
++      store.unscheduleAsyncWrite(did);
++      return null;
++    });
+   }
+ 
+   public boolean testWaitForAsyncFlusherThread(int waitMs) {
+@@ -626,26 +652,51 @@ public class DiskRegion extends AbstractDiskRegion {
+   }
+ 
+   /**
+-   * Note that this is no longer implemented by getting a write lock but instead locks the same lock
+-   * that acquireReadLock does.
++   * Takes the write side of the lock whose read side every disk operation of the region holds, so
++   * no such operation runs until {@link #releaseWriteLock()}. The read side is also what keeps the
++   * region in its disk store while an operation runs; see {@link #acquireReadLock()}.
+    */
+   void acquireWriteLock() {
+     rwLock.writeLock().lock();
+     // basicAcquireLock();
+   }
+ 
+-  /**
+-   * Note that this is no longer implemented by getting a read lock but instead locks the same lock
+-   * that acquireWriteLock does.
+-   */
+   void releaseWriteLock() {
+     rwLock.writeLock().unlock();
+     // this.lock.unlock();
+   }
+ 
++  /** An operation on the disk store of this region. */
++  @FunctionalInterface
++  private interface DiskStoreOperation<T, E extends Exception> {
++    T apply(DiskStoreImpl store) throws E;
++  }
++
++  /**
++   * Runs the operation on the disk store this region is in. The region can move to another disk
++   * store while a thread waits for its lock; holding the read side of the lock makes sure the
++   * operation reaches the disk store the region is in. A thread that already holds the lock needs
++   * no more.
++   */
++  private <T, E extends Exception> T inCurrentDiskStore(DiskStoreOperation<T, E> operation)
++      throws E {
++    if (rwLock.isHeldByCurrentThread()) {
++      return operation.apply(getDiskStore());
++    }
++    basicAcquireReadLock();
++    try {
++      return operation.apply(getDiskStore());
++    } finally {
++      basicReleaseReadLock();
++    }
++  }
++
+   @Override
+   public void acquireReadLock() {
+-    getDiskStore().acquireReadLock(this);
++    // once the lock is held the region stays in its disk store, so the disk store that counts the
++    // operation is the one the region is in
++    basicAcquireReadLock();
++    getDiskStore().readLockAcquired(this);
+   }
+ 
+   @Override
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreImpl.java b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreImpl.java
+index dd2bb2c..db2c802 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreImpl.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreImpl.java
+@@ -1174,6 +1174,14 @@ public class DiskStoreImpl implements DiskStore {
+    */
+   void acquireReadLock(DiskRegion dr) {
+     dr.basicAcquireReadLock();
++    readLockAcquired(dr);
++  }
++
++  /**
++   * Counts an operation on the given disk region, whose read lock the calling thread has just
++   * taken; releases it again if the region is closed.
++   */
++  void readLockAcquired(DiskRegion dr) {
+     synchronized (closeRegionGuard) {
+       entryOpsCount.incrementAndGet();
+       if (dr.isRegionClosed()) {
+@@ -3327,6 +3335,52 @@ public class DiskStoreImpl implements DiskStore {
+     }
+   }
+ 
++  /**
++   * Drops the writes of the given region that are still queued for this disk store. The caller
++   * holds the region's disk region write lock and writes the region's entries itself.
++   */
++  void dropQueuedWrites(LocalRegion region) {
++    clearAsyncQueue(region, false, null);
++    clearDrainList(region, null);
++  }
++
++  /**
++   * Removes the given disk region, whose region is moving to another disk store, from this disk
++   * store: its records here are destroyed as for a destroyed region, but the region and its entries
++   * are left alone. The caller holds the disk region's write lock.
++   */
++  void removeMovingRegion(DiskRegion dr) {
++    acquireCompactorWriteLock();
++    try {
++      synchronized (lock) {
++        getDiskInitFile().beginDestroyRegion(dr);
++        getPersistentOplogSet(dr).basicDestroy(dr);
++        getDiskInitFile().endDestroyRegion(dr);
++      }
++    } finally {
++      releaseCompactorWriteLock();
++    }
++  }
++
++  /**
++   * Returns true if this disk store holds persisted data, open or closed, for a region with the
++   * given full path, or for one of the buckets of a partitioned region with that path. The
++   * configuration of a partitioned region is checked separately.
++   */
++  boolean hasPersistedRegion(String regionPath) {
++    if (getDiskInitFile().getDiskRegionByName(regionPath) != null
++        || getDiskInitFile().getDiskRegionByPrName(regionPath) != null) {
++      return true;
++    }
++    for (DiskRegion dr : drMap.values()) {
++      if (dr.getName().equals(regionPath)
++          || dr.isBucket() && regionPath.equals(dr.getPrName())) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   void addPersistentPR(String name, PRPersistentConfig config) {
+     getDiskInitFile().createPersistentPR(name, config);
+   }
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreMove.java b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreMove.java
+new file mode 100644
+index 0000000..38fcb11
+--- /dev/null
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/DiskStoreMove.java
+@@ -0,0 +1,543 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more contributor license
++ * agreements. See the NOTICE file distributed with this work for additional information regarding
++ * copyright ownership. The ASF licenses this file to You under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the License. You may obtain a
++ * copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the License
++ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
++ * or implied. See the License for the specific language governing permissions and limitations under
++ * the License.
++ */
++package org.apache.geode.internal.cache;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.IdentityHashMap;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.TimeUnit;
++
++import org.apache.logging.log4j.Logger;
++
++import org.apache.geode.cache.DiskAccessException;
++import org.apache.geode.internal.cache.entries.AbstractOplogDiskRegionEntry;
++import org.apache.geode.internal.cache.entries.DiskEntry;
++import org.apache.geode.internal.cache.eviction.EvictableEntry;
++import org.apache.geode.internal.cache.partitioned.PersistentBucketRecoverer;
++import org.apache.geode.internal.cache.persistence.BytesAndBits;
++import org.apache.geode.internal.cache.persistence.PersistentMemberID;
++import org.apache.geode.internal.cache.persistence.UninterruptibleFileChannel;
++import org.apache.geode.internal.cache.persistence.UninterruptibleRandomAccessFile;
++import org.apache.geode.internal.cache.versions.RegionVersionVector;
++import org.apache.geode.internal.cache.wan.AbstractGatewaySender;
++import org.apache.geode.logging.internal.log4j.api.LogService;
++
++/**
++ * Moves persistent regions, and everything they keep on disk, from their disk store to another
++ * disk store while the regions stay in use.
++ *
++ * <p>
++ * Each disk region object is detached from its old disk store and attached to the new one, so every
++ * object that refers to it (the region, the bucket proxy, the persistence advisor) keeps working.
++ * The region entries stay the same objects; only their disk ids are reset. Every entry, including
++ * the values that only live on disk, is written again in the new disk store, and the old disk store
++ * forgets the region as if it had been destroyed.
++ *
++ * <p>
++ * Cache modifications of the moved regions wait while the move runs, as they do for a clear, and so
++ * do bucket creation and the dispatching of the queues that move. Before the old disk store is
++ * touched, the values a region keeps only on disk are copied to a spill file in the new disk store,
++ * whose directories are checked for room and for writing. An interrupt of the moving thread does
++ * not stop the move; the thread's interrupt status is kept. A crash of the member during the move
++ * is not recovered from.
++ */
++class DiskStoreMove {
++  private static final Logger logger = LogService.getLogger();
++
++  private static final long LOCK_ATTEMPT_MILLIS = 100;
++
++  /** Bytes an entry takes on disk besides its value, for the room check. */
++  private static final int ENTRY_OVERHEAD = 64;
++
++  private final DiskStoreImpl target;
++
++  /** The regions that are not partitioned. */
++  private final Set<LocalRegion> regions = new LinkedHashSet<>();
++
++  /** The partitioned regions that move, with the disk store each one leaves. */
++  private final Map<PartitionedRegion, DiskStoreImpl> partitionedRegions = new LinkedHashMap<>();
++
++  /** The kind of disk id the entries need in the target disk store. */
++  private final Class<? extends DiskId> targetDiskIdClass;
++
++  DiskStoreMove(DiskStoreImpl target) {
++    this.target = target;
++    targetDiskIdClass =
++        DiskId.createDiskId(target.getMaxOplogSize(), true, target.needsLinkedList()).getClass();
++  }
++
++  void addRegion(LocalRegion region) {
++    regions.add(region);
++  }
++
++  void addPartitionedRegion(PartitionedRegion region) {
++    partitionedRegions.put(region, region.getDiskStore());
++  }
++
++  /**
++   * Throws if the added regions cannot move to the target disk store. Nothing has changed yet.
++   */
++  void check() {
++    for (LocalRegion region : regions) {
++      checkPathFree(region.getFullPath());
++      checkDiskRegion(region.getFullPath(), region.getDiskRegion());
++    }
++    for (PartitionedRegion region : partitionedRegions.keySet()) {
++      // the buckets of a recovered region come back from disk in the background; one that has not
++      // come back yet would move without its data
++      PersistentBucketRecoverer recoverer =
++          region.getRedundancyProvider().getPersistentBucketRecoverer();
++      if (recoverer != null) {
++        recoverer.await(target.getCache().getLockTimeout(), TimeUnit.SECONDS);
++        if (!recoverer.hasRecoveryCompleted()) {
++          throw new IllegalStateException(String.format(
++              "The buckets of the region %s are still being recovered from disk",
++              region.getFullPath()));
++        }
++      }
++      // a disk store keeps a copy of the configuration of each partitioned region colocated with a
++      // region it holds; that copy is not data of the region
++      PartitionedRegion parent = region.getColocatedWithRegion();
++      boolean configCopy = parent != null && parent.getDiskStore() == target;
++      checkPathFree(region.getFullPath());
++      if (!configCopy && target.getPersistentPRConfig(region.getFullPath()) != null) {
++        throw pathTaken(region.getFullPath());
++      }
++      for (ProxyBucketRegion proxy : proxies(region)) {
++        checkDiskRegion(region.getFullPath(), proxy.getDiskRegion());
++        // a bucket that waits to be created, for example until a colocated region is created
++        // again, still holds the data recovered for it; the move would leave that data behind
++        DiskRegion diskRegion = proxy.getDiskRegion();
++        if (proxy.getCreatedBucketRegion() == null && diskRegion != null
++            && diskRegion.getRecoveredEntryMap() != null
++            && diskRegion.getRecoveredEntryMap().size() > 0) {
++          throw new IllegalStateException(String.format(
++              "The region %s has buckets whose data is recovered but not created yet",
++              region.getFullPath()));
++        }
++      }
++    }
++  }
++
++  private void checkPathFree(String path) {
++    if (target.hasPersistedRegion(path)) {
++      throw pathTaken(path);
++    }
++  }
++
++  private IllegalStateException pathTaken(String path) {
++    return new IllegalStateException(String.format(
++        "The disk store %s already has persisted data for the region %s", target.getName(),
++        path));
++  }
++
++  private void checkDiskRegion(String path, DiskRegion diskRegion) {
++    if (diskRegion == null) {
++      return;
++    }
++    if (!diskRegion.getOnlineMembers().isEmpty() || !diskRegion.getOfflineMembers().isEmpty()
++        || !diskRegion.getOfflineAndEqualMembers().isEmpty()) {
++      throw new UnsupportedOperationException(String.format(
++          "Other members have persisted data for the region %s", path));
++    }
++  }
++
++  /** Moves every added region. The caller has checked that the move is allowed. */
++  void run() {
++    List<PartitionedRegionDataStore> creationLocked = new ArrayList<>();
++    List<RegionVersionVector<?>> modificationLocked = new ArrayList<>();
++    List<AbstractGatewaySender> paused = new ArrayList<>();
++    try {
++      for (PartitionedRegion region : partitionedRegions.keySet()) {
++        AbstractGatewaySender sender =
++            region.isShadowPR() ? region.getParallelGatewaySender() : null;
++        if (sender != null && sender.isRunning() && !sender.isPaused()) {
++          sender.pause();
++          paused.add(sender);
++          if (sender.getEventProcessor() != null) {
++            sender.getEventProcessor().waitForDispatcherToPause();
++          }
++        }
++      }
++      // no bucket is created while the buckets move
++      for (PartitionedRegion region : partitionedRegions.keySet()) {
++        PartitionedRegionDataStore dataStore = region.getDataStore();
++        if (dataStore != null) {
++          dataStore.bucketCreationLock.writeLock().lock();
++          creationLocked.add(dataStore);
++        }
++      }
++      List<LocalRegion> withEntries = new ArrayList<>(regions);
++      List<DiskRegion> withoutEntries = new ArrayList<>();
++      for (PartitionedRegion region : partitionedRegions.keySet()) {
++        for (ProxyBucketRegion proxy : proxies(region)) {
++          BucketRegion bucket = proxy.getCreatedBucketRegion();
++          if (bucket != null) {
++            withEntries.add(bucket);
++          } else if (proxy.getDiskRegion() != null) {
++            withoutEntries.add(proxy.getDiskRegion());
++          }
++        }
++      }
++      lockCacheModifications(withEntries, modificationLocked);
++
++      try (ValueSpill spill = new ValueSpill(target)) {
++        // nothing has changed until every value that only lives on disk is copied to a spill file
++        // in the new disk store; a disk store that cannot take the data is refused here
++        spill.open();
++        long bytes = 0;
++        for (LocalRegion region : withEntries) {
++          bytes += spill.stage(region, region.getDiskRegion());
++        }
++        checkRoom(bytes);
++        for (LocalRegion region : withEntries) {
++          moveDiskRegion(region, region.getDiskRegion(), spill);
++          region.diskStoreMoved(target);
++        }
++        for (DiskRegion diskRegion : withoutEntries) {
++          moveDiskRegion(null, diskRegion, spill);
++        }
++      }
++      // the regions that moved with a partitioned region come after it; they go first so that the
++      // configurations of colocated children are already in their new disk stores
++      List<PartitionedRegion> moved = new ArrayList<>(partitionedRegions.keySet());
++      for (int i = moved.size() - 1; i >= 0; i--) {
++        PartitionedRegion region = moved.get(i);
++        region.partitionedRegionMoved(partitionedRegions.get(region), target);
++      }
++      for (PartitionedRegion region : partitionedRegions.keySet()) {
++        if (region.isShadowPR() && region.getParallelGatewaySender() != null) {
++          region.getParallelGatewaySender().setDiskStoreName(target.getName());
++        }
++      }
++      target.forceFlush();
++    } finally {
++      for (RegionVersionVector<?> rvv : modificationLocked) {
++        rvv.unlockCacheModifications();
++      }
++      for (PartitionedRegionDataStore dataStore : creationLocked) {
++        dataStore.bucketCreationLock.writeLock().unlock();
++      }
++      for (AbstractGatewaySender sender : paused) {
++        sender.resume();
++      }
++    }
++  }
++
++  private static List<ProxyBucketRegion> proxies(PartitionedRegion region) {
++    List<ProxyBucketRegion> result = new ArrayList<>();
++    ProxyBucketRegion[] proxies = region.getRegionAdvisor().getProxyBucketArray();
++    if (proxies != null) {
++      for (ProxyBucketRegion proxy : proxies) {
++        result.add(proxy);
++      }
++    }
++    return result;
++  }
++
++  /**
++   * Blocks the cache modifications of every region, as a clear does. A transaction locks several
++   * buckets in no particular order, so all the locks are taken together or none is kept.
++   */
++  private void lockCacheModifications(List<LocalRegion> regions,
++      List<RegionVersionVector<?>> locked) {
++    List<RegionVersionVector<?>> vectors = new ArrayList<>();
++    for (LocalRegion region : regions) {
++      RegionVersionVector<?> rvv = region.getVersionVector();
++      if (rvv != null) {
++        if (rvv.isCacheModificationInProgressByCurrentThread()) {
++          throw new IllegalStateException(String.format(
++              "The region %s cannot move to another disk store from within one of its operations",
++              region.getFullPath()));
++        }
++        vectors.add(rvv);
++      }
++    }
++    boolean interrupted = false;
++    try {
++      while (true) {
++        target.getCache().getCancelCriterion().checkCancelInProgress(null);
++        try {
++          for (RegionVersionVector<?> rvv : vectors) {
++            if (!rvv.tryLockCacheModifications(LOCK_ATTEMPT_MILLIS, TimeUnit.MILLISECONDS)) {
++              break;
++            }
++            locked.add(rvv);
++          }
++        } catch (InterruptedException e) {
++          interrupted = true;
++        }
++        if (locked.size() == vectors.size()) {
++          return;
++        }
++        for (RegionVersionVector<?> rvv : locked) {
++          rvv.unlockCacheModifications();
++        }
++        locked.clear();
++      }
++    } finally {
++      if (interrupted) {
++        Thread.currentThread().interrupt();
++      }
++    }
++  }
++
++  /**
++   * Moves one disk region and the entries of its region (null for a bucket that is not hosted).
++   */
++  private void moveDiskRegion(LocalRegion region, DiskRegion diskRegion, ValueSpill spill) {
++    if (diskRegion == null || diskRegion.getDiskStore() == target) {
++      return;
++    }
++    DiskStoreImpl source = diskRegion.getDiskStore();
++    // values recovered from the old disk store in the background must be in place first
++    source.waitForAsyncRecovery(diskRegion);
++    List<DiskEntry> evictedWhileWriting = new ArrayList<>();
++    diskRegion.acquireWriteLock();
++    try {
++      List<DiskEntry> entries = new ArrayList<>();
++      if (region != null) {
++        for (RegionEntry regionEntry : region.getRegionMap().regionEntries()) {
++          DiskEntry entry = (DiskEntry) regionEntry;
++          if (entry.isRemovedPhase2()) {
++            continue;
++          }
++          // an entry evicted since its values were staged is staged now
++          spill.stageIfOnDiskOnly(entry, diskRegion);
++          entries.add(entry);
++        }
++        // the copy below writes the value each entry holds now; the writes still queued for the
++        // old disk store must not reach the new one
++        source.dropQueuedWrites(region);
++        for (DiskEntry entry : entries) {
++          DiskId diskId = entry.getDiskId();
++          synchronized (diskId) {
++            if (diskId.isPendingAsync()) {
++              diskId.setPendingAsync(false);
++              if (entry instanceof EvictableEntry && ((EvictableEntry) entry).isEvicted()) {
++                evictedWhileWriting.add(entry);
++              }
++            }
++          }
++        }
++      }
++
++      PersistentMemberID persistentId = diskRegion.getMyPersistentID() != null
++          || diskRegion.getMyInitializingID() != null ? target.generatePersistentID() : null;
++      source.removeMovingRegion(diskRegion);
++      diskRegion.moveTo(target, persistentId);
++
++      for (DiskEntry entry : entries) {
++        giveNewDiskId(entry);
++        BytesAndBits onDisk = spill.take(entry);
++        DiskEntry.Helper.ValueWrapper value = onDisk == null
++            ? DiskEntry.Helper.createValueWrapperFromEntry(entry, region, null)
++            : new DiskEntry.Helper.ByteArrayValueWrapper(
++                EntryBits.isSerialized(onDisk.getBits()), onDisk.getBytes());
++        diskRegion.put(entry, region, value, false);
++      }
++      if (region != null && region.getVersionVector() != null) {
++        target.writeRVV(diskRegion, region, true);
++        target.writeRVVGC(diskRegion, region);
++      }
++    } catch (RegionClearedException e) {
++      // cache modifications, clear included, wait while the region moves
++      throw new IllegalStateException(e);
++    } finally {
++      diskRegion.releaseWriteLock();
++    }
++    for (DiskEntry entry : evictedWhileWriting) {
++      finishEviction(region, diskRegion, entry);
++    }
++  }
++
++  /**
++   * Resets the entry's disk id so the entry is written to the new disk store as a new one. A new
++   * disk store whose oplogs are on the other side of 2 GB needs another kind of disk id, which the
++   * entry gets instead.
++   */
++  private void giveNewDiskId(DiskEntry entry) {
++    DiskId diskId = entry.getDiskId();
++    synchronized (diskId) {
++      if (diskId.getClass() == targetDiskIdClass) {
++        diskId.setKeyId(DiskStoreImpl.INVALID_ID);
++        diskId.setOplogId(-1);
++        diskId.setOffsetInOplog(-1);
++        diskId.setValueLength(0);
++        diskId.unmarkForWriting();
++      } else {
++        ((AbstractOplogDiskRegionEntry) entry).replaceDiskId(
++            DiskId.createDiskId(target.getMaxOplogSize(), true, target.needsLinkedList()));
++      }
++    }
++  }
++
++  /** Refuses a disk store whose directories do not have room for the data that moves to it. */
++  private void checkRoom(long bytes) {
++    long usable = 0;
++    for (File dir : target.getDiskDirs()) {
++      usable += dir.getUsableSpace();
++    }
++    if (bytes > usable) {
++      throw new IllegalStateException(String.format(
++          "The disk store %s does not have room for %d bytes", target.getName(), bytes));
++    }
++  }
++
++  /**
++   * Holds the values that only live on disk while their region moves, in a file of the new disk
++   * store, so that the move needs no more memory than the region uses.
++   */
++  private static class ValueSpill implements AutoCloseable {
++    private final DiskStoreImpl target;
++    private final Map<DiskEntry, long[]> staged = new IdentityHashMap<>();
++    private File file;
++    private UninterruptibleRandomAccessFile spillFile;
++    private UninterruptibleFileChannel channel;
++
++    ValueSpill(DiskStoreImpl target) {
++      this.target = target;
++    }
++
++    /**
++     * Opens the spill file, after making sure a file can be written in every directory of the new
++     * disk store; a disk store whose directories cannot be written is refused before anything
++     * moves.
++     */
++    void open() {
++      try {
++        for (File dir : target.getDiskDirs()) {
++          Files.delete(File.createTempFile("moving", ".tmp", dir).toPath());
++        }
++        file = File.createTempFile("moving", ".tmp", target.getDiskDirs()[0]);
++        // an interrupt of the moving thread must not close the file, as it does not close an oplog
++        spillFile = new UninterruptibleRandomAccessFile(file, "rw");
++        channel = spillFile.getChannel();
++      } catch (IOException e) {
++        throw new IllegalStateException(String.format(
++            "The directories of the disk store %s cannot be written", target.getName()), e);
++      }
++    }
++
++    /**
++     * Copies the values of the region that only live on disk; returns the number of bytes the
++     * region's entries take on disk.
++     */
++    long stage(LocalRegion region, DiskRegion diskRegion) {
++      long bytes = 0;
++      diskRegion.acquireReadLock();
++      try {
++        for (RegionEntry regionEntry : region.getRegionMap().regionEntries()) {
++          DiskEntry entry = (DiskEntry) regionEntry;
++          if (!entry.isRemovedPhase2()) {
++            stageIfOnDiskOnly(entry, diskRegion);
++            bytes += entry.getDiskId().getValueLength() + ENTRY_OVERHEAD;
++          }
++        }
++      } finally {
++        diskRegion.releaseReadLock();
++      }
++      return bytes;
++    }
++
++    void stageIfOnDiskOnly(DiskEntry entry, DiskRegion diskRegion) {
++      DiskId diskId = entry.getDiskId();
++      if (!entry.isValueNull() || diskId.getKeyId() == DiskStoreImpl.INVALID_ID
++          || staged.containsKey(entry)) {
++        return;
++      }
++      BytesAndBits value = diskRegion.getBytesAndBits(diskId, false);
++      try {
++        long position = channel.size();
++        ByteBuffer buffer = ByteBuffer.wrap(value.getBytes());
++        channel.position(position);
++        while (buffer.hasRemaining()) {
++          channel.write(buffer);
++        }
++        staged.put(entry, new long[] {position, value.getBytes().length, value.getBits()});
++      } catch (IOException e) {
++        throw new DiskAccessException(String.format(
++            "The disk store %s cannot take the region's data", target.getName()), e,
++            target);
++      }
++    }
++
++    /** Returns the staged value of the entry, or null if it was not staged. */
++    BytesAndBits take(DiskEntry entry) {
++      long[] location = staged.remove(entry);
++      if (location == null) {
++        return null;
++      }
++      ByteBuffer buffer = ByteBuffer.allocate((int) location[1]);
++      try {
++        channel.position(location[0]);
++        while (buffer.hasRemaining()) {
++          if (channel.read(buffer) < 0) {
++            throw new IOException("The spill file " + file + " is shorter than expected");
++          }
++        }
++      } catch (IOException e) {
++        throw new DiskAccessException(String.format(
++            "The disk store %s cannot read the region's data back", target.getName()), e,
++            target);
++      }
++      return new BytesAndBits(buffer.array(), (byte) location[2]);
++    }
++
++    @Override
++    public void close() {
++      try {
++        if (spillFile != null) {
++          spillFile.close();
++        }
++        if (file != null) {
++          Files.deleteIfExists(file.toPath());
++        }
++      } catch (IOException e) {
++        logger.warn("Could not delete the spill file {}", file, e);
++      }
++    }
++  }
++
++  /**
++   * An entry evicted to an asynchronous disk store keeps its value in memory until the value is
++   * written; the old disk store will not write it any more, so the eviction ends here, as it does
++   * when the asynchronous write is done.
++   */
++  private static void finishEviction(LocalRegion region, DiskRegion diskRegion, DiskEntry entry) {
++    synchronized (entry) {
++      if (!((EvictableEntry) entry).isEvicted() || entry.isValueNull()) {
++        return;
++      }
++      Token value = entry.getValueAsToken();
++      if (Token.isInvalid(value) || value == Token.TOMBSTONE || Token.isRemoved(value)) {
++        return;
++      }
++      region.updateSizeOnEvict(entry.getKey(), region.calculateRegionEntryValueSize(entry));
++      DiskEntry.Helper.updateStats(diskRegion, region, -1, 1,
++          entry.getDiskId().getValueLength());
++      entry.handleValueOverflow(region);
++      entry.setValueWithContext(region, null);
++    }
++  }
++}
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/DistributedRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/DistributedRegion.java
+index faadd1a..8afb11a 100755
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/DistributedRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/DistributedRegion.java
+@@ -278,6 +278,25 @@ public class DistributedRegion extends LocalRegion implements InternalDistribute
+     }
+   }
+ 
++  @Override
++  void beginMoveToDiskStore() {
++    getCacheDistributionAdvisor().beginDiskStoreMove(() -> {
++      // members with an empty data policy only access the region, they do not host it
++      Set<InternalDistributedMember> hosts =
++          new HashSet<>(getCacheDistributionAdvisor().adviseGeneric());
++      hosts.removeAll(getCacheDistributionAdvisor().adviseEmptys());
++      if (!hosts.isEmpty()) {
++        throw new UnsupportedOperationException(String.format(
++            "The region %s is hosted by another member as well", getFullPath()));
++      }
++    });
++  }
++
++  @Override
++  void endMoveToDiskStore() {
++    getCacheDistributionAdvisor().endDiskStoreMove();
++  }
++
+   @Override
+   protected EventTracker createEventTracker() {
+     EventTracker tracker = new DistributedEventTracker(this);
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/GemFireCacheImpl.java b/geode-core/src/main/java/org/apache/geode/internal/cache/GemFireCacheImpl.java
+index 3918e06..f57664f 100755
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/GemFireCacheImpl.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/GemFireCacheImpl.java
+@@ -2221,7 +2221,14 @@ public class GemFireCacheImpl implements InternalCache, InternalClientCache, Has
+         }
+ 
+         this.keepAlive = keepAlive;
+-        isClosing = true;
++        if (systemFailureCause == null) {
++          // a region moving to another disk store finishes moving before its disk stores close
++          synchronized (LocalRegion.diskStoreMoveLock) {
++            isClosing = true;
++          }
++        } else {
++          isClosing = true;
++        }
+         logger.info("{}: Now closing.", this);
+ 
+         // we don't clear the prID map if there is a system failure. Other
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/LocalRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/LocalRegion.java
+index c46c528..9c666e0 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/LocalRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/LocalRegion.java
+@@ -874,14 +874,103 @@ public class LocalRegion extends AbstractRegion implements LoaderHelperFactory,
+     return cache.getInternalDistributedSystem().getDistributedMember();
+   }
+ 
++  /**
++   * The version member of a persistent region: the id of its disk store when the region's version
++   * vector was created, which happens while the region is created. It stays the same when the
++   * region moves to another disk store, so the versions the region generates keep following its
++   * version vector; once the region is recovered from the new disk store, that store's id becomes
++   * its version member.
++   */
++  private volatile VersionSource<?> persistentVersionMember;
++
+   @Override
+   public VersionSource getVersionMember() {
+     if (getDataPolicy().withPersistence()) {
+-      return getDiskStore().getDiskStoreID();
++      VersionSource<?> member = persistentVersionMember;
++      if (member == null) {
++        member = getDiskStore().getDiskStoreID();
++        persistentVersionMember = member;
++      }
++      return member;
+     }
+     return cache.getInternalDistributedSystem().getDistributedMember();
+   }
+ 
++  /**
++   * Moves of regions to other disk stores run one at a time, holding this lock; closing the cache
++   * takes it too, so a running move finishes first and no move starts once the cache is closing.
++   */
++  static final Object diskStoreMoveLock = new Object();
++
++  @Override
++  public void moveToDiskStore(String diskStoreName) {
++    checkReadiness();
++    if (diskStoreName == null) {
++      throw new IllegalArgumentException("The disk store name must not be null");
++    }
++    DiskStoreImpl target = (DiskStoreImpl) getGemFireCache().findDiskStore(diskStoreName);
++    if (target == null) {
++      throw new IllegalArgumentException(
++          String.format("Disk store %s not found", diskStoreName));
++    }
++    synchronized (diskStoreMoveLock) {
++      // the region is not closed or destroyed while it moves
++      acquireDestroyLock();
++      try {
++        checkReadiness();
++        // a cache that started closing does not wait for a move that has not started
++        getCancelCriterion().checkCancelInProgress(null);
++        checkMoveToDiskStore();
++        beginMoveToDiskStore();
++        try {
++          DiskStoreMove move = new DiskStoreMove(target);
++          addToDiskStoreMove(move);
++          move.check();
++          move.run();
++        } finally {
++          endMoveToDiskStore();
++        }
++      } finally {
++        releaseDestroyLock();
++      }
++    }
++  }
++
++  /**
++   * Throws if this kind of region cannot move to another disk store. Nothing has changed yet when
++   * this is called.
++   */
++  void checkMoveToDiskStore() {
++    if (!getDataPolicy().withPersistence()) {
++      throw new UnsupportedOperationException(
++          String.format("The region %s is not persistent", getFullPath()));
++    }
++    if (getDiskStore().getOwnedByRegion()) {
++      throw new UnsupportedOperationException(String.format(
++          "The region %s keeps its data in disk directories set on the region, not in a disk store",
++          getFullPath()));
++    }
++  }
++
++  /** Adds this region, and the regions that move with it, to the move. */
++  /**
++   * Called once the region may move: throws if another member hosts it, and holds off members
++   * that start hosting it until {@link #endMoveToDiskStore()}.
++   */
++  void beginMoveToDiskStore() {}
++
++  void endMoveToDiskStore() {}
++
++  void addToDiskStoreMove(DiskStoreMove move) {
++    move.addRegion(this);
++  }
++
++  /** Called once this region's data has moved to the given disk store. */
++  void diskStoreMoved(DiskStoreImpl target) {
++    diskStoreImpl = target;
++    diskStoreName = target.getName();
++  }
++
+   // TODO: createSubregion method is too complex for IDE to analyze
+   @Override
+   public Region createSubregion(String subregionName, RegionAttributes regionAttributes,
+@@ -7508,7 +7597,8 @@ public class LocalRegion extends AbstractRegion implements LoaderHelperFactory,
+     return listeners != null && listeners.length > 0;
+   }
+ 
+-  private final DiskStoreImpl diskStoreImpl;
++  /** Changes when the region moves to another disk store. */
++  private volatile DiskStoreImpl diskStoreImpl;
+ 
+   @Override
+   public DiskStoreImpl getDiskStore() {
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/PartitionedRegion.java b/geode-core/src/main/java/org/apache/geode/internal/cache/PartitionedRegion.java
+index 61a0aae..de45ab1 100755
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/PartitionedRegion.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/PartitionedRegion.java
+@@ -9407,6 +9407,83 @@ public class PartitionedRegion extends LocalRegion
+     getRegionAdvisor().markBucketsOnMember(member, false/* sick */);
+   }
+ 
++  @Override
++  void beginMoveToDiskStore() {
++    getRegionAdvisor().beginDiskStoreMove(() -> {
++      // accessors (local max memory 0) hold no data, so only other data stores host the region
++      if (!getRegionAdvisor().adviseDataStore().isEmpty()) {
++        throw new UnsupportedOperationException(String.format(
++            "The region %s is hosted by another member as well", getFullPath()));
++      }
++    });
++  }
++
++  @Override
++  void endMoveToDiskStore() {
++    getRegionAdvisor().endDiskStoreMove();
++  }
++
++  @Override
++  void addToDiskStoreMove(DiskStoreMove move) {
++    move.addPartitionedRegion(this);
++    for (PartitionedRegion region : getRegionsMovingWith()) {
++      move.addPartitionedRegion(region);
++    }
++  }
++
++  /**
++   * The colocated regions a cache service created for this region in its disk store, such as the
++   * file regions and the queues of Lucene indexes; they move with it to another disk store. The
++   * regions colocated with this one by the application keep their disk stores.
++   */
++  private List<PartitionedRegion> getRegionsMovingWith() {
++    List<PartitionedRegion> result = new ArrayList<>();
++    for (PartitionedRegion child : ColocationHelper.getColocatedChildRegions(this)) {
++      boolean serviceRegion = child.isUsedForMetaRegion() || child.isShadowPR()
++          && child.getParallelGatewaySender() != null
++          && child.getParallelGatewaySender().getIsMetaQueue();
++      if (serviceRegion && child.getDiskStore() == getDiskStore()) {
++        result.add(child);
++      }
++    }
++    return result;
++  }
++
++  /**
++   * Called once the buckets of this region have moved from the given disk store to the region's new
++   * one. A partitioned region's persistent configuration is kept in its own disk store and, when
++   * that differs, in the disk store of the region it is colocated with, so the configurations of
++   * this region and of its colocated children follow.
++   */
++  void partitionedRegionMoved(DiskStoreImpl source, DiskStoreImpl target) {
++    PRPersistentConfig config = source.getPersistentPRConfig(getFullPath());
++    PartitionedRegion parent = getColocatedWithRegion();
++    DiskStoreImpl parentStore = parent == null ? null : parent.getDiskStore();
++    if (config != null) {
++      target.addPersistentPR(getFullPath(), config);
++      if (source != parentStore) {
++        source.removePersistentPR(getFullPath());
++      }
++    }
++    for (PartitionedRegion child : ColocationHelper.getColocatedChildRegions(this)) {
++      DiskStoreImpl childStore = child.getDiskStore();
++      if (!child.getDataPolicy().withPersistence() || childStore == null) {
++        continue;
++      }
++      PRPersistentConfig childConfig = childStore.getPersistentPRConfig(child.getFullPath());
++      if (childConfig == null) {
++        continue;
++      }
++      if (childStore != target) {
++        target.addPersistentPR(child.getFullPath(), childConfig);
++      }
++      if (childStore != source) {
++        source.removePersistentPR(child.getFullPath());
++      }
++    }
++    diskStoreMoved(target);
++  }
++
+   public PartitionedRegion getColocatedWithRegion() {
+     return colocatedWithRegion;
+   }
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/AbstractOplogDiskRegionEntry.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/AbstractOplogDiskRegionEntry.java
+index 2122140..b8dd3e8 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/AbstractOplogDiskRegionEntry.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/AbstractOplogDiskRegionEntry.java
+@@ -44,6 +44,12 @@ public abstract class AbstractOplogDiskRegionEntry extends AbstractDiskRegionEnt
+ 
+   public abstract void setDiskId(RegionEntry oldRe);
+ 
++  /**
++   * Gives this entry another disk id, when its region moves to a disk store that needs another kind
++   * of disk id.
++   */
++  public abstract void replaceDiskId(DiskId newId);
++
+   @Override
+   public void removePhase1(InternalRegion region, boolean clear) throws RegionClearedException {
+     synchronized (this) {
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/DiskEntry.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/DiskEntry.java
+index 5ede287..e1f445f 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/DiskEntry.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/DiskEntry.java
+@@ -837,13 +837,15 @@ public interface DiskEntry extends RegionEntry {
+ 
+         DiskRegion dr = region.getDiskRegion();
+         DiskId did = entry.getDiskId();
++        if (did != null) {
++          dr.acquireReadLock();
++          // the entry gets another disk id when its region moves to another disk store
++          did = entry.getDiskId();
++        }
+         Object syncObj = did;
+         if (syncObj == null) {
+           syncObj = entry;
+         }
+-        if (syncObj == did) {
+-          dr.acquireReadLock();
+-        }
+ 
+         final AsyncDiskEntry asyncDiskEntry;
+         try {
+@@ -1334,6 +1336,8 @@ public interface DiskEntry extends RegionEntry {
+       boolean scheduledAsyncHere = false;
+       dr.acquireReadLock();
+       try {
++        // the entry gets another disk id when its region moves to another disk store
++        did = entry.getDiskId();
+         synchronized (did) {
+           // check for a concurrent freeAllEntriesOnDisk which syncs on DiskId but not on the entry
+           if (entry.isRemovedFromDisk()) {
+@@ -1524,14 +1528,16 @@ public interface DiskEntry extends RegionEntry {
+         throws RegionClearedException {
+       DiskRegion dr = region.getDiskRegion();
+       DiskId did = entry.getDiskId();
++      if (did != null) {
++        dr.acquireReadLock();
++        // the entry gets another disk id when its region moves to another disk store
++        did = entry.getDiskId();
++      }
+       Object syncObj = did;
+       if (did == null) {
+         syncObj = entry;
+       }
+       final AsyncDiskEntry asyncDiskEntry;
+-      if (syncObj == did) {
+-        dr.acquireReadLock();
+-      }
+       try {
+         synchronized (syncObj) {
+           asyncDiskEntry = basicRemoveFromDisk(entry, region, isClear);
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/LeafRegionEntry.cpp b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/LeafRegionEntry.cpp
+index 83304ca..b526916 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/LeafRegionEntry.cpp
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/LeafRegionEntry.cpp
+@@ -431,6 +431,11 @@ public class LEAF_CLASS extends PARENT_CLASS {
+     this.id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    this.id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapIntKey.java
+index fed61af..d6dc262 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapIntKey.java
+@@ -158,6 +158,11 @@ public class VMStatsDiskLRURegionEntryHeapIntKey extends VMStatsDiskLRURegionEnt
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapLongKey.java
+index 26cba52..37445ea 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapLongKey.java
+@@ -158,6 +158,11 @@ public class VMStatsDiskLRURegionEntryHeapLongKey extends VMStatsDiskLRURegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapObjectKey.java
+index 98bd6d9..f92dad2 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapObjectKey.java
+@@ -161,6 +161,11 @@ public class VMStatsDiskLRURegionEntryHeapObjectKey extends VMStatsDiskLRURegion
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey1.java
+index 3ef4e68..d7bcfe6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey1.java
+@@ -178,6 +178,11 @@ public class VMStatsDiskLRURegionEntryHeapStringKey1 extends VMStatsDiskLRURegio
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey2.java
+index 0c6e80d..a744ac6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapStringKey2.java
+@@ -199,6 +199,11 @@ public class VMStatsDiskLRURegionEntryHeapStringKey2 extends VMStatsDiskLRURegio
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapUUIDKey.java
+index 727d1c0..1452c6c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryHeapUUIDKey.java
+@@ -161,6 +161,11 @@ public class VMStatsDiskLRURegionEntryHeapUUIDKey extends VMStatsDiskLRURegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapIntKey.java
+index 40eefe4..f106917 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapIntKey.java
+@@ -220,6 +220,11 @@ public class VMStatsDiskLRURegionEntryOffHeapIntKey extends VMStatsDiskLRURegion
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapLongKey.java
+index 0ed00fd..61eda88 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapLongKey.java
+@@ -220,6 +220,11 @@ public class VMStatsDiskLRURegionEntryOffHeapLongKey extends VMStatsDiskLRURegio
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapObjectKey.java
+index e63caa2..a3af35e 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapObjectKey.java
+@@ -220,6 +220,11 @@ public class VMStatsDiskLRURegionEntryOffHeapObjectKey extends VMStatsDiskLRUReg
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey1.java
+index d03c8fc..b4ecb08 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey1.java
+@@ -237,6 +237,11 @@ public class VMStatsDiskLRURegionEntryOffHeapStringKey1 extends VMStatsDiskLRURe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey2.java
+index d50e4ed..5973345 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapStringKey2.java
+@@ -258,6 +258,11 @@ public class VMStatsDiskLRURegionEntryOffHeapStringKey2 extends VMStatsDiskLRURe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapUUIDKey.java
+index 3d2095d..dcc1626 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskLRURegionEntryOffHeapUUIDKey.java
+@@ -223,6 +223,11 @@ public class VMStatsDiskLRURegionEntryOffHeapUUIDKey extends VMStatsDiskLRURegio
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapIntKey.java
+index 214fc01..da6e567 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapIntKey.java
+@@ -140,6 +140,11 @@ public class VMStatsDiskRegionEntryHeapIntKey extends VMStatsDiskRegionEntryHeap
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapLongKey.java
+index 7b0e1b7..9137fd6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapLongKey.java
+@@ -140,6 +140,11 @@ public class VMStatsDiskRegionEntryHeapLongKey extends VMStatsDiskRegionEntryHea
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapObjectKey.java
+index 21289d0..2255a48 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapObjectKey.java
+@@ -140,6 +140,11 @@ public class VMStatsDiskRegionEntryHeapObjectKey extends VMStatsDiskRegionEntryH
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey1.java
+index f88878b..70c9fd3 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey1.java
+@@ -157,6 +157,11 @@ public class VMStatsDiskRegionEntryHeapStringKey1 extends VMStatsDiskRegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey2.java
+index 59c7d63..b649e1a 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapStringKey2.java
+@@ -178,6 +178,11 @@ public class VMStatsDiskRegionEntryHeapStringKey2 extends VMStatsDiskRegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapUUIDKey.java
+index 1eb9138..e78df0e 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryHeapUUIDKey.java
+@@ -143,6 +143,11 @@ public class VMStatsDiskRegionEntryHeapUUIDKey extends VMStatsDiskRegionEntryHea
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapIntKey.java
+index 67d0407..1a1bc05 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapIntKey.java
+@@ -199,6 +199,11 @@ public class VMStatsDiskRegionEntryOffHeapIntKey extends VMStatsDiskRegionEntryO
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapLongKey.java
+index adcda61..c2ea2cb 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapLongKey.java
+@@ -199,6 +199,11 @@ public class VMStatsDiskRegionEntryOffHeapLongKey extends VMStatsDiskRegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapObjectKey.java
+index 6610dd8..a84d770 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapObjectKey.java
+@@ -202,6 +202,11 @@ public class VMStatsDiskRegionEntryOffHeapObjectKey extends VMStatsDiskRegionEnt
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey1.java
+index 7b5062b..45eb080 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey1.java
+@@ -219,6 +219,11 @@ public class VMStatsDiskRegionEntryOffHeapStringKey1 extends VMStatsDiskRegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey2.java
+index 7ebeeb7..f0bcea1 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapStringKey2.java
+@@ -240,6 +240,11 @@ public class VMStatsDiskRegionEntryOffHeapStringKey2 extends VMStatsDiskRegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapUUIDKey.java
+index f88a306..1063502 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMStatsDiskRegionEntryOffHeapUUIDKey.java
+@@ -202,6 +202,11 @@ public class VMStatsDiskRegionEntryOffHeapUUIDKey extends VMStatsDiskRegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapIntKey.java
+index 865fe01..f820ef5 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapIntKey.java
+@@ -148,6 +148,11 @@ public class VMThinDiskLRURegionEntryHeapIntKey extends VMThinDiskLRURegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapLongKey.java
+index c8cc56b..62ec75d 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapLongKey.java
+@@ -148,6 +148,11 @@ public class VMThinDiskLRURegionEntryHeapLongKey extends VMThinDiskLRURegionEntr
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapObjectKey.java
+index f8096aa..2f3a994 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapObjectKey.java
+@@ -149,6 +149,11 @@ public class VMThinDiskLRURegionEntryHeapObjectKey extends VMThinDiskLRURegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey1.java
+index 18da158..4e43118 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey1.java
+@@ -166,6 +166,11 @@ public class VMThinDiskLRURegionEntryHeapStringKey1 extends VMThinDiskLRURegionE
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey2.java
+index 43f7302..9f0ae9e 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapStringKey2.java
+@@ -187,6 +187,11 @@ public class VMThinDiskLRURegionEntryHeapStringKey2 extends VMThinDiskLRURegionE
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapUUIDKey.java
+index 2e315ef..73b2299 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryHeapUUIDKey.java
+@@ -151,6 +151,11 @@ public class VMThinDiskLRURegionEntryHeapUUIDKey extends VMThinDiskLRURegionEntr
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapIntKey.java
+index 3c7f647..50127b1 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapIntKey.java
+@@ -208,6 +208,11 @@ public class VMThinDiskLRURegionEntryOffHeapIntKey extends VMThinDiskLRURegionEn
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapLongKey.java
+index 2b33305..bfdfb20 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapLongKey.java
+@@ -208,6 +208,11 @@ public class VMThinDiskLRURegionEntryOffHeapLongKey extends VMThinDiskLRURegionE
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapObjectKey.java
+index 7688738..5b0501c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapObjectKey.java
+@@ -208,6 +208,11 @@ public class VMThinDiskLRURegionEntryOffHeapObjectKey extends VMThinDiskLRURegio
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey1.java
+index 54c972f..b9e46fa 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey1.java
+@@ -225,6 +225,11 @@ public class VMThinDiskLRURegionEntryOffHeapStringKey1 extends VMThinDiskLRURegi
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey2.java
+index dc88613..baaf051 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapStringKey2.java
+@@ -246,6 +246,11 @@ public class VMThinDiskLRURegionEntryOffHeapStringKey2 extends VMThinDiskLRURegi
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapUUIDKey.java
+index a85aea2..a0e27f5 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskLRURegionEntryOffHeapUUIDKey.java
+@@ -211,6 +211,11 @@ public class VMThinDiskLRURegionEntryOffHeapUUIDKey extends VMThinDiskLRURegionE
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapIntKey.java
+index 86f79b4..c30466b 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapIntKey.java
+@@ -130,6 +130,11 @@ public class VMThinDiskRegionEntryHeapIntKey extends VMThinDiskRegionEntryHeap {
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapLongKey.java
+index 12c9838..bd71bd7 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapLongKey.java
+@@ -130,6 +130,11 @@ public class VMThinDiskRegionEntryHeapLongKey extends VMThinDiskRegionEntryHeap
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapObjectKey.java
+index 162267a..9df3ea2 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapObjectKey.java
+@@ -130,6 +130,11 @@ public class VMThinDiskRegionEntryHeapObjectKey extends VMThinDiskRegionEntryHea
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey1.java
+index 90744f5..6bbb124 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey1.java
+@@ -147,6 +147,11 @@ public class VMThinDiskRegionEntryHeapStringKey1 extends VMThinDiskRegionEntryHe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey2.java
+index 30f458d..e61788b 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapStringKey2.java
+@@ -168,6 +168,11 @@ public class VMThinDiskRegionEntryHeapStringKey2 extends VMThinDiskRegionEntryHe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapUUIDKey.java
+index 71b538a..2745b0c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryHeapUUIDKey.java
+@@ -133,6 +133,11 @@ public class VMThinDiskRegionEntryHeapUUIDKey extends VMThinDiskRegionEntryHeap
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapIntKey.java
+index 01a895a..9f5163f 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapIntKey.java
+@@ -188,6 +188,11 @@ public class VMThinDiskRegionEntryOffHeapIntKey extends VMThinDiskRegionEntryOff
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapLongKey.java
+index df8370c..ebcf48c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapLongKey.java
+@@ -189,6 +189,11 @@ public class VMThinDiskRegionEntryOffHeapLongKey extends VMThinDiskRegionEntryOf
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapObjectKey.java
+index 700fe6a..7f7e3ad 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapObjectKey.java
+@@ -190,6 +190,11 @@ public class VMThinDiskRegionEntryOffHeapObjectKey extends VMThinDiskRegionEntry
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey1.java
+index 8bdcff5..8a4680b 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey1.java
+@@ -207,6 +207,11 @@ public class VMThinDiskRegionEntryOffHeapStringKey1 extends VMThinDiskRegionEntr
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey2.java
+index 402606d..4d297bd 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapStringKey2.java
+@@ -228,6 +228,11 @@ public class VMThinDiskRegionEntryOffHeapStringKey2 extends VMThinDiskRegionEntr
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapUUIDKey.java
+index 96d08a3..7a5276e 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VMThinDiskRegionEntryOffHeapUUIDKey.java
+@@ -192,6 +192,11 @@ public class VMThinDiskRegionEntryOffHeapUUIDKey extends VMThinDiskRegionEntryOf
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapIntKey.java
+index 48438ec..970be52 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapIntKey.java
+@@ -175,6 +175,11 @@ public class VersionedStatsDiskLRURegionEntryHeapIntKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapLongKey.java
+index 44909dc..dfb5f7d 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapLongKey.java
+@@ -175,6 +175,11 @@ public class VersionedStatsDiskLRURegionEntryHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapObjectKey.java
+index 36823fc..148099a 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapObjectKey.java
+@@ -175,6 +175,11 @@ public class VersionedStatsDiskLRURegionEntryHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey1.java
+index 1d12394..fa7fe85 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey1.java
+@@ -192,6 +192,11 @@ public class VersionedStatsDiskLRURegionEntryHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey2.java
+index 4d0fcda..f8759b6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapStringKey2.java
+@@ -213,6 +213,11 @@ public class VersionedStatsDiskLRURegionEntryHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapUUIDKey.java
+index 4aae944..6a4a433 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryHeapUUIDKey.java
+@@ -178,6 +178,11 @@ public class VersionedStatsDiskLRURegionEntryHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapIntKey.java
+index aeeec11..3d94de0 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapIntKey.java
+@@ -234,6 +234,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapIntKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapLongKey.java
+index 6ad18e0..c032cda 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapLongKey.java
+@@ -234,6 +234,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapObjectKey.java
+index 68327e6..7cdebe9 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapObjectKey.java
+@@ -234,6 +234,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey1.java
+index 35c3465..5bf52db 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey1.java
+@@ -251,6 +251,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey2.java
+index 5578972..740d04d 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapStringKey2.java
+@@ -272,6 +272,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapUUIDKey.java
+index 6aba162..e3a81f2 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskLRURegionEntryOffHeapUUIDKey.java
+@@ -237,6 +237,11 @@ public class VersionedStatsDiskLRURegionEntryOffHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapIntKey.java
+index 6924a83..2325629 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapIntKey.java
+@@ -157,6 +157,11 @@ public class VersionedStatsDiskRegionEntryHeapIntKey extends VersionedStatsDiskR
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapLongKey.java
+index f6486e7..9a9c0f5 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapLongKey.java
+@@ -157,6 +157,11 @@ public class VersionedStatsDiskRegionEntryHeapLongKey extends VersionedStatsDisk
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapObjectKey.java
+index 9a22327..ae6bf75 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapObjectKey.java
+@@ -157,6 +157,11 @@ public class VersionedStatsDiskRegionEntryHeapObjectKey extends VersionedStatsDi
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey1.java
+index 74fe1b0..6f7f599 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey1.java
+@@ -174,6 +174,11 @@ public class VersionedStatsDiskRegionEntryHeapStringKey1 extends VersionedStatsD
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey2.java
+index b5562fc..4ca7d4c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapStringKey2.java
+@@ -195,6 +195,11 @@ public class VersionedStatsDiskRegionEntryHeapStringKey2 extends VersionedStatsD
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapUUIDKey.java
+index bca17e7..174bfde 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryHeapUUIDKey.java
+@@ -160,6 +160,11 @@ public class VersionedStatsDiskRegionEntryHeapUUIDKey extends VersionedStatsDisk
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapIntKey.java
+index 2403ad5..d53eb9e 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapIntKey.java
+@@ -217,6 +217,11 @@ public class VersionedStatsDiskRegionEntryOffHeapIntKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapLongKey.java
+index 57f5ddd..6225c53 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapLongKey.java
+@@ -217,6 +217,11 @@ public class VersionedStatsDiskRegionEntryOffHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapObjectKey.java
+index 4b2ec48..78b3831 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapObjectKey.java
+@@ -217,6 +217,11 @@ public class VersionedStatsDiskRegionEntryOffHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey1.java
+index 9cec9d5..b3232c8 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey1.java
+@@ -234,6 +234,11 @@ public class VersionedStatsDiskRegionEntryOffHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey2.java
+index 89d69bc..e6018b6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapStringKey2.java
+@@ -255,6 +255,11 @@ public class VersionedStatsDiskRegionEntryOffHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapUUIDKey.java
+index 5306209..ef08f6c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedStatsDiskRegionEntryOffHeapUUIDKey.java
+@@ -220,6 +220,11 @@ public class VersionedStatsDiskRegionEntryOffHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapIntKey.java
+index 7f5fa51..8458d66 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapIntKey.java
+@@ -162,6 +162,11 @@ public class VersionedThinDiskLRURegionEntryHeapIntKey extends VersionedThinDisk
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapLongKey.java
+index 0d32fef..e1f8c30 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapLongKey.java
+@@ -163,6 +163,11 @@ public class VersionedThinDiskLRURegionEntryHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapObjectKey.java
+index 9e1c4b2..86ebb5a 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapObjectKey.java
+@@ -163,6 +163,11 @@ public class VersionedThinDiskLRURegionEntryHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey1.java
+index dc34cdd..b1a512c 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey1.java
+@@ -180,6 +180,11 @@ public class VersionedThinDiskLRURegionEntryHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey2.java
+index a081a21..acd0ed4 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapStringKey2.java
+@@ -201,6 +201,11 @@ public class VersionedThinDiskLRURegionEntryHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapUUIDKey.java
+index 06ea690..b04c166 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryHeapUUIDKey.java
+@@ -166,6 +166,11 @@ public class VersionedThinDiskLRURegionEntryHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapIntKey.java
+index c25de9a..26890c3 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapIntKey.java
+@@ -222,6 +222,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapIntKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapLongKey.java
+index e455e40..25c2e37 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapLongKey.java
+@@ -222,6 +222,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapObjectKey.java
+index 74335f8..839a782 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapObjectKey.java
+@@ -222,6 +222,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey1.java
+index 259e15c..da5dd95 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey1.java
+@@ -239,6 +239,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey2.java
+index 9d52f8b..bbeb370 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapStringKey2.java
+@@ -260,6 +260,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapUUIDKey.java
+index e8e1bcd..f5e89fa 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskLRURegionEntryOffHeapUUIDKey.java
+@@ -225,6 +225,11 @@ public class VersionedThinDiskLRURegionEntryOffHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapIntKey.java
+index 0be885d..d9a0610 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapIntKey.java
+@@ -145,6 +145,11 @@ public class VersionedThinDiskRegionEntryHeapIntKey extends VersionedThinDiskReg
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapLongKey.java
+index 706b173..b7f9137 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapLongKey.java
+@@ -145,6 +145,11 @@ public class VersionedThinDiskRegionEntryHeapLongKey extends VersionedThinDiskRe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapObjectKey.java
+index ea8f710..80b1bd7 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapObjectKey.java
+@@ -145,6 +145,11 @@ public class VersionedThinDiskRegionEntryHeapObjectKey extends VersionedThinDisk
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey1.java
+index d563da5..3f8ce03 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey1.java
+@@ -162,6 +162,11 @@ public class VersionedThinDiskRegionEntryHeapStringKey1 extends VersionedThinDis
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey2.java
+index 76b35a6..2080a41 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapStringKey2.java
+@@ -183,6 +183,11 @@ public class VersionedThinDiskRegionEntryHeapStringKey2 extends VersionedThinDis
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapUUIDKey.java
+index 34bc549..c7d5fa8 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryHeapUUIDKey.java
+@@ -148,6 +148,11 @@ public class VersionedThinDiskRegionEntryHeapUUIDKey extends VersionedThinDiskRe
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapIntKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapIntKey.java
+index a0c5699..47f7b18 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapIntKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapIntKey.java
+@@ -204,6 +204,11 @@ public class VersionedThinDiskRegionEntryOffHeapIntKey extends VersionedThinDisk
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapLongKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapLongKey.java
+index 2c25f40..3c963b7 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapLongKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapLongKey.java
+@@ -205,6 +205,11 @@ public class VersionedThinDiskRegionEntryOffHeapLongKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapObjectKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapObjectKey.java
+index 9533b0f..1a9ea1f 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapObjectKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapObjectKey.java
+@@ -205,6 +205,11 @@ public class VersionedThinDiskRegionEntryOffHeapObjectKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey1.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey1.java
+index c490302..c39ec35 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey1.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey1.java
+@@ -222,6 +222,11 @@ public class VersionedThinDiskRegionEntryOffHeapStringKey1
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey2.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey2.java
+index 7240741..404a05f 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey2.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapStringKey2.java
+@@ -243,6 +243,11 @@ public class VersionedThinDiskRegionEntryOffHeapStringKey2
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapUUIDKey.java b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapUUIDKey.java
+index fa4e359..a109ce9 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapUUIDKey.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/entries/VersionedThinDiskRegionEntryOffHeapUUIDKey.java
+@@ -208,6 +208,11 @@ public class VersionedThinDiskRegionEntryOffHeapUUIDKey
+     id = ((DiskEntry) oldEntry).getDiskId();
+   }
+ 
++  @Override
++  public void replaceDiskId(final DiskId newId) {
++    id = newId;
++  }
++
+   private void diskInitialize(final RegionEntryContext context, final Object value) {
+     DiskRecoveryStore diskRecoveryStore = (DiskRecoveryStore) context;
+     DiskStoreImpl diskStore = diskRecoveryStore.getDiskStore();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/partitioned/RegionAdvisor.java b/geode-core/src/main/java/org/apache/geode/internal/cache/partitioned/RegionAdvisor.java
+index b19c263..194747f 100755
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/partitioned/RegionAdvisor.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/partitioned/RegionAdvisor.java
+@@ -905,6 +905,12 @@ public class RegionAdvisor extends CacheDistributionAdvisor {
+     });
+   }
+ 
++  @Override
++  protected boolean hostsData(CacheProfile profile) {
++    // accessors (local max memory 0) keep no data
++    return !(profile instanceof PartitionProfile) || ((PartitionProfile) profile).isDataStore;
++  }
++
+   @Override
+   public synchronized boolean putProfile(Profile p) {
+     CacheProfile profile = (CacheProfile) p;
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/versions/RegionVersionVector.java b/geode-core/src/main/java/org/apache/geode/internal/cache/versions/RegionVersionVector.java
+index de6e48b..77cb1b6 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/versions/RegionVersionVector.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/versions/RegionVersionVector.java
+@@ -471,6 +471,25 @@ public abstract class RegionVersionVector<T extends VersionSource<?>>
+     }
+   }
+ 
++  /**
++   * Blocks every cache modification of the region, as a clear() does, until
++   * {@link #unlockCacheModifications()} is called by the same thread. Waits up to the given time
++   * for the modifications in progress to finish; returns false if they did not.
++   */
++  public boolean tryLockCacheModifications(long timeout, TimeUnit unit)
++      throws InterruptedException {
++    return versionLock.writeLock().tryLock(timeout, unit);
++  }
++
++  /** Returns true if the current thread is in the middle of a cache modification of the region. */
++  public boolean isCacheModificationInProgressByCurrentThread() {
++    return versionLock.getReadHoldCount() > 0;
++  }
++
++  public void unlockCacheModifications() {
++    versionLock.writeLock().unlock();
++  }
++
+   /** obtain a lock to prevent concurrent clear() from happening */
+   public void lockForCacheModification() {
+     versionLock.readLock().lock();
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/cache/wan/AbstractGatewaySender.java b/geode-core/src/main/java/org/apache/geode/internal/cache/wan/AbstractGatewaySender.java
+index f96cdfe..09644e1 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/cache/wan/AbstractGatewaySender.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/cache/wan/AbstractGatewaySender.java
+@@ -349,6 +349,11 @@ public abstract class AbstractGatewaySender implements InternalGatewaySender, Di
+     return diskStoreName;
+   }
+ 
++  /** Records the disk store of the queue after it moved with the region it belongs to. */
++  public void setDiskStoreName(String diskStoreName) {
++    this.diskStoreName = diskStoreName;
++  }
++
+   @Override
+   public List<GatewayEventFilter> getGatewayEventFilters() {
+     return eventFilters;
+diff --git a/geode-core/src/main/java/org/apache/geode/internal/util/concurrent/StoppableReentrantReadWriteLock.java b/geode-core/src/main/java/org/apache/geode/internal/util/concurrent/StoppableReentrantReadWriteLock.java
+index c0e1d8a..bb5be3d 100644
+--- a/geode-core/src/main/java/org/apache/geode/internal/util/concurrent/StoppableReentrantReadWriteLock.java
++++ b/geode-core/src/main/java/org/apache/geode/internal/util/concurrent/StoppableReentrantReadWriteLock.java
+@@ -45,6 +45,8 @@ public class StoppableReentrantReadWriteLock implements /* ReadWriteLock, */ jav
+    */
+   private final transient StoppableWriteLock writeLock;
+ 
++  private final transient ReadWriteLock lock;
++
+   /**
+    * This is how often waiters will wake up to check for cancellation
+    */
+@@ -61,10 +63,20 @@ public class StoppableReentrantReadWriteLock implements /* ReadWriteLock, */ jav
+ 
+   protected StoppableReentrantReadWriteLock(ReadWriteLock lock, CancelCriterion stopper) {
+     Assert.assertTrue(stopper != null);
++    this.lock = lock;
+     readLock = new StoppableReadLock(lock, stopper);
+     writeLock = new StoppableWriteLock(lock, stopper);
+   }
+ 
++  /** Returns true if the current thread holds the read or the write lock. */
++  public boolean isHeldByCurrentThread() {
++    if (lock instanceof ReentrantReadWriteLock) {
++      ReentrantReadWriteLock reentrant = (ReentrantReadWriteLock) lock;
++      return reentrant.getReadHoldCount() > 0 || reentrant.isWriteLockedByCurrentThread();
++    }
++    return false;
++  }
++
+   /**
+    * @return the read lock
+    */

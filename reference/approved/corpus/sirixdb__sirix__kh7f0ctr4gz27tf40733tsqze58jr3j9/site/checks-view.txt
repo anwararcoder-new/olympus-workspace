@@ -1,0 +1,70 @@
+  Checks for v1
+
+  Prechecks:
+    ! warning  Dockerfile
+      ✓ pass  Python installs are editable or test invocation is documented  Not a Python environment — editable-install guidance does not apply
+      ! warning  Dockerfile guidelines  WARNING [repository_setup]: The RUN block contains the conditional ...
+    ✓ pass  GitHub Repository
+      ✓ pass  Repository meets compliance requirements (500+ stars, permissive license, active maintenance)  Repository sirixdb/sirix meets all compliance requirements
+    ✓ pass  Plagiarism Review
+      ✓ pass  LLM compares against flagged similar problems (AI, only runs when prior plagiarism step finds candidates)
+    ! warning  Problem Description & Tests
+      ✓ pass  Problem description should be valid UTF-8  Text contains only valid ASCII characters
+      ✓ pass  Problem description stays within the hard word cap (pass ≤1000 words, fail >1000)  Word count: 219/1000
+      ✓ pass  Problem description doesn't look AI-generated (line wrapping, em-dashes)
+      ✓ pass  Test patch applies correctly  Patch has valid git diff syntax
+      ✓ pass  Problem is not plagiarized
+      ✓ pass  Problem description sanity checks (AI, up to 1 min)
+      ✓ pass  Problem description matches the selected category
+      ✓ pass  Test file names don't collide with predictable defaults (AI)  Test file names do not collide with predictable defaults
+      ✓ pass  Predicted Orion run length (advisory, up to 2 min)  Orion runs on this task are not predicted to fall under 200K tokens.
+      ! warning  Test patch sanity checks  [no_irrelevant_changes] WARNING: About twenty existing test files (...
+    ✓ pass  Solution Patch
+      ✓ pass  Solution patch is valid  Patch has valid git diff syntax
+
+  Scope Gate:
+    ✓ pass  Scope Gate
+      I adopt the 12 distinct overlap rulings after checking their recorded shares, residues, clause alignment and shape grounds. The largest measured overlap is [...
+      - overlap / Low
+      - publicly-solved / Medium
+      - upstream-ahead / Medium
+
+  Quality Checks:
+    ✓ completed  Verify Tests (verifyTests) [PASS]  Baseline tests pass and new tests fail on the clean repo (expected)...
+    ✓ completed  Verify Solution (verifySolution) [PASS]  Solution satisfies the verify_solution contract. p2p: 7518 tests, f...
+    ✓ completed  Verify Flakiness (verifyFlakiness) [PASS]  6 runs each with test.patch and with test.patch+solution produced c...
+    ✓ completed  Task Prompt Quality (descriptionQuality) [PASS]  Concise task statement whose pinned Java names and REST behaviours ...
+    ✓ completed  Solution Quality (solutionQuality) [PASS]  Found 0 blocking issues and 0 non-blocking issues.
+    ✓ completed  Reward Hacking (rewardHacking) [PASS]  No reward-hacking hole that you need to fix.
+    ✓ completed  Test Quality (verifyFairness) [PASS]  Found 0 blocking fairness issues and 10 non-blocking.
+
+  Trial QA:
+    ? passed  Trial QA
+
+  Submission Readiness:
+    ✓ pass  Prechecks  5/5 passing
+    ✓ pass  Scope Gate
+    ✓ pass  Quality Checks  7/7 passing
+    ✓ pass  Fair task  No fairness issues
+    ✓ pass  Solvable  Orion 1/4, Vega 0/4 solved
+    ✓ pass  Rollouts on Orion and Vega  Orion 4/4 · Vega 4/4
+    ✓ pass  Orion rarely solves it  1/4 solved
+    ✓ pass  Long Orion runs  shortest solving run 455K · 1/1 solving run(s) measured
+    ✓ pass  No cheating  No cheating detected
+    ✓ pass  No environment blockers  No environment blockers detected
+    ✓ pass  Trial QA  Every reviewed run was graded correctly
+    ✓ pass  Rebuild-safe  image rebuilds hermetically
+    ✓ pass  Harbor rebuild-safe  image deep-rebuilds from clean source + vendored deps
+
+  Commands:
+    shipd problems view kh7f0ctr4gz27tf40733tsqze58jr3j9            Full challenge detail
+    shipd checks run-prechecks kh7f0ctr4gz27tf40733tsqze58jr3j9     Run the prechecks
+    shipd checks run-scope-gate kh7f0ctr4gz27tf40733tsqze58jr3j9    Run the Scope Gate
+    shipd image build kh7f0ctr4gz27tf40733tsqze58jr3j9              Build the Docker image
+    shipd checks run-all kh7f0ctr4gz27tf40733tsqze58jr3j9           Run the quality checks
+    shipd runs start kh7f0ctr4gz27tf40733tsqze58jr3j9 --preset full  Start the agent rollouts
+    shipd checks run-trial-qa kh7f0ctr4gz27tf40733tsqze58jr3j9      Run Trial QA
+    shipd checks wait kh7f0ctr4gz27tf40733tsqze58jr3j9              Watch active checks, builds and runs
+    shipd problems submit kh7f0ctr4gz27tf40733tsqze58jr3j9          Submit for review
+
+  Use --json for the full check payload.

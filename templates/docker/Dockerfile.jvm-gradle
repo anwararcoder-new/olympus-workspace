@@ -1,0 +1,24 @@
+FROM public.ecr.aws/d3j8x8q7/olympus-base-jvm:latest
+
+ENV GRADLE_USER_HOME=/opt/gradle-home
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=UTC
+
+WORKDIR /app
+COPY . .
+
+RUN git config --system --add safe.directory '*' \
+ && mkdir -p "$GRADLE_USER_HOME" \
+ && printf '%s\n' 'org.gradle.daemon=false' 'org.gradle.parallel=false' 'org.gradle.workers.max=2' \
+      'org.gradle.caching=false' 'org.gradle.configuration-cache=false' \
+      'org.gradle.java.installations.auto-download=false' > "$GRADLE_USER_HOME/gradle.properties"
+
+# compile main and test sources (no test execution), then resolve every resolvable configuration for --offline runs
+RUN ./gradlew --no-daemon classes testClasses
+RUN printf '%s\n' 'allprojects {' '  tasks.register("resolveAllDependencies") {' '    doLast { configurations.findAll { it.canBeResolved }.each { it.resolve() } }' '  }' '}' > /tmp/resolve-all.gradle \
+ && ./gradlew --no-daemon -I /tmp/resolve-all.gradle resolveAllDependencies \
+ && rm /tmp/resolve-all.gradle \
+ && ./gradlew --no-daemon --offline classes testClasses
+
+RUN rm -rf "$GRADLE_USER_HOME/daemon" && chmod -R a+rwX /app "$GRADLE_USER_HOME"
+
+CMD ["/bin/bash"]

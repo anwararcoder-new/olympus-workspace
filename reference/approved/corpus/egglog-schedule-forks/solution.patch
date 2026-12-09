@@ -1,0 +1,1981 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a488b21f..7c26aebb 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,7 @@
+ 
+ ## [Unreleased] - ReleaseDate
+ 
++- **Add the `fork` schedule.** `(fork s1 s2 ...)` runs each schedule on its own copy of the e-graph and then applies what each one changed, in written order. With `:keep-if` followed by facts, a branch where the facts do not hold when it finishes is dropped.
+ - Tree extraction materializes each reachable table once and re-relaxes only the rows whose children improved (from #956). Costs, chronological tie-breaking and extracted terms are unchanged.
+ - Index construction skips constant radix digits and uses wider digits for larger inputs when they reduce the pass count, preserving row order within each key.
+ - Table rebuilds only go incremental when the reverse index is warm enough to be cheaper than a full scan, and repeated sparse full scans eventually warm a cold index. Tables with more than 100 rows (previously 10,000) are eligible. `math-microbenchmark` runs about 20% faster and the eggcc benchmarks 5–25% faster.
+diff --git a/core-relations/src/action/mod.rs b/core-relations/src/action/mod.rs
+index fa44a75d..ca895116 100644
+--- a/core-relations/src/action/mod.rs
++++ b/core-relations/src/action/mod.rs
+@@ -25,6 +25,7 @@ use crate::{
+     common::Value,
+     free_join::{
+         CounterId, CounterReservation, Counters, ExternalFunctions, TableId, TableInfo, Variable,
++        WriteLog,
+     },
+     offsets::Subset,
+     pool::{Clear, Pooled, with_pool_set},
+@@ -390,6 +391,7 @@ pub(crate) struct DbView<'a> {
+     pub(crate) bases: &'a BaseValues,
+     pub(crate) containers: &'a ContainerValues,
+     pub(crate) notification_list: &'a NotificationList<TableId>,
++    pub(crate) write_log: &'a WriteLog,
+ }
+ 
+ /// A borrowed value an embedder can make visible to every [`ExecutionState`]
+@@ -467,7 +469,7 @@ impl<'db> ExecutionStateSeed<'db, '_> {
+             predicted: Default::default(),
+             db: self.db,
+             counter_reservations: Default::default(),
+-            buffers: MutationBuffers::new(self.db.notification_list, Default::default()),
++            buffers: MutationBuffers::new(self.db, Default::default()),
+             changed: false,
+             stop_match: Arc::clone(self.stop_match),
+         }
+@@ -481,13 +483,13 @@ impl<'db> ExecutionStateSeed<'db, '_> {
+ /// A basic wrapper around an map from table id to a mutation buffer for that table that also
+ /// tracks if a table has been modified.
+ struct MutationBuffers<'a> {
+-    notify_list: &'a NotificationList<TableId>,
++    db: DbView<'a>,
+     buffers: DenseIdMap<TableId, Box<dyn MutationBuffer>>,
+ }
+ 
+ impl Clone for MutationBuffers<'_> {
+     fn clone(&self) -> Self {
+-        let mut res = MutationBuffers::new(self.notify_list, Default::default());
++        let mut res = MutationBuffers::new(self.db, Default::default());
+         for (id, buf) in self.buffers.iter() {
+             res.buffers.insert(id, buf.fresh_handle());
+         }
+@@ -497,25 +499,28 @@ impl Clone for MutationBuffers<'_> {
+ 
+ impl<'a> MutationBuffers<'a> {
+     fn new(
+-        notify_list: &'a NotificationList<TableId>,
++        db: DbView<'a>,
+         buffers: DenseIdMap<TableId, Box<dyn MutationBuffer>>,
+     ) -> MutationBuffers<'a> {
+-        MutationBuffers {
+-            notify_list,
+-            buffers,
+-        }
++        MutationBuffers { db, buffers }
+     }
+     fn lazy_init(&mut self, table_id: TableId, f: impl FnOnce() -> Box<dyn MutationBuffer>) {
+         self.buffers.get_or_insert(table_id, f);
+     }
+     fn stage_insert(&mut self, table_id: TableId, row: &[Value]) {
++        if self.db.write_log.is_recording() {
++            self.db.write_log.note_insert(table_id, row);
++        }
+         self.buffers[table_id].stage_insert(row);
+-        self.notify_list.notify(table_id);
++        self.db.notification_list.notify(table_id);
+     }
+ 
+     fn stage_remove(&mut self, table_id: TableId, key: &[Value]) {
++        if self.db.write_log.is_recording() {
++            self.db.write_log.note_remove(table_id, key);
++        }
+         self.buffers[table_id].stage_remove(key);
+-        self.notify_list.notify(table_id);
++        self.db.notification_list.notify(table_id);
+     }
+ }
+ 
+@@ -541,7 +546,7 @@ impl<'a> ExecutionState<'a> {
+             predicted: Default::default(),
+             db,
+             counter_reservations: Default::default(),
+-            buffers: MutationBuffers::new(db.notification_list, buffers),
++            buffers: MutationBuffers::new(db, buffers),
+             changed: false,
+             stop_match: Arc::new(AtomicBool::new(false)),
+         }
+diff --git a/core-relations/src/containers/mod.rs b/core-relations/src/containers/mod.rs
+index cc3aa4ea..dcc6bfd2 100644
+--- a/core-relations/src/containers/mod.rs
++++ b/core-relations/src/containers/mod.rs
+@@ -180,6 +180,38 @@ impl ContainerValues {
+         env.rebuild_val_with(value, exec_state, remap)
+     }
+ 
++    /// Whether `value` is the id of a container.
++    pub fn contains(&self, value: Value) -> bool {
++        self.data.iter().any(|(_, env)| env.contains(value))
++    }
++
++    /// Like [`ContainerValues::rebuild_val_with`] for a container of any type.
++    pub fn rebuild_any_val_with(
++        &self,
++        value: Value,
++        exec_state: &mut ExecutionState,
++        remap: &(dyn Fn(Value) -> Value + Send + Sync),
++    ) -> Option<Value> {
++        self.data
++            .iter()
++            .find_map(|(_, env)| env.rebuild_val_with(value, exec_state, remap))
++    }
++
++    /// Register the containers of `other` whose ids pass `keep` here, translating ids through `remap`.
++    pub fn import_from(
++        &self,
++        other: &ContainerValues,
++        exec_state: &mut ExecutionState,
++        keep: &dyn Fn(Value) -> bool,
++        remap: &(dyn Fn(Value) -> Value + Send + Sync),
++    ) {
++        for (id, env) in self.data.iter() {
++            if let Some(source) = other.data.get(id) {
++                env.import_from(source.as_ref(), exec_state, keep, remap);
++            }
++        }
++    }
++
+     /// Apply the given rebuild to the contents of each container.
+     pub fn rebuild_all(
+         &mut self,
+@@ -317,6 +349,16 @@ pub trait DynamicContainerEnv: Any + dyn_clone::DynClone + Send + Sync {
+         exec_state: &mut ExecutionState,
+         remap: &(dyn Fn(Value) -> Value + Send + Sync),
+     ) -> Option<Value>;
++    /// See [`ContainerValues::contains`].
++    fn contains(&self, value: Value) -> bool;
++    /// See [`ContainerValues::import_from`].
++    fn import_from(
++        &self,
++        source: &(dyn DynamicContainerEnv + Send + Sync),
++        exec_state: &mut ExecutionState,
++        keep: &dyn Fn(Value) -> bool,
++        remap: &(dyn Fn(Value) -> Value + Send + Sync),
++    );
+ }
+ 
+ // Implements `Clone` for `Box<dyn DynamicContainerEnv>`.
+@@ -388,6 +430,25 @@ impl<C: ContainerValue> DynamicContainerEnv for ContainerEnv<C> {
+         container.rebuild_contents(&ClosureRebuilder { remap });
+         Some(self.get_or_insert(&container, exec_state))
+     }
++
++    fn contains(&self, value: Value) -> bool {
++        self.to_container.contains_key(&value)
++    }
++
++    fn import_from(
++        &self,
++        source: &(dyn DynamicContainerEnv + Send + Sync),
++        exec_state: &mut ExecutionState,
++        keep: &dyn Fn(Value) -> bool,
++        remap: &(dyn Fn(Value) -> Value + Send + Sync),
++    ) {
++        let source = source.as_any().downcast_ref::<Self>().unwrap();
++        for entry in source.to_id.iter().filter(|entry| keep(*entry.value())) {
++            let mut container = entry.key().clone();
++            container.rebuild_contents(&ClosureRebuilder { remap });
++            self.insert_owned(container, remap(*entry.value()), exec_state);
++        }
++    }
+ }
+ 
+ impl<C: ContainerValue> ContainerEnv<C> {
+diff --git a/core-relations/src/free_join/mod.rs b/core-relations/src/free_join/mod.rs
+index 84349f9b..1ca120a0 100644
+--- a/core-relations/src/free_join/mod.rs
++++ b/core-relations/src/free_join/mod.rs
+@@ -2,8 +2,8 @@
+ use std::{
+     mem,
+     sync::{
+-        Arc,
+-        atomic::{AtomicUsize, Ordering},
++        Arc, Mutex,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
+     },
+ };
+ 
+@@ -423,11 +423,73 @@ impl Counters {
+         // NB: we may want to experiment with Ordering::Relaxed here.
+         self.0[ctr].next.fetch_add(1, Ordering::Release)
+     }
++    pub(crate) fn raise(&self, ctr: CounterId, value: usize) {
++        let counter = &self.0[ctr];
++        counter.next.fetch_max(value, Ordering::Release);
++        for _ in 0..counter.recycled.len() {
++            if let Some(range) = counter.recycled.pop()
++                && range.end > value
++            {
++                counter.recycled.push(range.start.max(value)..range.end);
++            }
++        }
++    }
+     pub(crate) fn take_reservation(&self, ctr: CounterId) -> CounterReservation {
+         CounterReservation::new(Arc::clone(&self.0[ctr]))
+     }
+ }
+ 
++/// The rows staged while recording, by table and key.
++#[derive(Clone, Default)]
++pub struct WrittenRows {
++    pub inserted: hashbrown::HashSet<(TableId, Vec<Value>)>,
++    pub removed: hashbrown::HashSet<(TableId, Vec<Value>)>,
++    /// What was removed during [`Database::set_maintenance_writes`]. What is inserted then is left
++    /// out, since the same maintenance works it out again wherever the writes get applied.
++    pub maintenance_removed: hashbrown::HashSet<(TableId, Vec<Value>)>,
++}
++
++#[derive(Default)]
++pub(crate) struct WriteLog {
++    recording: AtomicBool,
++    maintenance: AtomicBool,
++    rows: Mutex<WrittenRows>,
++}
++
++impl Clone for WriteLog {
++    /// What a copy of a database writes is not what the original wrote, so a copy starts out with
++    /// no recording.
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++impl WriteLog {
++    pub(crate) fn is_recording(&self) -> bool {
++        self.recording.load(Ordering::Relaxed)
++    }
++
++    /// A merge can stage rows into a table that is being merged itself and so out of reach, which
++    /// is why this takes the whole row and leaves finding its key to
++    /// [`Database::finish_recording_writes`].
++    pub(crate) fn note_insert(&self, table: TableId, row: &[Value]) {
++        if !self.maintenance.load(Ordering::Relaxed) {
++            let mut rows = self.rows.lock().unwrap();
++            rows.inserted.insert((table, row.to_vec()));
++        }
++    }
++
++    pub(crate) fn note_remove(&self, table: TableId, key: &[Value]) {
++        let maintenance = self.maintenance.load(Ordering::Relaxed);
++        let mut rows = self.rows.lock().unwrap();
++        if maintenance {
++            rows.maintenance_removed.insert((table, key.to_vec()));
++        } else {
++            rows.removed.insert((table, key.to_vec()));
++        }
++    }
++}
++
+ /// A collection of tables and indexes over them.
+ ///
+ /// A database also owns the memory pools used by its tables.
+@@ -452,6 +514,7 @@ pub struct Database {
+     /// This is primarily used to determine whether or not to attempt to do some operations in
+     /// parallel.
+     total_size_estimate: usize,
++    write_log: WriteLog,
+ }
+ 
+ impl Database {
+@@ -629,9 +692,63 @@ impl Database {
+             bases: &self.base_values,
+             containers: &self.container_values,
+             notification_list: &self.notification_list,
++            write_log: &self.write_log,
+         }
+     }
+ 
++    /// Record the key of every row an [`ExecutionState`] of this database stages for insertion or
++    /// removal, which is the only trace of a write that changes nothing. That leaves out a table
++    /// rebuild moving rows to their canonical keys, which goes through the table's own buffer, and
++    /// takes in what a merge function writes during one.
++    pub fn start_recording_writes(&self) {
++        self.write_log.recording.store(true, Ordering::Relaxed);
++    }
++
++    /// Stop recording and return what was recorded.
++    pub fn finish_recording_writes(&self) -> WrittenRows {
++        self.write_log.recording.store(false, Ordering::Relaxed);
++        let rows = mem::take(&mut *self.write_log.rows.lock().unwrap());
++        WrittenRows {
++            inserted: rows
++                .inserted
++                .into_iter()
++                .map(|(table, row)| {
++                    let n_keys = self.tables[table].spec.n_keys;
++                    (table, row[..n_keys].to_vec())
++                })
++                .collect(),
++            removed: rows.removed,
++            maintenance_removed: rows.maintenance_removed,
++        }
++    }
++
++    /// Say whether what gets staged from now on only maintains what is already there, and return
++    /// what this was before.
++    pub fn set_maintenance_writes(&self, maintenance: bool) -> bool {
++        self.write_log
++            .maintenance
++            .swap(maintenance, Ordering::Relaxed)
++    }
++
++    /// Pause or resume the current recording and return whether it was running.
++    pub fn set_recording_writes(&self, recording: bool) -> bool {
++        self.write_log.recording.swap(recording, Ordering::Relaxed)
++    }
++
++    /// Carry on the recording of `other`, the database this one is about to replace.
++    pub fn continue_recording_of(&self, other: &Database) {
++        let recording = other.write_log.recording.load(Ordering::Relaxed);
++        let rows = mem::take(&mut *other.write_log.rows.lock().unwrap());
++        self.write_log.recording.store(recording, Ordering::Relaxed);
++        *self.write_log.rows.lock().unwrap() = rows;
++    }
++
++    /// Take the external functions of `other`, the database this one is about to replace. They can
++    /// share state with whoever registered them, which a clone of them does not.
++    pub fn take_external_functions_of(&mut self, other: &mut Database) {
++        mem::swap(&mut self.external_functions, &mut other.external_functions);
++    }
++
+     /// Estimate the size of the table. If a constraint is provided, return an
+     /// estimate of the size of the subset of the table matching the constraint.
+     pub fn estimate_size(&self, table: TableId, c: Option<Constraint>) -> usize {
+@@ -687,6 +804,12 @@ impl Database {
+         self.counters.read(counter)
+     }
+ 
++    /// Make the given counter hand out nothing below `value`. Taking `&mut self` rules out an
++    /// execution state that still holds a reservation.
++    pub fn raise_counter(&mut self, counter: CounterId, value: usize) {
++        self.counters.raise(counter, value);
++    }
++
+     /// A helper for merging all pending updates. Used to write to the database after updates have
+     /// been staged. Returns true if any tuples were added.
+     ///
+diff --git a/core-relations/src/lib.rs b/core-relations/src/lib.rs
+index ad369b3b..e85da191 100644
+--- a/core-relations/src/lib.rs
++++ b/core-relations/src/lib.rs
+@@ -29,7 +29,7 @@ pub use common::Value;
+ pub use containers::{ContainerRebuildSummary, ContainerValue, ContainerValueId, ContainerValues};
+ pub use free_join::{
+     AtomId, CounterId, Database, ExternalFunction, ExternalFunctionId, TableId, TableIdentity,
+-    Variable, make_external_func, plan::PlanStrategy,
++    Variable, WrittenRows, make_external_func, plan::PlanStrategy,
+ };
+ pub use hash_index::TupleIndex;
+ #[doc(hidden)]
+diff --git a/egglog-bridge/src/lib.rs b/egglog-bridge/src/lib.rs
+index d278d36c..2c0b1482 100644
+--- a/egglog-bridge/src/lib.rs
++++ b/egglog-bridge/src/lib.rs
+@@ -20,7 +20,7 @@ use crate::core_relations::{
+     BaseValue, BaseValueId, BaseValues, ColumnId, Constraint, ContainerValue, ContainerValues,
+     CounterId, Database, DisplacedTable, ExecutionState, ExternalContext, ExternalFunction,
+     ExternalFunctionId, MergeVal, Offset, PlanStrategy, SortedWritesTable, TableId, TableIdentity,
+-    TaggedRowBuffer, Value, WrappedTable,
++    TaggedRowBuffer, Value, WrappedTable, WrittenRows,
+ };
+ use crate::numeric_id::{DenseIdMap, DenseIdMapWithReuse, NumericId, define_id};
+ use egglog_concurrency::ThreadPool;
+@@ -143,6 +143,8 @@ pub struct EGraph {
+     action_registry: Arc<std::sync::RwLock<ActionRegistry>>,
+     threads: usize,
+     thread_pool: Option<Arc<ThreadPool>>,
++    /// The rows this copy wrote between [`EGraph::start_branch`] and [`EGraph::finish_branch`].
++    branch_writes: WrittenRows,
+ }
+ 
+ pub type Result<T> = std::result::Result<T, anyhow::Error>;
+@@ -180,6 +182,67 @@ impl Default for EGraph {
+     }
+ }
+ 
++/// The tables the term and proof encodings keep for themselves.
++#[derive(Default)]
++pub struct EncodedTables {
++    /// The views, whose last key column holds the row's value.
++    pub views: Vec<FunctionId>,
++    /// The union-finds, one pair of equal values per row. The backend's own knows nothing of them.
++    pub union_finds: Vec<FunctionId>,
++    /// The indexes over those, which the encodings' own rules work out from them.
++    pub union_find_indexes: Vec<FunctionId>,
++    /// A view that runs a merge function, and the table of the value that function last chose.
++    pub current_values: Vec<(FunctionId, FunctionId)>,
++    /// Constructors recording which view value a merge replaced, which a branch does not pass on.
++    pub merge_cleanups: Vec<FunctionId>,
++}
++
++/// What applying one branch needs for every table.
++pub struct ApplyingBranch<'a> {
++    start: &'a EGraph,
++    branch: &'a EGraph,
++    encoded: &'a EncodedTables,
++    plain: bool,
++    /// What the encodings' union-finds in `branch` have joined.
++    parents: HashMap<Value, Value>,
++    /// How `branch` names the rows [`EGraph::remove_deleted_rows`] took out along with a delete.
++    caught: hashbrown::HashSet<(FunctionId, Vec<Value>)>,
++    /// What [`EGraph::rows_only_the_branch_merged`] finds, by how `branch` names those rows.
++    merged_only_there: HashMap<(FunctionId, Vec<Value>), hashbrown::HashSet<(Vec<Value>, bool)>>,
++    /// The ids the unions of `branch` joined.
++    joined: hashbrown::HashSet<Value>,
++}
++
++impl ApplyingBranch<'_> {
++    /// Whether `key` holds an id created after `start` and none that this branch's unions joined.
++    fn names_a_new_term(&self, key: &[Value], schema: &[ColumnTy]) -> bool {
++        let first_new = self.start.db.read_counter(self.start.id_counter);
++        let ids = || {
++            key.iter()
++                .zip(schema)
++                .filter(|(_, ty)| matches!(ty, ColumnTy::Id))
++                .map(|(id, _)| id)
++        };
++        ids().any(|id| id.index() >= first_new) && !ids().any(|id| self.joined.contains(id))
++    }
++}
++
++/// What the branches applied so far deleted.
++#[derive(Default)]
++pub struct AppliedBranches {
++    /// What a branch deleted and did not write again, as it named it: a key, or an entry of a view.
++    deleted: Vec<(FunctionId, Vec<Value>)>,
++    /// The keys of the encodings' own tables that a branch no longer has.
++    encoding_rows: Vec<(FunctionId, Vec<Value>)>,
++}
++
++fn find_encoded(parents: &HashMap<Value, Value>, mut val: Value) -> Value {
++    while let Some(parent) = parents.get(&val) {
++        val = *parent;
++    }
++    val
++}
++
+ /// Properties of a function added to an [`EGraph`].
+ pub struct FunctionConfig {
+     /// The function's schema. The last column in the schema is the return type.
+@@ -253,6 +316,7 @@ impl EGraph {
+             action_registry,
+             threads,
+             thread_pool,
++            branch_writes: Default::default(),
+         }
+     }
+ 
+@@ -567,6 +631,866 @@ impl EGraph {
+         }
+     }
+ 
++    /// Make this copy of `start` continue after `previous`, another copy, so that their new ids stay
++    /// apart. It takes the containers `last_kept` created, so that a container has one id across the
++    /// copies that get applied.
++    pub fn continue_after_branch(
++        &mut self,
++        start: &EGraph,
++        previous: &EGraph,
++        last_kept: Option<&EGraph>,
++    ) {
++        self.db.raise_counter(
++            self.id_counter,
++            previous.db.read_counter(previous.id_counter),
++        );
++        let Some(last_kept) = last_kept else {
++            return;
++        };
++        let first_new = start.db.read_counter(start.id_counter);
++        self.with_execution_state(None, |state| {
++            state.clone().container_values().import_from(
++                last_kept.db.container_values(),
++                state,
++                &|id| id.index() >= first_new,
++                &|id| id,
++            );
++        });
++    }
++
++    /// Start recording the rows that get written, for [`EGraph::start_applying`].
++    pub fn start_branch(&self) {
++        self.db.start_recording_writes();
++    }
++
++    /// Say whether what runs from now on only maintains the encodings' tables, and return what this
++    /// was before.
++    pub fn set_maintenance_writes(&self, maintenance: bool) -> bool {
++        self.db.set_maintenance_writes(maintenance)
++    }
++
++    /// Keep what was recorded since [`EGraph::start_branch`].
++    pub fn finish_branch(&mut self) {
++        self.branch_writes = self.db.finish_recording_writes();
++    }
++
++    /// Get this copy of `start` ready to apply `branches`, copies of `start` each set up with
++    /// [`EGraph::continue_after_branch`] on the one before. A failure before
++    /// [`EGraph::finish_applying`] leaves `start` as it was.
++    pub fn start_applying(&mut self, start: &EGraph, branches: &[&EGraph]) {
++        self.db.continue_recording_of(&start.db);
++        // A `:merge` can create a term while one branch is applied, and its id must not be one
++        // that a later branch already gave to something else.
++        if let Some(last) = branches.last() {
++            self.db
++                .raise_counter(self.id_counter, last.db.read_counter(last.id_counter));
++        }
++    }
++
++    /// Finish what [`EGraph::start_applying`] started, before this copy replaces `start`.
++    pub fn finish_applying(
++        &mut self,
++        start: &mut EGraph,
++        applied: &AppliedBranches,
++        encoded: &EncodedTables,
++    ) -> Result<()> {
++        let thread_pool = self.thread_pool();
++        install_thread_pool(thread_pool, || self.remove_lost_entries(applied, encoded))?;
++        self.db.take_external_functions_of(&mut start.db);
++        Ok(())
++    }
++
++    /// Apply what `branch` deleted, joined and made since `start`. The encodings move rows to match
++    /// a union by rules, which run merge functions on what they move, and those have to run before
++    /// [`EGraph::apply_branch_rows`] applies what the branch wrote to those rows.
++    pub fn apply_branch_terms<'a>(
++        &mut self,
++        start: &'a EGraph,
++        branch: &'a EGraph,
++        encoded: &'a EncodedTables,
++        applied: &mut AppliedBranches,
++    ) -> Result<ApplyingBranch<'a>> {
++        let thread_pool = self.thread_pool();
++        install_thread_pool(thread_pool, || {
++            self.apply_terms(start, branch, encoded, applied)
++        })
++    }
++
++    /// Apply what the branch of `applying` wrote to the rows of its functions.
++    pub fn apply_branch_rows(
++        &mut self,
++        applying: &ApplyingBranch<'_>,
++        applied: &mut AppliedBranches,
++    ) -> Result<()> {
++        let thread_pool = self.thread_pool();
++        install_thread_pool(thread_pool, || self.apply_rows(applying, applied))
++    }
++
++    fn apply_terms<'a>(
++        &mut self,
++        start: &'a EGraph,
++        branch: &'a EGraph,
++        encoded: &'a EncodedTables,
++        applied: &mut AppliedBranches,
++    ) -> Result<ApplyingBranch<'a>> {
++        let parents = branch.encoded_parents(encoded);
++        let merged_only_there = self.rows_only_the_branch_merged(start, branch, encoded, &parents);
++        let caught = self.remove_deleted_rows(start, branch, encoded, &parents)?;
++        // Unions next: every row and container of `branch` is canonical under its union-find.
++        // Containers become one when their contents do, and rebuilding can't take an id joined to
++        // another while the contents under it still differ, so their ids wait for the terms.
++        let mut term_unions = Vec::new();
++        let mut container_unions = Vec::new();
++        let parents_at_start = start.encoded_parents(encoded);
++        let mut joined: hashbrown::HashSet<Value> = parents
++            .iter()
++            .filter(|(child, parent)| parents_at_start.get(*child) != Some(*parent))
++            .flat_map(|(child, parent)| [*child, *parent])
++            .collect();
++        branch.scan_table(branch.db.get_table(branch.uf_table), |row| {
++            if start.get_canon_in_uf(row[0]) != row[1] {
++                joined.extend([row[0], row[1]]);
++            }
++            if branch.db.container_values().contains(row[1]) {
++                container_unions.push((row[0], row[1]));
++            } else {
++                term_unions.push((row[0], row[1]));
++            }
++        });
++        for unions in [term_unions, container_unions] {
++            let union = UnionAction::new(self);
++            self.db.with_execution_state(None, |state| {
++                for (displaced, leader) in unions {
++                    union.union(state, displaced, leader);
++                }
++            });
++            self.settle()?;
++        }
++
++        self.db.with_execution_state(None, |state| {
++            state.clone().container_values().import_from(
++                branch.db.container_values(),
++                state,
++                &|_| true,
++                &|id| self.get_canon_in_uf(id),
++            );
++        });
++        self.settle()?;
++
++        let applying = ApplyingBranch {
++            start,
++            branch,
++            encoded,
++            plain: encoded.views.is_empty(),
++            parents,
++            caught,
++            merged_only_there,
++            joined,
++        };
++        // A term created on both sides has two ids until constructors settle, which a `:no-merge`
++        // function holding it would take for a conflict.
++        let constructors: Vec<_> = self
++            .funcs
++            .iter()
++            .map(|(func, _)| func)
++            .filter(|func| {
++                matches!(self.funcs[*func].default_val, DefaultVal::FreshId)
++                    && !encoded.merge_cleanups.contains(func)
++            })
++            .collect();
++        let deleted_before = applied.deleted.len();
++        for func in &constructors {
++            self.apply_table_changes(*func, &applying, applied);
++        }
++        self.settle()?;
++        if applying.plain {
++            self.remove_deleted_new_terms(
++                &constructors,
++                &applying,
++                &applied.deleted[..deleted_before],
++            );
++            self.settle()?;
++        }
++        for func in &encoded.union_finds {
++            self.apply_table_changes(*func, &applying, applied);
++        }
++        self.settle()?;
++        Ok(applying)
++    }
++
++    fn apply_rows(
++        &mut self,
++        applying: &ApplyingBranch<'_>,
++        applied: &mut AppliedBranches,
++    ) -> Result<()> {
++        let encoded = applying.encoded;
++        let merged_parents = self.encoded_parents(encoded);
++        let functions: Vec<_> = self
++            .funcs
++            .iter()
++            .map(|(func, _)| func)
++            .filter(|func| {
++                !matches!(self.funcs[*func].default_val, DefaultVal::FreshId)
++                    && !encoded.union_finds.contains(func)
++                    && !encoded.union_find_indexes.contains(func)
++                    && !encoded
++                        .current_values
++                        .iter()
++                        .any(|(_, table)| table == func)
++            })
++            .collect();
++        for func in functions {
++            if encoded.views.contains(&func) {
++                self.apply_view_changes(func, applying, applied, &merged_parents);
++            } else {
++                self.apply_table_changes(func, applying, applied);
++            }
++        }
++        self.settle()?;
++
++        // A rule that ran in `branch` has seen every row of `start`; rows written above are newer.
++        let (start, branch) = (applying.start, applying.branch);
++        let seen_up_to = start.next_ts();
++        for (id, info) in self.rules.iter_mut() {
++            if let (Some(before), Some(after)) = (start.rules.get(id), branch.rules.get(id))
++                && before.last_run_at != after.last_run_at
++            {
++                info.last_run_at = info.last_run_at.max(seen_up_to);
++            }
++        }
++        Ok(())
++    }
++
++    /// Removes the constructor rows of terms created after the fork that the branch of `applying`
++    /// deleted, or that a branch applied before it deleted (`deleted_earlier`), once the ids of a
++    /// term two branches created have settled into one.
++    fn remove_deleted_new_terms(
++        &self,
++        constructors: &[FunctionId],
++        applying: &ApplyingBranch<'_>,
++        deleted_earlier: &[(FunctionId, Vec<Value>)],
++    ) {
++        let branch = applying.branch;
++        let first_new = applying.start.db.read_counter(applying.start.id_counter);
++        self.db.with_execution_state(None, |state| {
++            for func in constructors {
++                let info = &self.funcs[*func];
++                let canon = |egraph: &EGraph, vals: &[Value]| -> Vec<Value> {
++                    vals.iter()
++                        .zip(&info.schema)
++                        .map(|(val, ty)| egraph.get_canon_repr(*val, *ty))
++                        .collect()
++                };
++                for (table, key) in &branch.branch_writes.removed {
++                    if *table == info.table
++                        && applying.names_a_new_term(key, &info.schema)
++                        && branch
++                            .db
++                            .get_table(info.table)
++                            .get_row(&canon(branch, key))
++                            .is_none()
++                    {
++                        state.stage_remove(info.table, &canon(self, key));
++                    }
++                }
++                for (deleted, key) in deleted_earlier {
++                    let names_a_new_term = key
++                        .iter()
++                        .zip(&info.schema)
++                        .any(|(id, ty)| matches!(ty, ColumnTy::Id) && id.index() >= first_new);
++                    if deleted == func && names_a_new_term {
++                        let key = canon(self, key);
++                        if self.db.get_table(info.table).get_row(&key).is_some() {
++                            state.stage_remove(info.table, &key);
++                        }
++                    }
++                }
++            }
++        });
++    }
++
++    /// Rows of `start` that the unions of `branch` put on one key, where this e-graph still holds
++    /// exactly those rows, keyed by how `branch` names the key.
++    fn rows_only_the_branch_merged(
++        &self,
++        start: &EGraph,
++        branch: &EGraph,
++        encoded: &EncodedTables,
++        parents: &HashMap<Value, Value>,
++    ) -> HashMap<(FunctionId, Vec<Value>), hashbrown::HashSet<(Vec<Value>, bool)>> {
++        let mut found = HashMap::default();
++        for (func, info) in self.funcs.iter() {
++            let is_view = encoded.current_values.iter().any(|(view, _)| *view == func);
++            if matches!(info.default_val, DefaultVal::FreshId)
++                || (!encoded.views.is_empty() && !is_view)
++            {
++                continue;
++            }
++            let name_len = info.schema.len() - 1 - usize::from(is_view);
++            let by_name = |egraph: &EGraph| {
++                let mut rows =
++                    HashMap::<Vec<Value>, hashbrown::HashSet<(Vec<Value>, bool)>>::default();
++                egraph.for_each(func, |row| {
++                    rows.entry(branch.encoded_class(parents, func, &row.vals[..name_len]))
++                        .or_default()
++                        .insert((row.vals.to_vec(), row.subsumed));
++                });
++                rows
++            };
++            let mut at_start = by_name(start);
++            at_start.retain(|_, rows| rows.len() > 1);
++            if at_start.is_empty() {
++                continue;
++            }
++            let here = by_name(self);
++            found.extend(
++                at_start
++                    .into_iter()
++                    .filter(|(name, rows)| here.get(name) == Some(rows))
++                    .map(|(name, rows)| ((func, name), rows)),
++            );
++        }
++        found
++    }
++
++    /// Removes the rows `branch` deleted before the unions after them are rebuilt. Returns the
++    /// rows removed that way although no delete named them, keyed by how `branch` names them.
++    fn remove_deleted_rows(
++        &mut self,
++        start: &EGraph,
++        branch: &EGraph,
++        encoded: &EncodedTables,
++        parents: &HashMap<Value, Value>,
++    ) -> Result<hashbrown::HashSet<(FunctionId, Vec<Value>)>> {
++        let mut caught = hashbrown::HashSet::default();
++        if branch.branch_writes.removed.is_empty() {
++            return Ok(caught);
++        }
++        let merged_parents = self.encoded_parents(encoded);
++        self.db.with_execution_state(None, |state| {
++            for (func, info) in self.funcs.iter() {
++                let is_view = encoded.views.contains(&func);
++                if !encoded.views.is_empty() && !is_view {
++                    continue;
++                }
++                let mut named: Vec<&Vec<Value>> = branch
++                    .branch_writes
++                    .removed
++                    .iter()
++                    .filter(|(table, _)| *table == info.table)
++                    .map(|(_, key)| key)
++                    .collect();
++                if named.is_empty() {
++                    continue;
++                }
++                // A delete from a view names the entry, which leaves out the row's value.
++                let n_keys = info.schema.len() - 1;
++                let name_len = n_keys - usize::from(is_view);
++                let there = |vals: &[Value]| branch.encoded_class(parents, func, vals);
++                let here = |vals: &[Value]| self.encoded_class(&merged_parents, func, vals);
++                if !is_view {
++                    // A delete of a name with no row at the fork, whose class still holds an
++                    // unwritten row from the fork, removed nothing.
++                    let at_start = |vals: &[Value]| -> Vec<Value> {
++                        vals.iter()
++                            .zip(&info.schema)
++                            .map(|(val, ty)| start.get_canon_repr(*val, *ty))
++                            .collect()
++                    };
++                    let mut start_names = hashbrown::HashSet::<Vec<Value>>::default();
++                    let mut start_rows = hashbrown::HashSet::<Vec<Value>>::default();
++                    start.for_each(func, |row| {
++                        start_names.insert(at_start(&row.vals[..name_len]));
++                        start_rows.insert(there(row.vals));
++                    });
++                    let mut held = HashMap::<Vec<Value>, Vec<Value>>::default();
++                    branch.for_each(func, |row| {
++                        held.insert(there(&row.vals[..name_len]), there(row.vals));
++                    });
++                    let wrote: hashbrown::HashSet<Vec<Value>> = branch
++                        .branch_writes
++                        .inserted
++                        .iter()
++                        .filter(|(table, _)| *table == info.table)
++                        .map(|(_, key)| there(&key[..name_len]))
++                        .collect();
++                    named.retain(|key| {
++                        let class = there(&key[..name_len]);
++                        start_names.contains(&at_start(&key[..name_len]))
++                            || wrote.contains(&class)
++                            || !held.get(&class).is_some_and(|row| start_rows.contains(row))
++                    });
++                    if named.is_empty() {
++                        continue;
++                    }
++                }
++                let deleted_there: hashbrown::HashSet<Vec<Value>> =
++                    named.iter().map(|key| there(&key[..name_len])).collect();
++                let deleted_here: hashbrown::HashSet<Vec<Value>> =
++                    named.iter().map(|key| here(&key[..name_len])).collect();
++                for key in &named {
++                    let key: Vec<Value> = key
++                        .iter()
++                        .zip(&info.schema)
++                        .map(|(val, ty)| self.get_canon_repr(*val, *ty))
++                        .collect();
++                    state.stage_remove(info.table, &key);
++                }
++                let mut unchanged = hashbrown::HashSet::<(Vec<Value>, bool)>::default();
++                start.for_each(func, |row| {
++                    unchanged.insert((row.vals.to_vec(), row.subsumed));
++                });
++                let mut gone = Vec::new();
++                let mut moved = Vec::new();
++                self.for_each(func, |row| {
++                    let key = &row.vals[..n_keys];
++                    let name = &row.vals[..name_len];
++                    if deleted_here.contains(&here(name)) {
++                        gone.push(key.to_vec());
++                    } else if unchanged.contains(&(row.vals.to_vec(), row.subsumed))
++                        && deleted_there.contains(&there(name))
++                    {
++                        caught.insert((func, there(name)));
++                        moved.push(key.to_vec());
++                    }
++                });
++                for key in &gone {
++                    state.stage_remove(info.table, key);
++                }
++                let recording = self.db.set_recording_writes(false);
++                for key in &moved {
++                    state.stage_remove(info.table, key);
++                }
++                self.db.set_recording_writes(recording);
++            }
++        });
++        self.settle()?;
++        Ok(caught)
++    }
++
++    /// The parents of the values the encodings' union-finds have joined.
++    fn encoded_parents(&self, encoded: &EncodedTables) -> HashMap<Value, Value> {
++        let mut parents = HashMap::default();
++        for func in &encoded.union_finds {
++            self.for_each(*func, |row| {
++                let child = find_encoded(&parents, row.vals[0]);
++                let parent = find_encoded(&parents, row.vals[1]);
++                if child != parent {
++                    parents.insert(child, parent);
++                }
++            });
++        }
++        parents
++    }
++
++    /// The representative of an id's class, or for a container the same container over those.
++    fn encoded_representative(&self, parents: &HashMap<Value, Value>, val: Value) -> Value {
++        let val = find_encoded(parents, self.get_canon_in_uf(val));
++        if parents.is_empty() {
++            return val;
++        }
++        self.db
++            .with_execution_state(None, |state| {
++                self.db
++                    .container_values()
++                    .rebuild_any_val_with(val, state, &|inner| {
++                        self.encoded_representative(parents, inner)
++                    })
++            })
++            .unwrap_or(val)
++    }
++
++    /// The columns of an entry of `func`, each replaced by the representative of its class.
++    fn encoded_class(
++        &self,
++        parents: &HashMap<Value, Value>,
++        func: FunctionId,
++        entry: &[Value],
++    ) -> Vec<Value> {
++        entry
++            .iter()
++            .zip(&self.funcs[func].schema)
++            .map(|(val, ty)| match ty {
++                ColumnTy::Id => self.encoded_representative(parents, *val),
++                ColumnTy::Base(_) => *val,
++            })
++            .collect()
++    }
++
++    fn apply_table_changes(
++        &self,
++        func: FunctionId,
++        applying: &ApplyingBranch<'_>,
++        applied: &mut AppliedBranches,
++    ) {
++        let (start, branch) = (applying.start, applying.branch);
++        let schema = &self.funcs[func].schema;
++        let n_keys = schema.len() - 1;
++        let canon = |egraph: &EGraph, vals: &[Value]| -> Vec<Value> {
++            vals.iter()
++                .zip(schema)
++                .map(|(val, ty)| egraph.get_canon_repr(*val, *ty))
++                .collect()
++        };
++
++        // The keys `start` had as `branch` sees them, and whether any row on the key was subsumed:
++        // unions can leave several rows on one key.
++        let mut before = HashMap::<Vec<Value>, bool>::default();
++        start.for_each(func, |entry| {
++            let mut row = canon(branch, entry.vals);
++            row.pop();
++            *before.entry(row).or_default() |= entry.subsumed;
++        });
++        let table = self.funcs[func].table;
++        let writes = &branch.branch_writes;
++        let keys_in_table = |rows: &hashbrown::HashSet<(TableId, Vec<Value>)>| {
++            rows.iter()
++                .filter(|(written_to, _)| *written_to == table)
++                .map(|(_, key)| canon(branch, key))
++                .collect::<hashbrown::HashSet<Vec<Value>>>()
++        };
++        let wrote = keys_in_table(&writes.inserted);
++        let mut deleted = keys_in_table(&writes.removed);
++        deleted.extend(keys_in_table(&writes.maintenance_removed));
++
++        // A delete stands even if a later branch wrote to that row. A term two branches created
++        // is one term here, once the constructors have settled.
++        let deleted_earlier: hashbrown::HashSet<Vec<Value>> = applied
++            .deleted
++            .iter()
++            .filter(|(table, _)| *table == func)
++            .map(|(_, key)| canon(branch, key))
++            .collect();
++        let deleted_terms: hashbrown::HashSet<Vec<Value>> = applied
++            .deleted
++            .iter()
++            .filter(|(table, _)| *table == func)
++            .map(|(_, key)| canon(self, key))
++            .collect();
++
++        let mut written = Vec::new();
++        let mut subsumed = Vec::new();
++        let mut written_back = Vec::new();
++        let mut merged_only_there = Vec::new();
++        let mut removed = Vec::new();
++        let mut kept = hashbrown::HashSet::<Vec<Value>>::default();
++        branch.for_each(func, |entry| {
++            let key = &entry.vals[..n_keys];
++            let known = before.get(key);
++            kept.insert(key.to_vec());
++            let written_again = known.is_none() || wrote.contains(key);
++            if deleted_earlier.contains(key)
++                || (applying.names_a_new_term(key, schema)
++                    && deleted_terms.contains(&canon(self, key)))
++            {
++                if written_again {
++                    removed.push(canon(self, key));
++                }
++                return;
++            }
++            if !applying.plain && written_again && deleted.contains(key) {
++                removed.push(canon(self, key));
++            }
++            let subsumed_at_start = known == Some(&true);
++            if entry.subsumed && (written_again || !subsumed_at_start) {
++                subsumed.push(canon(self, entry.vals));
++            } else if written_again {
++                written.push(canon(self, entry.vals));
++            } else if applying.caught.contains(&(func, key.to_vec())) {
++                written_back.push((canon(self, entry.vals), entry.subsumed));
++            } else if let Some(rows) = applying.merged_only_there.get(&(func, key.to_vec())) {
++                let chosen = canon(self, entry.vals);
++                let value_of = |row: &[Value]| canon(self, &row[..=n_keys])[n_keys];
++                let kept_here = self.db.get_table(table).get_row(&chosen[..n_keys]);
++                if kept_here.is_some_and(|here| {
++                    let here = value_of(&here.vals);
++                    here != chosen[n_keys] && rows.iter().any(|(row, _)| value_of(row) == here)
++                }) {
++                    merged_only_there.push((chosen, entry.subsumed));
++                }
++            }
++        });
++
++        for (written_to, key) in &writes.removed {
++            if *written_to == table {
++                if applying.plain
++                    && !matches!(self.funcs[func].default_val, DefaultVal::FreshId)
++                    && applying.names_a_new_term(key, schema)
++                {
++                    removed.push(canon(self, key));
++                }
++                if !kept.contains(&canon(branch, key)) {
++                    applied.deleted.push((func, key.clone()));
++                }
++            }
++        }
++        if !applying.plain {
++            for key in before
++                .keys()
++                .chain(&deleted)
++                .filter(|key| !kept.contains(*key))
++            {
++                applied.encoding_rows.push((func, key.to_vec()));
++            }
++        }
++
++        let action = TableAction::new(self, func);
++        self.db.with_execution_state(None, |state| {
++            for key in &removed {
++                action.remove(state, key);
++            }
++            for row in written {
++                action.insert(state, row.into_iter());
++            }
++            for row in subsumed {
++                action.insert_subsumed(state, row.into_iter());
++            }
++            let recording = self.db.set_recording_writes(false);
++            for (row, _) in &merged_only_there {
++                action.remove(state, &row[..n_keys]);
++            }
++            for (row, is_subsumed) in written_back.into_iter().chain(merged_only_there) {
++                if is_subsumed {
++                    action.insert_subsumed(state, row.into_iter());
++                } else {
++                    action.insert(state, row.into_iter());
++                }
++            }
++            self.db.set_recording_writes(recording);
++        });
++    }
++
++    /// Apply what the program wrote to a view of the encodings, as [`EGraph::apply_table_changes`]
++    /// does for a plain table. Their maintenance rules moved rows too, but those rules have run on
++    /// this copy as well. `merged_parents` is what the union-finds of this copy have joined.
++    fn apply_view_changes(
++        &self,
++        func: FunctionId,
++        applying: &ApplyingBranch<'_>,
++        applied: &mut AppliedBranches,
++        merged_parents: &HashMap<Value, Value>,
++    ) {
++        let (start, branch, parents) = (applying.start, applying.branch, &applying.parents);
++        let info = &self.funcs[func];
++        let n_keys = info.schema.len() - 1;
++        let entry_len = n_keys - 1;
++        let there = |vals: &[Value]| branch.encoded_class(parents, func, vals);
++        let here = |vals: &[Value]| self.encoded_class(merged_parents, func, vals);
++
++        let deleted_entries: Vec<&[Value]> = branch
++            .branch_writes
++            .removed
++            .iter()
++            .filter(|(table, _)| *table == info.table)
++            .map(|(_, key)| &key[..entry_len])
++            .collect();
++        let written: hashbrown::HashSet<Vec<Value>> = branch
++            .branch_writes
++            .inserted
++            .iter()
++            .filter(|(table, _)| *table == info.table)
++            .map(|(_, key)| there(&key[..entry_len]))
++            .collect();
++        let deleted_earlier: hashbrown::HashSet<Vec<Value>> = applied
++            .deleted
++            .iter()
++            .filter(|(table, _)| *table == func)
++            .map(|(_, entry)| there(entry))
++            .collect();
++        let deleted_terms: hashbrown::HashSet<Vec<Value>> = applied
++            .deleted
++            .iter()
++            .filter(|(table, _)| *table == func)
++            .map(|(_, entry)| here(entry))
++            .collect();
++
++        // A row `start` had no class for is what the branch wrote, or what a merge made of that. A
++        // merge of entries `start` had, which the branch did not write, is made again here by the
++        // branch's unions.
++        let mut start_classes = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut start_entries = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut unchanged = hashbrown::HashSet::<(Vec<Value>, bool)>::default();
++        start.for_each(func, |row| {
++            start_classes.insert(there(&row.vals[..n_keys]));
++            start_entries.insert(there(&row.vals[..entry_len]));
++            unchanged.insert((row.vals.to_vec(), row.subsumed));
++        });
++
++        let canon = |row: &[Value]| -> Vec<Value> {
++            row.iter()
++                .zip(&info.schema)
++                .map(|(val, ty)| self.get_canon_repr(*val, *ty))
++                .collect()
++        };
++        let mut to_write = Vec::new();
++        let mut current_values = Vec::new();
++        let mut written_back = Vec::new();
++        let mut kept_entries = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut made_by_a_merge = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut kept_rows = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut gone = hashbrown::HashSet::<Vec<Value>>::default();
++        let mut merged_only_there = Vec::new();
++        let mut values_here = HashMap::<Vec<Value>, Vec<Value>>::default();
++        if applying
++            .merged_only_there
++            .keys()
++            .any(|(table, _)| *table == func)
++        {
++            self.for_each(func, |row| {
++                let key = here(&row.vals[..n_keys]);
++                values_here
++                    .entry(key[..entry_len].to_vec())
++                    .or_default()
++                    .push(key[entry_len]);
++            });
++        }
++        branch.for_each(func, |row| {
++            let key = there(&row.vals[..n_keys]);
++            let entry = there(&row.vals[..entry_len]);
++            kept_rows.insert(key.clone());
++            let written_again = written.contains(&entry);
++            let is_new =
++                !start_classes.contains(&key) && (written_again || !start_entries.contains(&entry));
++            if deleted_earlier.contains(&entry)
++                || (applying.names_a_new_term(&row.vals[..entry_len], &info.schema)
++                    && deleted_terms.contains(&here(&row.vals[..entry_len])))
++            {
++                if is_new || written_again {
++                    gone.insert(here(&row.vals[..entry_len]));
++                }
++            } else if is_new || written_again {
++                if written_again {
++                    current_values.push(canon(&row.vals[..n_keys]));
++                } else {
++                    made_by_a_merge.insert(entry.clone());
++                }
++                to_write.push((canon(row.vals), row.subsumed));
++            } else if applying.caught.contains(&(func, entry.clone())) {
++                written_back.push((canon(row.vals), row.subsumed));
++            } else if let Some(rows) = applying.merged_only_there.get(&(func, entry.clone())) {
++                let mut chosen = here(&row.vals[..n_keys]);
++                let at_start: hashbrown::HashSet<Value> = rows
++                    .iter()
++                    .map(|(row, _)| here(&row[..n_keys])[entry_len])
++                    .collect();
++                let kept_here = values_here.get(&chosen[..entry_len]);
++                if kept_here.is_some_and(|values| {
++                    values.as_slice() != [chosen[entry_len]]
++                        && values.iter().all(|value| at_start.contains(value))
++                }) {
++                    chosen.push(canon(row.vals)[n_keys]);
++                    merged_only_there.push((chosen, row.subsumed));
++                }
++            }
++            kept_entries.insert(entry);
++        });
++        for entry in &deleted_entries {
++            if applying.names_a_new_term(entry, &info.schema) {
++                gone.insert(here(entry));
++            }
++            if !kept_entries.contains(&there(entry)) {
++                applied.deleted.push((func, entry.to_vec()));
++            }
++        }
++
++        let mut named = Vec::new();
++        let mut merged_away = Vec::new();
++        if !gone.is_empty() || !made_by_a_merge.is_empty() {
++            self.for_each(func, |row| {
++                let key = &row.vals[..n_keys];
++                let entry = &row.vals[..entry_len];
++                if gone.contains(&here(entry)) {
++                    named.push(key.to_vec());
++                } else if unchanged.contains(&(row.vals.to_vec(), row.subsumed))
++                    && made_by_a_merge.contains(&there(entry))
++                    && !kept_rows.contains(&there(key))
++                {
++                    merged_away.push(key.to_vec());
++                }
++            });
++        }
++
++        let insert =
++            |state: &mut ExecutionState, action: &TableAction, row: Vec<Value>, subsumed: bool| {
++                if subsumed {
++                    action.insert_subsumed(state, row.into_iter());
++                } else {
++                    action.insert(state, row.into_iter());
++                }
++            };
++        let action = TableAction::new(self, func);
++        let current = applying
++            .encoded
++            .current_values
++            .iter()
++            .find(|(view, _)| *view == func)
++            .map(|(_, table)| TableAction::new(self, *table));
++        self.db.with_execution_state(None, |state| {
++            for key in &named {
++                action.remove(state, key);
++            }
++            let recording = self.db.set_recording_writes(false);
++            for key in &merged_away {
++                action.remove(state, key);
++            }
++            for (row, subsumed) in written_back {
++                if let Some(current) = &current {
++                    current.insert(state, row[..n_keys].iter().copied());
++                }
++                insert(state, &action, row, subsumed);
++            }
++            for (row, subsumed) in merged_only_there {
++                if let Some(current) = &current {
++                    current.remove(state, &row[..entry_len]);
++                    current.insert(state, row[..n_keys].iter().copied());
++                }
++                insert(state, &action, row, subsumed);
++            }
++            self.db.set_recording_writes(recording);
++            for (row, subsumed) in to_write {
++                insert(state, &action, row, subsumed);
++            }
++            if let Some(current) = &current {
++                for row in current_values {
++                    current.insert(state, row.into_iter());
++                }
++            }
++        });
++    }
++
++    /// Delete what the encodings' own tables lost. Views have their deletes applied already.
++    fn remove_lost_entries(
++        &mut self,
++        applied: &AppliedBranches,
++        encoded: &EncodedTables,
++    ) -> Result<()> {
++        if encoded.views.is_empty() {
++            return Ok(());
++        }
++        self.db.with_execution_state(None, |state| {
++            for (func, key) in &applied.encoding_rows {
++                let key: Vec<Value> = key
++                    .iter()
++                    .zip(&self.funcs[*func].schema)
++                    .map(|(val, ty)| self.get_canon_repr(*val, *ty))
++                    .collect();
++                TableAction::new(self, *func).remove(state, &key);
++            }
++        });
++        self.settle()
++    }
++
++    /// Write out everything staged so far and canonicalize the result.
++    fn settle(&mut self) -> Result<()> {
++        self.db.merge_all();
++        self.inc_ts();
++        self.rebuild()?;
++        match self.panic_message.lock().unwrap().take() {
++            Some(message) => Err(PanicError(message).into()),
++            None => Ok(()),
++        }
++    }
++
+     /// A helper for scanning the entries in a table.
+     fn scan_table(&self, table: &WrappedTable, mut f: impl FnMut(&[Value])) {
+         const BATCH_SIZE: usize = 128;
+@@ -1671,6 +2595,21 @@ impl TableAction {
+         state.stage_insert(self.table, &scratch);
+     }
+ 
++    /// Insert a row into this table and subsume it.
++    pub fn insert_subsumed(&self, state: &mut ExecutionState, row: impl Iterator<Item = Value>) {
++        let ts = Value::from_usize(state.read_counter(self.timestamp));
++        let mut scratch = row.collect::<SmallVec<[_; 8]>>();
++        self.table_math.write_table_row(
++            &mut scratch,
++            RowVals {
++                timestamp: ts,
++                subsume: Some(SUBSUMED),
++                ret_val: None,
++            },
++        );
++        state.stage_insert(self.table, &scratch);
++    }
++
+     /// Delete a row from this table.
+     pub fn remove(&self, state: &mut ExecutionState, key: &[Value]) {
+         state.stage_remove(self.table, key);
+diff --git a/numeric-id/src/lib.rs b/numeric-id/src/lib.rs
+index dc33290d..b5e6e305 100644
+--- a/numeric-id/src/lib.rs
++++ b/numeric-id/src/lib.rs
+@@ -372,6 +372,16 @@ impl<K: NumericId, V> DenseIdMapWithReuse<K, V> {
+         }
+         res
+     }
++
++    /// Get the value for the given key, if it is present.
++    pub fn get(&self, id: K) -> Option<&V> {
++        self.data.get(id)
++    }
++
++    /// Iterate over the keys and values in the table.
++    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> {
++        self.data.iter_mut()
++    }
+ }
+ 
+ impl<K: NumericId, V> std::ops::Index<K> for DenseIdMapWithReuse<K, V> {
+diff --git a/src/ast/mod.rs b/src/ast/mod.rs
+index 9353bc95..f1d93252 100644
+--- a/src/ast/mod.rs
++++ b/src/ast/mod.rs
+@@ -384,6 +384,7 @@ pub enum GenericSchedule<Head, Leaf> {
+     Repeat(Span, usize, Box<GenericSchedule<Head, Leaf>>),
+     Run(Span, GenericRunConfig<Head, Leaf>),
+     Sequence(Span, Vec<GenericSchedule<Head, Leaf>>),
++    Fork(Span, GenericForkConfig<Head, Leaf>),
+ }
+ 
+ impl<Head, Leaf> GenericSchedule<Head, Leaf>
+@@ -417,6 +418,17 @@ where
+                     .map(|schedule| schedule.visit_queries(f))
+                     .collect(),
+             ),
++            GenericSchedule::Fork(span, config) => GenericSchedule::Fork(
++                span,
++                GenericForkConfig {
++                    branches: config
++                        .branches
++                        .into_iter()
++                        .map(|branch| branch.visit_queries(f))
++                        .collect(),
++                    keep_if: config.keep_if.map(f),
++                },
++            ),
+         }
+     }
+ 
+@@ -447,6 +459,17 @@ where
+                     _ => GenericSchedule::Sequence(span, flattened),
+                 }
+             }
++            GenericSchedule::Fork(span, config) => GenericSchedule::Fork(
++                span,
++                GenericForkConfig {
++                    branches: config
++                        .branches
++                        .into_iter()
++                        .map(Self::flatten_sequences)
++                        .collect(),
++                    keep_if: config.keep_if,
++                },
++            ),
+         }
+     }
+ 
+@@ -466,6 +489,9 @@ where
+                 span,
+                 scheds.into_iter().map(|s| s.visit_exprs(f)).collect(),
+             ),
++            GenericSchedule::Fork(span, config) => {
++                GenericSchedule::Fork(span, config.visit_exprs(f))
++            }
+         }
+     }
+ 
+@@ -496,6 +522,9 @@ where
+                     .map(|sched| sched.map_symbols(head, leaf))
+                     .collect(),
+             ),
++            GenericSchedule::Fork(span, config) => {
++                GenericSchedule::Fork(span, config.map_symbols(head, leaf))
++            }
+         }
+     }
+ 
+@@ -522,6 +551,9 @@ where
+                     .map(|sched| sched.map_string_symbols(fun))
+                     .collect(),
+             ),
++            GenericSchedule::Fork(span, config) => {
++                GenericSchedule::Fork(span, config.map_string_symbols(fun))
++            }
+         };
+ 
+         mapped.flatten_sequences()
+@@ -544,6 +576,7 @@ impl<Head: Display, Leaf: Display> Display for GenericSchedule<Head, Leaf> {
+             GenericSchedule::Sequence(_ann, scheds) => {
+                 write!(f, "(seq {})", ListDisplay(scheds, " "))
+             }
++            GenericSchedule::Fork(_ann, config) => write!(f, "{config}"),
+         }
+     }
+ }
+@@ -1316,6 +1349,92 @@ where
+     }
+ }
+ 
++pub type ForkConfig = GenericForkConfig<String, String>;
++pub(crate) type ResolvedForkConfig = GenericForkConfig<ResolvedCall, ResolvedVar>;
++
++/// Runs each branch on its own copy of the e-graph, then applies what each changed in written
++/// order. A branch where the `keep_if` facts do not hold when it finishes is dropped.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct GenericForkConfig<Head, Leaf> {
++    pub branches: Vec<GenericSchedule<Head, Leaf>>,
++    pub keep_if: Option<Vec<GenericFact<Head, Leaf>>>,
++}
++
++impl<Head, Leaf> GenericForkConfig<Head, Leaf>
++where
++    Head: Clone + Display,
++    Leaf: Clone + PartialEq + Eq + Display + Hash,
++{
++    pub fn visit_exprs(
++        self,
++        f: &mut impl FnMut(GenericExpr<Head, Leaf>) -> GenericExpr<Head, Leaf>,
++    ) -> Self {
++        Self {
++            branches: self
++                .branches
++                .into_iter()
++                .map(|branch| branch.visit_exprs(f))
++                .collect(),
++            keep_if: self
++                .keep_if
++                .map(|facts| facts.into_iter().map(|fact| fact.visit_exprs(f)).collect()),
++        }
++    }
++
++    /// Remaps every head and leaf symbol in the fork configuration.
++    pub fn map_symbols<Head2, Leaf2>(
++        self,
++        head: &mut impl FnMut(Head) -> Head2,
++        leaf: &mut impl FnMut(Leaf) -> Leaf2,
++    ) -> GenericForkConfig<Head2, Leaf2>
++    where
++        Head2: Clone + Display,
++        Leaf2: Clone + PartialEq + Eq + Display + Hash,
++    {
++        GenericForkConfig {
++            branches: self
++                .branches
++                .into_iter()
++                .map(|branch| branch.map_symbols(head, leaf))
++                .collect(),
++            keep_if: self.keep_if.map(|facts| {
++                facts
++                    .into_iter()
++                    .map(|fact| fact.map_symbols(head, leaf))
++                    .collect()
++            }),
++        }
++    }
++
++    /// Applies `fun` to string-valued symbols within the fork configuration.
++    pub fn map_string_symbols(
++        self,
++        fun: &mut impl FnMut(String) -> String,
++    ) -> GenericForkConfig<Head, Leaf> {
++        GenericForkConfig {
++            branches: self
++                .branches
++                .into_iter()
++                .map(|branch| branch.map_string_symbols(fun))
++                .collect(),
++            keep_if: self.keep_if,
++        }
++    }
++}
++
++impl<Head: Display, Leaf: Display> Display for GenericForkConfig<Head, Leaf> {
++    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
++        write!(f, "(fork")?;
++        if !self.branches.is_empty() {
++            write!(f, " {}", ListDisplay(&self.branches, " "))?;
++        }
++        if let Some(keep_if) = &self.keep_if {
++            write!(f, " :keep-if {}", ListDisplay(keep_if, " "))?;
++        }
++        write!(f, ")")
++    }
++}
++
+ pub type FunctionDecl = GenericFunctionDecl<String, String>;
+ pub(crate) type ResolvedFunctionDecl = GenericFunctionDecl<ResolvedCall, ResolvedVar>;
+ 
+diff --git a/src/ast/parse.rs b/src/ast/parse.rs
+index e5d4cf09..63e2acf4 100644
+--- a/src/ast/parse.rs
++++ b/src/ast/parse.rs
+@@ -878,6 +878,20 @@ impl Parser {
+                 )),
+             ),
+             "seq" => Schedule::Sequence(span, map_fallible(tail, self, Self::parse_schedule)?),
++            "fork" => {
++                let n_branches = tail
++                    .iter()
++                    .position(|sexp| matches!(sexp, Sexp::Atom(atom, _) if atom.starts_with(':')))
++                    .unwrap_or(tail.len());
++                let (branches, options) = tail.split_at(n_branches);
++                let branches = map_fallible(branches, self, Self::parse_schedule)?;
++                let keep_if = match self.parse_options(options)?.as_slice() {
++                    [] => None,
++                    [(":keep-if", facts)] => Some(map_fallible(facts, self, Self::parse_fact)?),
++                    _ => return error!(span, "could not parse fork options"),
++                };
++                Schedule::Fork(span, ForkConfig { branches, keep_if })
++            }
+             "repeat" => match tail {
+                 [limit, tail @ ..] => Schedule::Repeat(
+                     span.clone(),
+@@ -910,7 +924,7 @@ impl Parser {
+ 
+                 Schedule::Run(span, RunConfig { ruleset, until })
+             }
+-            _ => return error!(span, "expected either saturate, seq, repeat, or run"),
++            _ => return error!(span, "expected either saturate, seq, fork, repeat, or run"),
+         })
+     }
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 6ba9d974..f5a75895 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1066,7 +1066,91 @@ impl EGraph {
+                 }
+                 Ok(report)
+             }
++            ResolvedSchedule::Fork(span, config) => {
++                let pushed = self.pushed_egraph.take();
++                let result = self.run_fork(span, config);
++                self.pushed_egraph = pushed;
++                result
++            }
++        }
++    }
++
++    fn run_fork(&mut self, span: &Span, config: &ResolvedForkConfig) -> Result<RunReport, Error> {
++        let mut report = RunReport::default();
++        let mut finished: Vec<(egglog_bridge::EGraph, bool)> =
++            Vec::with_capacity(config.branches.len());
++        for branch in &config.branches {
++            let mut copy = self.clone();
++            if let Some((previous, _)) = finished.last() {
++                let last_kept = finished
++                    .iter()
++                    .rev()
++                    .find(|(_, kept)| *kept)
++                    .map(|(branch, _)| branch);
++                copy.backend
++                    .continue_after_branch(&self.backend, previous, last_kept);
++            }
++            copy.backend.start_branch();
++            let result = copy.run_schedule(branch);
++            copy.backend.finish_branch();
++            let branch_report = result?;
++            let kept = match &config.keep_if {
++                None => true,
++                Some(facts) => match copy.check_facts(span, facts) {
++                    Ok(()) => true,
++                    Err(Error::CheckError(..)) => false,
++                    Err(error) => return Err(error),
++                },
++            };
++            if kept {
++                report.union(branch_report);
++            }
++            finished.push((copy.backend, kept));
++        }
++        let encoded = self.encoded_tables();
++        let kept: Vec<_> = finished
++            .iter()
++            .filter(|(_, kept)| *kept)
++            .map(|(branch, _)| branch)
++            .collect();
++        let rebuild = self.encoding_rebuild()?;
++        let mut merged = self.clone();
++        merged.backend.start_applying(&self.backend, &kept);
++        let mut applied = egglog_bridge::AppliedBranches::default();
++        for branch in kept {
++            let applying = merged
++                .backend
++                .apply_branch_terms(&self.backend, branch, &encoded, &mut applied)
++                .map_err(|e| Error::BackendError(e.to_string()))?;
++            if let Some(rebuild) = &rebuild {
++                merged.run_schedule(rebuild)?;
++            }
++            merged
++                .backend
++                .apply_branch_rows(&applying, &mut applied)
++                .map_err(|e| Error::BackendError(e.to_string()))?;
++            if let Some(rebuild) = &rebuild {
++                merged.run_schedule(rebuild)?;
++            }
++        }
++        merged
++            .backend
++            .finish_applying(&mut self.backend, &applied, &encoded)
++            .map_err(|e| Error::BackendError(e.to_string()))?;
++        self.backend = merged.backend;
++        Ok(report)
++    }
++
++    fn encoding_rebuild(&mut self) -> Result<Option<ResolvedSchedule>, Error> {
++        let rebuilding = &self.proof_state.proof_names.rebuilding_ruleset_name;
++        if !self.rulesets.contains_key(rebuilding) {
++            return Ok(None);
+         }
++        let schedule = ProofInstrumentor { egraph: self }.rebuild();
++        let schedule = self
++            .type_info
++            .typecheck_schedule(&mut self.parser.symbol_gen, &schedule)?;
++        Ok(Some(schedule))
+     }
+ 
+     fn run_rules(&mut self, span: &Span, config: &ResolvedRunConfig) -> Result<RunReport, Error> {
+@@ -1089,8 +1173,11 @@ impl EGraph {
+             return Ok(report);
+         }
+ 
+-        let subreport = self.step_rules(ruleset)?;
+-        report.union(subreport);
++        let maintenance = self.proof_state.proof_names.is_maintenance_ruleset(ruleset);
++        let previous = self.backend.set_maintenance_writes(maintenance);
++        let subreport = self.step_rules(ruleset);
++        self.backend.set_maintenance_writes(previous);
++        report.union(subreport?);
+ 
+         if log_enabled!(Level::Debug) {
+             log::debug!(
+@@ -1715,6 +1802,12 @@ impl EGraph {
+             }
+             ResolvedNCommand::AddRuleset(_span, name) => {
+                 self.add_ruleset(name.clone());
++                if self.proof_state.original_typechecking.is_none() {
++                    let rulesets = &self.rulesets;
++                    self.proof_state
++                        .proof_names
++                        .adopt_printed_rulesets(&name, |ruleset| rulesets.contains_key(ruleset));
++                }
+                 log::info!("Declared ruleset {name}.");
+             }
+             ResolvedNCommand::UnstableCombinedRuleset(_span, name, others) => {
+diff --git a/src/proofs/proof_encoding.rs b/src/proofs/proof_encoding.rs
+index fab90bcb..af6a155f 100644
+--- a/src/proofs/proof_encoding.rs
++++ b/src/proofs/proof_encoding.rs
+@@ -22,6 +22,8 @@ pub(crate) struct EncodingState {
+     /// discard stale proof-view candidates whenever the current value already
+     /// has a proof witness.
+     pub merge_current: HashMap<String, (String, usize)>,
++    /// The constructors whose rows record which view value a merge replaced.
++    pub merge_cleanups: Vec<String>,
+     pub term_header_added: bool,
+     // TODO this is very ugly- we should separate out a typechecking struct
+     // since we didn't need an entire e-graph
+@@ -45,6 +47,7 @@ impl EncodingState {
+             container_rebuild_name: HashMap::default(),
+             container_rebuild_proof_name: HashMap::default(),
+             merge_current: HashMap::default(),
++            merge_cleanups: Vec::new(),
+             term_header_added: false,
+             original_typechecking: None,
+             proofs_enabled: false,
+@@ -356,6 +359,10 @@ impl<'a> ProofInstrumentor<'a> {
+         };
+         let term_and_proof = self.update_view(name, &updated, &proof_var);
+         let cleanup_constructor = self.egraph.parser.symbol_gen.fresh("mergecleanup");
++        self.egraph
++            .proof_state
++            .merge_cleanups
++            .push(cleanup_constructor.clone());
+         let fresh_sort = self.egraph.parser.symbol_gen.fresh("mergecleanupsort");
+         let output_sort = fdecl.schema.output.clone();
+ 
+@@ -1453,7 +1460,7 @@ impl<'a> ProofInstrumentor<'a> {
+     }
+ 
+     /// Any schedule should be sound as long as we saturate.
+-    fn rebuild(&mut self) -> Schedule {
++    pub(crate) fn rebuild(&mut self) -> Schedule {
+         let path_compress_ruleset = self.proof_names().path_compress_ruleset_name.clone();
+         let single_parent = self.proof_names().single_parent_ruleset_name.clone();
+         let uf_function_index = self.proof_names().uf_function_index_ruleset_name.clone();
+@@ -1512,6 +1519,19 @@ impl<'a> ProofInstrumentor<'a> {
+                 *n,
+                 Box::new(self.instrument_schedule(schedule)),
+             ),
++            ResolvedSchedule::Fork(span, config) => {
++                let branches = config
++                    .branches
++                    .iter()
++                    .map(|branch| self.instrument_schedule(branch))
++                    .collect();
++                let keep_if = config.keep_if.as_ref().map(|facts| {
++                    let (instrumented, _lookups, _proof) = self.instrument_facts(facts);
++                    self.parse_facts(&instrumented)
++                });
++                let fork = Schedule::Fork(span.clone(), ForkConfig { branches, keep_if });
++                Schedule::Sequence(span.clone(), vec![fork, self.rebuild()])
++            }
+         }
+     }
+ 
+diff --git a/src/proofs/proof_encoding_helpers.rs b/src/proofs/proof_encoding_helpers.rs
+index a38b3c65..e518389e 100644
+--- a/src/proofs/proof_encoding_helpers.rs
++++ b/src/proofs/proof_encoding_helpers.rs
+@@ -11,7 +11,7 @@ use crate::{
+     },
+     core::ResolvedCall,
+     proofs::proof_encoding::ProofInstrumentor,
+-    util::{FreshGen, HashMap, SymbolGen},
++    util::{FreshGen, HashMap, INTERNAL_SYMBOL_PREFIX, SymbolGen},
+ };
+ 
+ /// Holds all the names used in proof encoding.
+@@ -42,6 +42,10 @@ pub(crate) struct EncodingNames {
+     pub(crate) rebuilding_ruleset_name: String,
+     pub(crate) rebuilding_cleanup_ruleset_name: String,
+     pub(crate) delete_subsume_ruleset_name: String,
++    /// The prefix a printed encoded program declares the encoding's rulesets under, once it does:
++    /// the run of underscores `--mode desugar` prints for the reserved prefix, or the reserved
++    /// prefix itself when the program was printed without sanitizing.
++    pub(crate) printed_prefix: Option<String>,
+     // Per-function fresh names
+     pub(crate) view_name: HashMap<String, String>,
+     pub(crate) to_delete_name: HashMap<String, String>,
+@@ -60,6 +64,61 @@ pub(crate) enum Justification {
+ }
+ 
+ impl EncodingNames {
++    /// Whether a ruleset only maintains the encoding's tables, for writes the program did not ask for.
++    pub(crate) fn is_maintenance_ruleset(&self, ruleset: &str) -> bool {
++        [
++            &self.single_parent_ruleset_name,
++            &self.uf_function_index_ruleset_name,
++            &self.path_compress_ruleset_name,
++            &self.rebuilding_ruleset_name,
++            &self.rebuilding_cleanup_ruleset_name,
++        ]
++        .iter()
++        .any(|name| name.as_str() == ruleset)
++    }
++
++    /// Takes over the rulesets of a printed encoded program once `declared` completes all of them
++    /// under one run of underscores, or under the reserved prefix itself.
++    pub(crate) fn adopt_printed_rulesets(
++        &mut self,
++        declared: &str,
++        is_declared: impl Fn(&str) -> bool,
++    ) {
++        let rulesets = [
++            &mut self.single_parent_ruleset_name,
++            &mut self.uf_function_index_ruleset_name,
++            &mut self.path_compress_ruleset_name,
++            &mut self.rebuilding_ruleset_name,
++            &mut self.rebuilding_cleanup_ruleset_name,
++            &mut self.delete_subsume_ruleset_name,
++        ];
++        let Some(hints) = rulesets
++            .iter()
++            .map(|name| name.strip_prefix(INTERNAL_SYMBOL_PREFIX).map(str::to_owned))
++            .collect::<Option<Vec<_>>>()
++        else {
++            return;
++        };
++        let Some(prefix) = hints.iter().find_map(|hint| {
++            declared.strip_suffix(hint.as_str()).filter(|prefix| {
++                *prefix == INTERNAL_SYMBOL_PREFIX
++                    || (!prefix.is_empty() && prefix.bytes().all(|byte| byte == b'_'))
++            })
++        }) else {
++            return;
++        };
++        if !hints
++            .iter()
++            .all(|hint| is_declared(&format!("{prefix}{hint}")))
++        {
++            return;
++        }
++        for (name, hint) in rulesets.into_iter().zip(&hints) {
++            *name = format!("{prefix}{hint}");
++        }
++        self.printed_prefix = Some(prefix.to_owned());
++    }
++
+     pub(crate) fn new(symbol_gen: &mut SymbolGen) -> Self {
+         Self {
+             proof_list_sort: symbol_gen.fresh("ProofList"),
+@@ -83,6 +142,7 @@ impl EncodingNames {
+             rebuilding_ruleset_name: symbol_gen.fresh("rebuilding"),
+             rebuilding_cleanup_ruleset_name: symbol_gen.fresh("rebuilding_cleanup"),
+             delete_subsume_ruleset_name: symbol_gen.fresh("delete_subsume_ruleset"),
++            printed_prefix: None,
+             view_name: HashMap::default(),
+             to_delete_name: HashMap::default(),
+             subsumed_name: HashMap::default(),
+@@ -91,6 +151,75 @@ impl EncodingNames {
+     }
+ }
+ 
++impl EGraph {
++    /// The encoding's tables in this e-graph, for applying the branches of a fork.
++    pub(crate) fn encoded_tables(&self) -> egglog_bridge::EncodedTables {
++        let backend_id =
++            |name: &String| self.functions.get(name).map(|function| function.backend_id);
++        egglog_bridge::EncodedTables {
++            views: self
++                .functions
++                .values()
++                .filter(|function| function.term_constructor().is_some())
++                .map(|function| function.backend_id)
++                .collect(),
++            union_finds: self
++                .proof_state
++                .uf_parent
++                .values()
++                .filter_map(backend_id)
++                .collect(),
++            union_find_indexes: self
++                .proof_state
++                .uf_function
++                .values()
++                .filter_map(backend_id)
++                .collect(),
++            current_values: self
++                .functions
++                .values()
++                .filter_map(|view| {
++                    let term = view.term_constructor()?;
++                    let current = match self.proof_state.merge_current.get(term) {
++                        Some((current, _)) => current.clone(),
++                        None => {
++                            let prefix = self.proof_state.proof_names.printed_prefix.as_deref()?;
++                            format!("{prefix}{term}Current")
++                        }
++                    };
++                    Some((view.backend_id, backend_id(&current)?))
++                })
++                .collect(),
++            merge_cleanups: self
++                .functions
++                .iter()
++                .filter(|(name, _)| {
++                    self.proof_state.merge_cleanups.contains(name)
++                        || self
++                            .proof_state
++                            .proof_names
++                            .printed_prefix
++                            .as_deref()
++                            .is_some_and(|prefix| {
++                                name.strip_prefix(prefix)
++                                    .and_then(|rest| rest.strip_prefix("mergecleanup"))
++                                    .is_some_and(|suffix| {
++                                        suffix.is_empty()
++                                            || suffix.strip_prefix('_').is_some_and(|count| {
++                                                !count.is_empty()
++                                                    && count
++                                                        .bytes()
++                                                        .all(|byte| byte.is_ascii_digit())
++                                            })
++                                    })
++                            })
++                })
++                .map(|(_, function)| function.backend_id)
++                .collect(),
++        }
++    }
++}
++
+ impl ProofInstrumentor<'_> {
+     pub(crate) fn uf_name(&mut self, sort: &str) -> String {
+         if let Some(name) = self.egraph.proof_state.uf_parent.get(sort) {
+diff --git a/src/typechecking.rs b/src/typechecking.rs
+index a0c89f4f..c5708d13 100644
+--- a/src/typechecking.rs
++++ b/src/typechecking.rs
+@@ -832,7 +832,7 @@ impl TypeInfo {
+         })
+     }
+ 
+-    fn typecheck_schedule(
++    pub(crate) fn typecheck_schedule(
+         &self,
+         symbol_gen: &mut SymbolGen,
+         schedule: &Schedule,
+@@ -850,6 +850,17 @@ impl TypeInfo {
+                     .collect::<Result<Vec<_>, _>>()?;
+                 ResolvedSchedule::Sequence(span.clone(), schedules)
+             }
++            Schedule::Fork(span, ForkConfig { branches, keep_if }) => {
++                let branches = branches
++                    .iter()
++                    .map(|branch| self.typecheck_schedule(symbol_gen, branch))
++                    .collect::<Result<Vec<_>, _>>()?;
++                let keep_if = keep_if
++                    .as_ref()
++                    .map(|facts| self.typecheck_facts(symbol_gen, facts))
++                    .transpose()?;
++                ResolvedSchedule::Fork(span.clone(), ResolvedForkConfig { branches, keep_if })
++            }
+             Schedule::Saturate(span, schedule) => ResolvedSchedule::Saturate(
+                 span.clone(),
+                 Box::new(self.typecheck_schedule(symbol_gen, schedule)?),

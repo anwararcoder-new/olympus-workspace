@@ -1,0 +1,1366 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..b33e7938
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,209 @@
++#!/usr/bin/env bash
++# Runs the Go tests of this repository and writes a JUnit report.
++#
++#   test.sh --output_path <report.xml> base   the existing tests
++#   test.sh --output_path <report.xml> new    the tests of replacing functions while a debug session is paused
++set -uo pipefail
++
++MODE=""
++REPORT=""
++
++fail_usage() {
++    echo "usage: test.sh --output_path <report.xml> <base|new>" >&2
++    exit 2
++}
++
++while [[ $# -gt 0 ]]; do
++    case "$1" in
++        --output_path)
++            [[ $# -ge 2 && -z "$REPORT" ]] || fail_usage
++            REPORT="$2"
++            shift 2
++            ;;
++        --output_path=*)
++            [[ -z "$REPORT" ]] || fail_usage
++            REPORT="${1#*=}"
++            shift
++            ;;
++        base | new)
++            [[ -z "$MODE" ]] || fail_usage
++            MODE="$1"
++            shift
++            ;;
++        *)
++            fail_usage
++            ;;
++    esac
++done
++[[ -n "$MODE" && -n "$REPORT" ]] || fail_usage
++
++REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$REPO" || exit 1
++
++mkdir -p "$(dirname "$REPORT")"
++REPORT="$(cd "$(dirname "$REPORT")" && pwd)/$(basename "$REPORT")"
++rm -f "$REPORT"
++
++# The runner may start with a minimal PATH, so look for the toolchain where the image puts it.
++for dir in /usr/local/go/bin /usr/local/bin; do
++    [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]] && PATH="$PATH:$dir"
++done
++export PATH
++export GOFLAGS="${GOFLAGS:--mod=readonly}"
++
++EVENTS="$(mktemp)"
++LOG="$(mktemp)"
++trap 'rm -f "$EVENTS" "$LOG"' EXIT
++
++xml_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' |
++        sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++json_escape() {
++    printf '%s' "$1" | tr -d '\000-\010\013-\037' |
++        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | awk '{ printf "%s\\n", $0 }'
++}
++
++# fail_listing records in the event stream a failed test case named after a
++# package listing command, carrying that command's error output, so that a
++# package that cannot be listed fails the run instead of being left out.
++fail_listing() {
++    local name="$1" details="$2"
++    {
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"%s"}\n' "$name" "$(json_escape "$(printf '%s\n' "$details" | sed 's/^/    /')")"
++        printf '{"Action":"output","Package":"test.sh","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$name" "$name"
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\n"}\n'
++        printf '{"Action":"output","Package":"test.sh","Output":"FAIL\\ttest.sh\\t0.000s\\n"}\n'
++    } >> "$EVENTS"
++    STATUS=1
++}
++
++# fail_unbuilt records in the event stream, for every package whose tests did
++# not build, each test of the package as failed with the build output, so that
++# the report names them with the reason instead of leaving them out. The build
++# output is under the build that failed, which may be one the package imports.
++fail_unbuilt() {
++    local module unbuilt pkg failed names details name events
++    module="$(go list -m 2> /dev/null)"
++    unbuilt="$(sed -n 's/.*"Action":"fail","Package":"\([^"]*\)".*"FailedBuild":"\([^"]*\)".*/\1\t\2/p' "$EVENTS" | sort -u)"
++    [[ -n "$module" && -n "$unbuilt" ]] || return 0
++    events="$(
++        while IFS=$'\t' read -r pkg failed; do
++            [[ "$pkg" == "$module" || "$pkg" == "$module"/* ]] || continue
++            names="$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)([A-Za-z0-9_]* \*testing\.T).*/\1/p' ".${pkg#"$module"}"/*_test.go 2> /dev/null | sort -u)"
++            [[ -n "$names" ]] || continue
++            details="$(grep -F "{\"ImportPath\":\"$failed\",\"Action\":\"build-output\"" "$EVENTS" |
++                sed -n 's/.*"Output":"\(.*\)"}$/    \1/p' | tr -d '\n')"
++            [[ -n "$details" ]] || details='    the tests of the package did not build\n'
++            while IFS= read -r name; do
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$pkg" "$name" "$name"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"%s"}\n' "$pkg" "$name" "$details"
++                printf '{"Action":"output","Package":"%s","Test":"%s","Output":"--- FAIL: %s (0.00s)\\n"}\n' "$pkg" "$name" "$name"
++            done <<< "$names"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\n"}\n' "$pkg"
++            printf '{"Action":"output","Package":"%s","Output":"FAIL\\t%s\\t0.000s\\n"}\n' "$pkg" "$pkg"
++        done <<< "$unbuilt"
++    )"
++    [[ -z "$events" ]] || printf '%s\n' "$events" >> "$EVENTS"
++}
++
++# write_failures writes a report in which each name given on stdin is a failed
++# test case carrying the same message. It is used when there is nothing the
++# converter could turn into a report.
++write_failures() {
++    local classname="$1" message="$2" details="$3"
++    local names count=0
++    names="$(cat)"
++    [[ -n "$names" ]] && count="$(printf '%s\n' "$names" | grep -c .)"
++    {
++        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++        printf '<testsuites tests="%s" failures="%s">\n' "$count" "$count"
++        printf '  <testsuite name="%s" tests="%s" failures="%s" errors="0" skipped="0">\n' \
++            "$(xml_escape "$classname")" "$count" "$count"
++        while IFS= read -r name; do
++            [[ -z "$name" ]] && continue
++            printf '    <testcase classname="%s" name="%s" time="0">\n' \
++                "$(xml_escape "$classname")" "$(xml_escape "$name")"
++            printf '      <failure message="%s">%s</failure>\n' \
++                "$(xml_escape "$message")" "$(xml_escape "$details")"
++            printf '    </testcase>\n'
++        done <<< "$names"
++        printf '  </testsuite>\n</testsuites>\n'
++    } > "$REPORT"
++}
++
++if ! command -v go > /dev/null 2>&1 || ! command -v go-junit-report > /dev/null 2>&1; then
++    echo "test.sh" | write_failures "test.sh" "go or go-junit-report is not installed" "PATH=$PATH"
++    exit 1
++fi
++
++NEW_PACKAGE="./test/integration/replacefunction"
++NEW_FILE="test/integration/replacefunction/replace_function_bb78ce_test.go"
++
++STATUS=0
++if [[ "$MODE" == "new" ]]; then
++    go test -count=1 -timeout 40m -json "$NEW_PACKAGE" > "$EVENTS" 2> "$LOG" || STATUS=$?
++else
++    LISTED="$(mktemp)"
++    LISTERR="$(mktemp)"
++    trap 'rm -f "$EVENTS" "$LOG" "$LISTED" "$LISTERR"' EXIT
++
++    if ! go list ./... > "$LISTED" 2> "$LISTERR"; then
++        fail_listing "GoListPackages" "$(cat "$LISTERR")"
++    fi
++    cat "$LISTERR" >> "$LOG"
++
++    # The existing tests of every package except:
++    # - scripts, whose tests run git and the shell script that publishes the
++    #   API documentation;
++    # - the new package;
++    # - the four packages run below with a -skip.
++    PACKAGES="$(grep -v \
++        -e '/scripts$' -e '/test/integration/replacefunction$' \
++        -e '/test/spec$' -e '/test/integration/vm$' -e '/test/integration/optimization$' \
++        -e '/pkg/vm/internal/data$' "$LISTED")"
++    {
++        # TestSequenceRunnerFailsUnexpectedPanics runs a nested suite whose test is
++        # meant to fail, and its output reads like results of tests of its own.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestSequenceRunnerFailsUnexpectedPanics$' ./test/spec || STATUS=$?
++        # A few cases are named after whole queries of about 1000 characters;
++        # go test -json splits their result lines, so no result can be read for them.
++        go test -count=1 -timeout 20m -json -skip 'TestForWhileNested/VM/.*/.{900}' ./test/integration/vm || STATUS=$?
++        go test -count=1 -timeout 20m -json \
++            -skip 'TestRegisterCoalescing/optimization/.{900}' ./test/integration/optimization || STATUS=$?
++        # TestStreamGroupIteratorUsesOneFixedDeadline bounds two waits to 40 and
++        # 70 milliseconds of wall-clock time, which a busy machine can exceed.
++        go test -count=1 -timeout 20m -json \
++            -skip '^TestStreamGroupIteratorUsesOneFixedDeadline$' ./pkg/vm/internal/data || STATUS=$?
++        # shellcheck disable=SC2086
++        go test -count=1 -timeout 20m -json $PACKAGES || STATUS=$?
++    } >> "$EVENTS" 2>> "$LOG"
++    fail_unbuilt
++fi
++cat "$LOG" >&2
++
++if [[ -s "$EVENTS" ]]; then
++    go-junit-report -parser gojson -in "$EVENTS" -out "$REPORT" 2>> "$LOG" || rm -f "$REPORT"
++fi
++
++# When the new package does not build, the run names no test at all. Every test
++# of the file then counts as failed, under the name a normal run gives it, so
++# that none of them silently disappears from the report.
++if [[ "$MODE" == "new" ]] && ! grep -q '<testcase[^>]*name="Test' "$REPORT" 2> /dev/null; then
++    details="$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T) {$/\1/p' "$NEW_FILE" 2> /dev/null |
++        write_failures "github.com/MontFerret/ferret/v2/test/integration/replacefunction" "the tests did not run" "$details"
++    [[ -s "$REPORT" ]] && grep -q '<testcase' "$REPORT" ||
++        echo "test.sh" | write_failures "test.sh" "the tests did not run" "$details"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++
++if ! grep -q '<testcase' "$REPORT" 2> /dev/null; then
++    echo "test.sh" | write_failures "test.sh" "go test produced no report (exit $STATUS)" \
++        "$(cat "$LOG" "$EVENTS" 2> /dev/null | tail -c 6000)"
++    [[ "$STATUS" -ne 0 ]] || STATUS=1
++fi
++exit "$STATUS"
+diff --git a/test/integration/replacefunction/replace_function_bb78ce_test.go b/test/integration/replacefunction/replace_function_bb78ce_test.go
+new file mode 100644
+index 00000000..d2e4d353
+--- /dev/null
++++ b/test/integration/replacefunction/replace_function_bb78ce_test.go
+@@ -0,0 +1,1145 @@
++package replacefunction_test
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"runtime/debug"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/MontFerret/ferret/v2"
++	"github.com/MontFerret/ferret/v2/pkg/debugger"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++)
++
++type scenario struct {
++	// params are the session parameters, such as {"input": 5} for @input.
++	params map[string]any
++	// src holds the declarations that repl steps pass, by key.
++	src   map[string]string
++	name  string
++	query string
++	// load is "json" or "msgpack": the debug plan is marshalled in that format
++	// and loaded again before the session is created.
++	load string
++	// twin is the query with the new code written in place. run also runs it
++	// in a plain session, and its result and host log must match the completed
++	// and host wants of steps.
++	twin string
++	// inPlace is the query with the new code written where the old declaration
++	// stands, for an in-place step that compiles it without a debugger.
++	inPlace string
++	// steps: "cmd" or "cmd => want". Commands:
++	//   start in over out cont bp:N clear
++	//   repl:NAME:KEY  ReplaceFunction(NAME, src[KEY]); want "ok" or "error"
++	//   repl-canceled:NAME:KEY  ReplaceFunction(NAME, src[KEY]) with a context
++	//                that is already cancelled; want "canceled" (an error that
++	//                is context.Canceled), "error" or "ok"
++	//   other        run a new debug session of the same plan to its end
++	//   rerun        run a plain session of the same plan to its end
++	//   in-place     compile inPlace without a debugger; want "ok" or "error"
++	//   in-place-run run inPlace in a plain session; want "completed <json>" or "error"
++	//   eval:F:EXPR  EvaluateFrame; want "Type Display" or "error"
++	//   frames       want "name@line,name@line" (frame 0 first)
++	//   sources      want "stop=W name=W ..." for the last stop and each frame
++	//                (frame 0 first): W is query when the location's source is
++	//                the query (q.fql, or no name) and other when it is not
++	//   locals       want "[name=Display ...]" (sorted)
++	//   running-repl:NAME:KEY  Continue until the query waits in GATE, then call
++	//                ReplaceFunction and let GATE go when it returns; want "ok" or
++	//                "error"
++	//   start-repl:NAME:KEY  Start until the before-run hook waits (scenario
++	//                hook), then call ReplaceFunction and let the hook go when it
++	//                returns; want "ok" or "error"
++	//   event        want the stop the last command ended at
++	//   errmsg       want the message of the error of the last stop, or "none"
++	//   errtext:TEXT want "yes" when ferret.FormatError of the error of the last
++	//                stop contains TEXT, "no" when it does not, "none" without one
++	//   host         want the host call log
++	//   b-start b-cont  Start and Continue a second debug session of the same
++	//                plan, opened by b-start; want a stop as for start and cont
++	// A stop's want is "<reason> <line> d<depth>"; completion is "completed <json>".
++	// A want must equal the result, except that a * in a want matches any one
++	// word, such as a line number. The want "either" of a running-repl or
++	// start-repl step accepts "ok" and "error"; a later want "ok? A : B" is
++	// then A when that call returned ok and B when it failed.
++	steps []string
++	// hook makes the first run of the engine wait in a before-run hook until
++	// a start-repl step lets it go.
++	hook bool
++}
++
++type host struct {
++	entered     chan struct{}
++	release     chan struct{}
++	hookEntered chan struct{}
++	hookRelease chan struct{}
++	log         []string
++	mu          sync.Mutex
++	hookOnce    sync.Once
++	once        sync.Once
++}
++
++func (h *host) note(s string) {
++	h.mu.Lock()
++	h.log = append(h.log, s)
++	h.mu.Unlock()
++}
++
++type page struct {
++	h      *host
++	id     int64
++	closed bool
++}
++
++func (p *page) String() string      { return fmt.Sprintf("page%d", p.id) }
++func (p *page) Hash() uint64        { return uint64(p.id) }
++func (p *page) Copy() runtime.Value { return p }
++func (p *page) ResourceID() uint64  { return uint64(p.id) }
++
++func (p *page) Close() error {
++	if p.closed {
++		p.h.note(fmt.Sprintf("CLOSE-AGAIN%d", p.id))
++		return nil
++	}
++	p.closed = true
++	p.h.note(fmt.Sprintf("close%d", p.id))
++	return nil
++}
++
++func (p *page) MarshalJSON() ([]byte, error) {
++	if p.closed {
++		p.h.note(fmt.Sprintf("ENCODE-CLOSED%d", p.id))
++		return nil, fmt.Errorf("page %d is closed", p.id)
++	}
++	return []byte(fmt.Sprintf(`{"page":%d}`, p.id)), nil
++}
++
++func register(h *host) func(ns runtime.Namespace) {
++	return func(ns runtime.Namespace) {
++		ns.Function().A1().Add("NOTE", func(_ context.Context, v runtime.Value) (runtime.Value, error) {
++			h.note("note:" + v.String())
++			return v, nil
++		})
++		ns.Function().A0().Add("BOOM", func(context.Context) (runtime.Value, error) {
++			h.note("boom")
++			return nil, errors.New("boom failed")
++		})
++		ns.Function().A1().Add("EXTRA", func(_ context.Context, v runtime.Value) (runtime.Value, error) {
++			h.note("extra:" + v.String())
++			return v, nil
++		})
++		ns.Function().A1().Add("PAGE", func(_ context.Context, v runtime.Value) (runtime.Value, error) {
++			n, _ := strconv.ParseInt(v.String(), 10, 64)
++			h.note(fmt.Sprintf("open%d", n))
++			return &page{h: h, id: n}, nil
++		})
++		ns.Namespace("API").Function().A1().Add("HELPER", func(_ context.Context, v runtime.Value) (runtime.Value, error) {
++			h.note("helper:" + v.String())
++			return v, nil
++		})
++		ns.Function().A0().Add("GATE", func(context.Context) (runtime.Value, error) {
++			h.note("gate")
++			h.once.Do(func() { close(h.entered) })
++			<-h.release
++			return runtime.True, nil
++		})
++	}
++}
++
++type opened struct {
++	s     *debugger.Session
++	b     *debugger.Session
++	newB  func() (*debugger.Session, error)
++	other func() string
++	rerun func() string
++	build func(query string) error
++	// runQuery compiles query and runs it in a plain session with the
++	// scenario's parameters.
++	runQuery func(query string) string
++	close    func() error
++}
++
++func open(ctx context.Context, sc scenario, h *host) (*opened, error) {
++	engOpts := []ferret.Option{ferret.WithFunctionsRegistrar(register(h))}
++	if sc.hook {
++		engOpts = append(engOpts, ferret.WithBeforeRunHook(func(ctx context.Context) (context.Context, error) {
++			first := false
++			h.hookOnce.Do(func() { first = true })
++			if first {
++				close(h.hookEntered)
++				<-h.hookRelease
++			}
++			return ctx, nil
++		}))
++	}
++	eng, err := ferret.New(engOpts...)
++	if err != nil {
++		return nil, err
++	}
++	plan, err := eng.CompileDebug(ctx, ferret.NewSource("q.fql", sc.query))
++	if err != nil {
++		eng.Close()
++		return nil, fmt.Errorf("compile: %w", err)
++	}
++	if sc.load != "" {
++		format := ferret.ProgramFormatJSON
++		if sc.load == "msgpack" {
++			format = ferret.ProgramFormatMsgPack
++		}
++		data, err := plan.Marshal(ferret.WithProgramFormat(format))
++		plan.Close()
++		if err != nil {
++			eng.Close()
++			return nil, fmt.Errorf("marshal: %w", err)
++		}
++		if plan, err = eng.Load(data); err != nil {
++			eng.Close()
++			return nil, fmt.Errorf("load: %w", err)
++		}
++	}
++	opts := sessionOptions(sc)
++	s, err := plan.NewDebugSession(ctx, opts...)
++	if err != nil {
++		plan.Close()
++		eng.Close()
++		return nil, fmt.Errorf("session: %w", err)
++	}
++	return &opened{
++		s: s,
++		other: func() string {
++			o, err := plan.NewDebugSession(ctx, opts...)
++			if err != nil {
++				return "error: " + err.Error()
++			}
++			defer o.Close()
++			if _, err := o.Start(ctx); err != nil {
++				return "error: " + err.Error()
++			}
++			ev, err := o.Continue(ctx)
++			if err != nil {
++				return "error: " + err.Error()
++			}
++			return stopText(ev)
++		},
++		build: func(query string) error {
++			p, err := eng.Compile(ctx, ferret.NewSource("q.fql", query))
++			if err == nil {
++				_ = p.Close()
++			}
++
++			return err
++		},
++		runQuery: func(query string) string {
++			p, err := eng.Compile(ctx, ferret.NewSource("q.fql", query))
++			if err != nil {
++				return "error: compile: " + err.Error()
++			}
++			defer p.Close()
++			o, err := p.NewSession(ctx, opts...)
++			if err != nil {
++				return "error: session: " + err.Error()
++			}
++			defer o.Close()
++			return runPlain(ctx, o)
++		},
++		rerun: func() string {
++			o, err := plan.NewSession(ctx, opts...)
++			if err != nil {
++				return "error: " + err.Error()
++			}
++			defer o.Close()
++			return runPlain(ctx, o)
++		},
++		newB:  func() (*debugger.Session, error) { return plan.NewDebugSession(ctx, opts...) },
++		close: func() error { return errors.Join(s.Close(), plan.Close(), eng.Close()) },
++	}, nil
++}
++
++func runPlain(ctx context.Context, s *ferret.Session) string {
++	out, err := s.Run(ctx)
++	if err != nil {
++		return "error: " + err.Error()
++	}
++	defer out.Close()
++	content, err := out.Collect(ctx)
++	if err != nil {
++		return "error: " + err.Error()
++	}
++	return "completed " + canonicalJSON(content.Data)
++}
++
++// checkTwin runs the query with the new code written in place, without a
++// debugger, and compares it with the wants of the scenario.
++func checkTwin(ctx context.Context, sc scenario) (problems []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			problems = append(problems, fmt.Sprintf("panic: %v\n%s", r, debug.Stack()))
++		}
++	}()
++	h := &host{entered: make(chan struct{}), release: make(chan struct{})}
++	eng, err := ferret.New(ferret.WithFunctionsRegistrar(register(h)))
++	if err != nil {
++		return []string{err.Error()}
++	}
++	defer eng.Close()
++	plan, err := eng.Compile(ctx, ferret.NewSource("twin.fql", sc.twin))
++	if err != nil {
++		return []string{"compile: " + err.Error()}
++	}
++	defer plan.Close()
++	opts := sessionOptions(sc)
++	sess, err := plan.NewSession(ctx, opts...)
++	if err != nil {
++		return []string{"session: " + err.Error()}
++	}
++	defer sess.Close()
++	got := runPlain(ctx, sess)
++	h.mu.Lock()
++	log := strings.Join(h.log, ",")
++	h.mu.Unlock()
++	if log == "" {
++		log = "(none)"
++	}
++	for _, step := range sc.steps {
++		cmd, want, _ := strings.Cut(step, "=>")
++		cmd, want = strings.TrimSpace(cmd), strings.TrimSpace(want)
++		if strings.HasPrefix(want, "completed ") && got != want {
++			problems = append(problems, fmt.Sprintf("twin gives %q, want %q", got, want))
++		}
++		if cmd == "host" && log != want {
++			problems = append(problems, fmt.Sprintf("twin host log %q, want %q", log, want))
++		}
++	}
++	return problems
++}
++
++func stopText(ev *debugger.Event) string {
++	if ev == nil {
++		return "<nil event>"
++	}
++	switch ev.Reason {
++	case debugger.ReasonCompleted:
++		out := ""
++		if ev.Output != nil {
++			out = canonicalJSON(ev.Output.Data)
++		}
++		return "completed " + out
++	case debugger.ReasonTerminated:
++		return "terminated"
++	}
++	return fmt.Sprintf("%s %d d%d", ev.Reason, ev.Location.Line, ev.Depth)
++}
++
++// canonicalJSON re-encodes data with sorted object keys, because the output of
++// a query does not keep the order of the keys of an object.
++func canonicalJSON(data []byte) string {
++	var v any
++	if err := json.Unmarshal(data, &v); err != nil {
++		return string(data)
++	}
++	out, err := json.Marshal(v)
++	if err != nil {
++		return string(data)
++	}
++	return string(out)
++}
++
++// sessionOptions are the options of every session of sc: a fixed random seed
++// and the parameters of sc.
++func sessionOptions(sc scenario) []ferret.SessionOption {
++	opts := []ferret.SessionOption{ferret.WithSessionRandomSeed(7)}
++	for name, value := range sc.params {
++		opts = append(opts, ferret.WithSessionParam(name, value))
++	}
++	return opts
++}
++
++// sourcesText says for the stop ev and for each frame whether its location is
++// in the query ("query": the query's source name, or none) or elsewhere
++// ("other").
++func sourcesText(ctx context.Context, s *debugger.Session, ev *debugger.Event) string {
++	where := func(name string) string {
++		if name == "" || name == "q.fql" {
++			return "query"
++		}
++		return "other"
++	}
++	parts := []string{"stop=none"}
++	if ev != nil {
++		parts[0] = "stop=" + where(ev.Location.SourceName)
++	}
++	frames, err := s.Frames(ctx)
++	if err != nil {
++		return "error"
++	}
++	for _, f := range frames {
++		parts = append(parts, f.Name+"="+where(f.Location.SourceName))
++	}
++	return strings.Join(parts, " ")
++}
++
++func framesText(ctx context.Context, s *debugger.Session) string {
++	frames, err := s.Frames(ctx)
++	if err != nil {
++		return "error"
++	}
++	parts := make([]string, 0, len(frames))
++	for _, f := range frames {
++		parts = append(parts, fmt.Sprintf("%s@%d", f.Name, f.Location.Line))
++	}
++	return strings.Join(parts, ",")
++}
++
++func valueText(v debugger.Value, err error) string {
++	if err != nil {
++		return "error"
++	}
++	return v.Type + " " + v.Display
++}
++
++// replaceWhileHeld calls ReplaceFunction on this goroutine while a command is
++// held (in GATE or in the before-run hook), so the call is made while that
++// command runs. The command is let go when the call returns, or after five
++// seconds while the call has not returned.
++func replaceWhileHeld(ctx context.Context, s *debugger.Session, name, source string, let func()) error {
++	var once sync.Once
++	release := func() { once.Do(let) }
++	timer := time.AfterFunc(5*time.Second, release)
++	defer timer.Stop()
++	defer release()
++
++	return s.ReplaceFunction(ctx, name, source)
++}
++
++// errHung is returned when a ReplaceFunction call has not returned within 20
++// seconds. Its context is cancelled then, and the scenario stops without
++// waiting for the session.
++var errHung = errors.New("ReplaceFunction did not return within 20s")
++
++// replaceFunction calls Session.ReplaceFunction and returns errHung when it does
++// not return in time.
++func replaceFunction(ctx context.Context, s *debugger.Session, name, source string) error {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() {
++		done <- s.ReplaceFunction(ctx, name, source)
++	}()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(20 * time.Second):
++		return errHung
++	}
++}
++
++func run(ctx context.Context, sc scenario) (problems []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			problems = append(problems, fmt.Sprintf("panic: %v\n%s", r, debug.Stack()))
++		}
++	}()
++	h := &host{entered: make(chan struct{}), release: make(chan struct{}), hookEntered: make(chan struct{}), hookRelease: make(chan struct{})}
++	o, err := open(ctx, sc, h)
++	if err != nil {
++		return []string{err.Error()}
++	}
++	hung := false
++	defer func() {
++		if hung {
++			// A ReplaceFunction call that never returned may still hold the
++			// session, so it is closed without waiting for it.
++			go func() { _ = o.close() }()
++			return
++		}
++		if err := o.close(); err != nil {
++			problems = append(problems, "close: "+err.Error())
++		}
++	}()
++	s := o.s
++
++	var ev *debugger.Event
++	// accepted is whether the last call whose want was "either" returned ok.
++	accepted := false
++	for i, step := range sc.steps {
++		cmd, want, _ := strings.Cut(step, "=>")
++		cmd = strings.TrimSpace(cmd)
++		want = strings.TrimSpace(want)
++		if rest, ok := strings.CutPrefix(want, "ok? "); ok {
++			yes, no, _ := strings.Cut(rest, " : ")
++			want = no
++			if accepted {
++				want = yes
++			}
++		}
++		var got string
++		err = nil
++		switch {
++		case cmd == "start":
++			ev, err = s.Start(ctx)
++		case cmd == "in":
++			ev, err = s.StepIn(ctx)
++		case cmd == "over":
++			ev, err = s.StepOver(ctx)
++		case cmd == "out":
++			ev, err = s.StepOut(ctx)
++		case cmd == "cont":
++			ev, err = s.Continue(ctx)
++		case cmd == "clear":
++			got = "ok"
++			bps, e := s.Breakpoints(ctx)
++			if e != nil {
++				problems = append(problems, fmt.Sprintf("step %d %s: Breakpoints: %v", i, cmd, e))
++			}
++			for _, b := range bps {
++				if e := s.DeleteBreakpoint(ctx, b.ID); e != nil {
++					problems = append(problems, fmt.Sprintf("step %d %s: DeleteBreakpoint: %v", i, cmd, e))
++				}
++			}
++		case strings.HasPrefix(cmd, "bp:"):
++			got = "ok"
++			line, _ := strconv.Atoi(cmd[3:])
++			if _, e := s.SetBreakpoint(ctx, source.Location{Position: source.Position{Line: line}, SourceName: "q.fql"}); e != nil {
++				problems = append(problems, fmt.Sprintf("step %d %s: SetBreakpoint: %v", i, cmd, e))
++			}
++		case cmd == "b-start":
++			// b-start and b-cont drive a second debug session
++			// of the same plan, opened by b-start.
++			b, e := o.newB()
++			if e != nil {
++				got = "error: " + e.Error()
++				break
++			}
++			o.b = b
++			defer b.Close()
++			bev, e := b.Start(ctx)
++			if e != nil {
++				got = "error: " + e.Error()
++				break
++			}
++			got = stopText(bev)
++		case cmd == "b-cont":
++			bev, e := o.b.Continue(ctx)
++			if e != nil {
++				got = "error: " + e.Error()
++				break
++			}
++			got = stopText(bev)
++		case cmd == "other":
++			got = o.other()
++		case cmd == "rerun":
++			got = o.rerun()
++		case cmd == "in-place":
++			got = "ok"
++			if e := o.build(sc.inPlace); e != nil {
++				got = "error"
++			}
++		case cmd == "in-place-run":
++			got = o.runQuery(sc.inPlace)
++			if strings.HasPrefix(got, "error") {
++				got = "error"
++			}
++		case strings.HasPrefix(cmd, "repl-canceled:"):
++			name, key, _ := strings.Cut(cmd[len("repl-canceled:"):], ":")
++			before := framesText(ctx, s)
++			canceled, cancel := context.WithCancel(ctx)
++			cancel()
++			got = "ok"
++			if e := replaceFunction(canceled, s, name, sc.src[key]); e != nil {
++				if errors.Is(e, errHung) {
++					hung = true
++					return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, e))
++				}
++				got = "error"
++				if errors.Is(e, context.Canceled) {
++					got = "canceled"
++				}
++			}
++			if before != framesText(ctx, s) {
++				problems = append(problems, fmt.Sprintf("step %d %s: frames changed %s -> %s", i, cmd, before, framesText(ctx, s)))
++			}
++		case strings.HasPrefix(cmd, "repl:"):
++			name, key, _ := strings.Cut(cmd[len("repl:"):], ":")
++			before := framesText(ctx, s)
++			got = "ok"
++			if e := replaceFunction(ctx, s, name, sc.src[key]); e != nil {
++				if errors.Is(e, errHung) {
++					hung = true
++					return append(problems, fmt.Sprintf("step %d %s: %v", i, cmd, e))
++				}
++				got = "error"
++			}
++			if before != framesText(ctx, s) {
++				problems = append(problems, fmt.Sprintf("step %d %s: frames changed %s -> %s", i, cmd, before, framesText(ctx, s)))
++			}
++		case strings.HasPrefix(cmd, "eval:"):
++			rest := cmd[5:]
++			fs, expr, _ := strings.Cut(rest, ":")
++			frame, _ := strconv.Atoi(fs)
++			got = valueText(s.EvaluateFrame(ctx, frame, expr))
++		case cmd == "frames":
++			got = framesText(ctx, s)
++		case cmd == "sources":
++			got = sourcesText(ctx, s, ev)
++		case cmd == "locals":
++			vars, e := s.Locals(ctx)
++			if e != nil {
++				got = "error"
++				break
++			}
++			parts := make([]string, 0, len(vars))
++			for _, v := range vars {
++				parts = append(parts, v.Name+"="+v.Value.Display)
++			}
++			sort.Strings(parts)
++			got = "[" + strings.Join(parts, " ") + "]"
++		case strings.HasPrefix(cmd, "running-repl:"):
++			// Continue runs until the query waits in GATE; ReplaceFunction is
++			// called then, on this goroutine, and GATE is let go when it returns
++			// (see replaceWhileHeld): an error returned at once and one returned
++			// after the running command finished read the same.
++			name, key, _ := strings.Cut(cmd[len("running-repl:"):], ":")
++			type resumed struct {
++				ev  *debugger.Event
++				err error
++			}
++			done := make(chan resumed, 1)
++			go func() {
++				e, err := s.Continue(ctx)
++				done <- resumed{e, err}
++			}()
++			select {
++			case <-h.entered:
++			case <-time.After(20 * time.Second):
++				return append(problems, fmt.Sprintf("step %d %s: the query never reached GATE", i, cmd))
++			}
++			e := replaceWhileHeld(ctx, s, name, sc.src[key], func() { close(h.release) })
++			r := <-done
++			ev = r.ev
++			got = "ok"
++			if e != nil {
++				got = "error"
++			}
++		case strings.HasPrefix(cmd, "start-repl:"):
++			// Start runs until the before-run hook waits; ReplaceFunction is
++			// called then, on this goroutine, and the hook is let go when it
++			// returns (see replaceWhileHeld).
++			name, key, _ := strings.Cut(cmd[len("start-repl:"):], ":")
++			type started struct {
++				ev  *debugger.Event
++				err error
++			}
++			done := make(chan started, 1)
++			go func() {
++				e, err := s.Start(ctx)
++				done <- started{e, err}
++			}()
++			select {
++			case <-h.hookEntered:
++			case <-time.After(20 * time.Second):
++				return append(problems, fmt.Sprintf("step %d %s: Start never reached the before-run hook", i, cmd))
++			}
++			e := replaceWhileHeld(ctx, s, name, sc.src[key], func() { close(h.hookRelease) })
++			r := <-done
++			ev = r.ev
++			got = "ok"
++			if e != nil {
++				got = "error"
++			}
++		case cmd == "event":
++			got = stopText(ev)
++		case strings.HasPrefix(cmd, "errtext:"):
++			got = "none"
++			if ev != nil && ev.Error != nil {
++				got = "no"
++				if strings.Contains(ferret.FormatError(ev.Error), cmd[len("errtext:"):]) {
++					got = "yes"
++				}
++			}
++		case cmd == "errmsg":
++			got = "none"
++			if ev != nil && ev.Error != nil {
++				got = ev.Error.Error()
++			}
++		case cmd == "host":
++			h.mu.Lock()
++			got = strings.Join(h.log, ",")
++			h.mu.Unlock()
++			if got == "" {
++				got = "(none)"
++			}
++		default:
++			return append(problems, "unknown command "+cmd)
++		}
++		if want == "either" && (got == "ok" || got == "error") {
++			accepted = got == "ok"
++			want = got
++		}
++		if got == "" {
++			if err != nil {
++				got = "error: " + err.Error()
++			} else {
++				got = stopText(ev)
++			}
++		}
++		if want != "" && strings.Contains(want, "*") && globMatch(want, got) {
++			got = want
++		}
++		if want != "" && got != want {
++			problems = append(problems, fmt.Sprintf("step %d %s: got %q, want %q", i, cmd, got, want))
++			return problems
++		}
++	}
++	if sc.twin != "" {
++		problems = append(problems, checkTwin(ctx, sc)...)
++	}
++	return problems
++}
++
++// globMatch reports whether got matches want, where each * in want stands for
++// any run of characters other than a comma or a space.
++func globMatch(want, got string) bool {
++	parts := strings.Split(want, "*")
++	if !strings.HasPrefix(got, parts[0]) {
++		return false
++	}
++	rest := got[len(parts[0]):]
++	for _, p := range parts[1:] {
++		i := 0
++		for i < len(rest) && rest[i] != ',' && rest[i] != ' ' && !strings.HasPrefix(rest[i:], p) {
++			i++
++		}
++		if p == "" {
++			for i < len(rest) && rest[i] != ',' && rest[i] != ' ' {
++				i++
++			}
++		}
++		if !strings.HasPrefix(rest[i:], p) {
++			return false
++		}
++		rest = rest[i+len(p):]
++	}
++	return rest == ""
++}
++
++// runGroup runs every scenario whose name starts with one of prefixes.
++func runGroup(t *testing.T, prefixes ...string) {
++	t.Helper()
++	ran := 0
++	for _, sc := range allScenarios() {
++		matched := false
++		for _, p := range prefixes {
++			if strings.HasPrefix(sc.name, p) {
++				matched = true
++			}
++		}
++		if !matched {
++			continue
++		}
++		ran++
++		if problems := run(t.Context(), sc); len(problems) > 0 {
++			t.Errorf("%s\n%s\nsteps: %s\n  %s", sc.name, sc.query, strings.Join(sc.steps, " | "), strings.Join(problems, "\n  "))
++		}
++	}
++	if ran == 0 {
++		t.Fatalf("no scenario for %v", prefixes)
++	}
++}
++
++func TestLaterCallsUseTheNewCode(t *testing.T) {
++	runGroup(t, "basic/")
++}
++
++func TestNewCodeCanBeDebugged(t *testing.T) {
++	runGroup(t, "debug/", "dbg/")
++}
++
++func TestOnlyThisSessionChanges(t *testing.T) {
++	runGroup(t, "only/")
++}
++
++func TestReplaceFunctionRefusesWithoutChangingAnything(t *testing.T) {
++	runGroup(t, "refused/")
++}
++
++func TestNewCodeHoldsWhatAFunctionBodyHolds(t *testing.T) {
++	runGroup(t, "body/")
++}
++
++func TestNewCodeReachesWhatItsDeclarationReaches(t *testing.T) {
++	runGroup(t, "scope/", "capture/")
++}
++
++func TestNewCodeAssignsOuterVariables(t *testing.T) {
++	runGroup(t, "var/")
++}
++
++func TestReplacedFunctionsWorkTogether(t *testing.T) {
++	runGroup(t, "two/")
++}
++
++func TestReplacingOnLoadedDebugPlans(t *testing.T) {
++	runGroup(t, "loaded/")
++}
++
++// swap builds a scenario that replaces f at the entry stop, and its twin with
++// the new code written in place. %F% in tmpl marks the declaration.
++func swap(name, tmpl, oldDecl, newDecl, want, hostLog string) scenario {
++	return scenario{
++		name:  name,
++		query: strings.Replace(tmpl, "%F%", oldDecl, 1),
++		twin:  strings.Replace(tmpl, "%F%", newDecl, 1),
++		src:   map[string]string{"N": newDecl},
++		steps: []string{"start", "repl:f:N => ok", "cont => completed " + want, "host => " + hostLog},
++	}
++}
++
++const (
++	oneCall  = "%F%\nLET v = f([3, 1, 2])\nRETURN v"
++	identity = "FUNC f(xs) {\n  RETURN xs\n}"
++	twoCalls = "FUNC f(x) {\n  RETURN NOTE(x)\n}\nLET a = f(1)\nLET b = f(2)\nRETURN [a, b]"
++	inLoop   = "FUNC f(x) {\n  RETURN NOTE(x)\n}\nLET xs = (FOR i IN [1, 2, 3]\n  LET v = f(i)\n  RETURN v)\nRETURN xs"
++)
++
++func bodyScenarios() []scenario {
++	return []scenario{
++		swap("body/loop-clauses", oneCall, identity, "FUNC f(xs) {\n  LET r = (FOR x IN xs\n    FILTER x > 1\n    SORT x DESC\n    LIMIT 2\n    RETURN x * 2)\n  RETURN r\n}", "[6,4]", "(none)"),
++		swap("body/collect-count", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    COLLECT big = x > 1 WITH COUNT INTO c\n    RETURN {big, c}\n}", `[{"big":false,"c":1},{"big":true,"c":2}]`, "(none)"),
++		swap("body/collect-aggregate", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    COLLECT AGGREGATE s = SUM(x), m = MAX(x)\n    RETURN [s, m]\n}", "[[6,3]]", "(none)"),
++		swap("body/regex", oneCall, identity, "FUNC f(xs) {\n  RETURN \"abc\" =~ \"^a\"\n}", "true", "(none)"),
++		swap("body/member-reads", oneCall, identity, "FUNC f(xs) {\n  LET o = {a: {b: xs[0]}}\n  RETURN o.a.b + o.a.b\n}", "6", "(none)"),
++		swap("body/on-error-return", oneCall, identity, "FUNC f(xs) {\n  LET a = BOOM() ON ERROR RETURN 7\n  RETURN a\n}", "7", "boom"),
++		swap("body/on-error-retry", oneCall, identity, "FUNC f(xs) {\n  LET a = BOOM() ON ERROR RETRY 1 OR RETURN 8\n  RETURN a\n}", "8", "boom,boom"),
++		swap("body/question-mark", oneCall, identity, "FUNC f(xs) {\n  RETURN BOOM()?\n}", "null", "boom"),
++		swap("body/match", oneCall, identity, "FUNC f(xs) {\n  RETURN MATCH xs[0] { 3 => \"three\", _ => \"other\" }\n}", `"three"`, "(none)"),
++		swap("body/nested-function", oneCall, identity, "FUNC f(xs) {\n  FUNC g(y) => y * 2\n  RETURN g(xs[0])\n}", "6", "(none)"),
++		swap("body/constants", oneCall, identity, "FUNC f(xs) {\n  RETURN {a: \"text\", b: 1.5, c: [TRUE, NONE]}\n}", `{"a":"text","b":1.5,"c":[true,null]}`, "(none)"),
++		swap("body/array-operator", oneCall, identity, "FUNC f(xs) {\n  RETURN xs[* FILTER . > 1 RETURN . + 1]\n}", "[4,3]", "(none)"),
++		swap("body/while-loop", oneCall, identity, "FUNC f(xs) {\n  VAR n = 0\n  FOR WHILE n < 3 {\n    n = n + 1\n  }\n  RETURN n\n}", "3", "(none)"),
++		swap("body/waitfor-value", oneCall, identity, "FUNC f(xs) {\n  RETURN WAITFOR VALUE NOTE(1) TIMEOUT 1s\n}", "1", "note:1"),
++		swap("body/page", oneCall, identity, "FUNC f(xs) {\n  LET p = PAGE(1)\n  RETURN p\n}", `{"page":1}`, "open1,close1"),
++		swap("body/new-host-function", oneCall, identity, "FUNC f(xs) {\n  RETURN EXTRA(xs[1])\n}", "1", "extra:1"),
++		swap("body/standard-function", oneCall, identity, "FUNC f(xs) {\n  RETURN LENGTH(xs) + 1\n}", "4", "(none)"),
++	}
++}
++
++func scopeScenarios() []scenario {
++	param := swap("scope/parameter-the-query-never-read", "%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) {\n  RETURN x\n}", "FUNC f(x) => x + @input", "6", "(none)")
++	param.params = map[string]any{"input": 5}
++	param.steps = []string{"start => entry 4 d0", "repl:f:N => ok", "in => step 1 d1", "locals => [@input=5 x=1]", "cont => completed 6", "host => (none)"}
++	// A parameter both the query and the new code read is listed once.
++	paramAlso := scenario{name: "scope/parameter-the-query-also-reads", query: "LET k = @input\nFUNC f(x) {\n  RETURN x\n}\nLET v = f(1)\nRETURN [k, v]", params: map[string]any{"input": 5},
++		src: map[string]string{"A": "FUNC f(x) {\n  LET y = @input\n  RETURN x + y\n}"}, steps: []string{
++			"start => entry 1 d0", "over => step 5 d0", "locals => [@input=5 k=5]", "repl:f:A => ok", "locals => [@input=5 k=5]", "in => step 2 d1", "locals => [@input=5 x=1]", "over => step 3 d1", "locals => [@input=5 x=1 y=5]", "cont => completed [5,6]",
++		}}
++	enclosing := swap("scope/variable-of-the-enclosing-function", "FUNC outer(k) {\n  LET m = k * 2\n  %F%\n  LET a = f(1)\n  LET b = f(2)\n  RETURN [a, b]\n}\nRETURN outer(5)", "FUNC f(x) => x", "FUNC f(x) => x + m + k", "[16,17]", "(none)")
++	enclosing.steps = []string{"bp:4", "start", "cont => breakpoint 4 d1", "clear", "repl:f:N => ok", "cont => completed [16,17]", "host => (none)"}
++	return []scenario{
++		swap("scope/variable-the-old-code-used", "LET base = 10\n%F%\nLET v = f(1)\nLET w = f(2)\nRETURN [v, w]", "FUNC f(x) {\n  RETURN x + base\n}", "FUNC f(x) => x * base", "[10,20]", "(none)"),
++		swap("scope/variable-the-old-code-did-not-use", "LET base = 10\n%F%\nLET v = f(1)\nLET w = f(2)\nRETURN [v, w]", "FUNC f(x) {\n  RETURN x\n}", "FUNC f(x) => x * base", "[10,20]", "(none)"),
++		enclosing,
++		paramAlso,
++		swap("scope/assign-a-var", "VAR n = 0\n%F%\nLET a = f()\nLET b = f()\nRETURN [a, b, n]", "FUNC f() {\n  RETURN 1\n}", "FUNC f() {\n  n = n + 1\n  RETURN n\n}", "[1,2,2]", "(none)"),
++		swap("scope/assign-a-var-another-function-reads", "VAR n = 0\nFUNC g() => n\n%F%\nLET a = f()\nLET b = g()\nRETURN [a, b, n]", "FUNC f() => 1", "FUNC f() {\n  n = 5\n  RETURN 1\n}", "[1,5,5]", "(none)"),
++		swap("scope/calls-a-function-with-captures", "LET base = 10\nFUNC h(x) => x + base\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => h(x) * 2", "22", "(none)"),
++		swap("scope/calls-a-function-nothing-called", "FUNC unused(x) => x + 1\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => unused(x) * 2", "4", "(none)"),
++		swap("scope/calls-a-later-function", "%F%\nFUNC later(x) => x + 1\nLET v = f(1)\nLET w = later(v)\nRETURN [v, w]", "FUNC f(x) => x", "FUNC f(x) => later(x) * 2", "[4,5]", "(none)"),
++		swap("scope/calls-itself", "%F%\nLET v = f(3)\nRETURN v", "FUNC f(n) => n", "FUNC f(n) => n > 0 ? n + f(n - 1) : 0", "6", "(none)"),
++		swap("scope/use-alias-the-old-code-did-not-use", "USE API::HELPER AS h\n%F%\nLET v = f(2)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => h(x) * 2", "4", "helper:2"),
++		swap("scope/use-namespace-alias", "USE API AS A\n%F%\nLET v = f(2)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => A::HELPER(x) + 1", "3", "helper:2"),
++		param,
++	}
++}
++
++func allScenarios() []scenario {
++	out := []scenario{
++		{name: "basic/later-calls-use-the-new-code", query: inLoop, src: map[string]string{"A": "FUNC f(x) { RETURN x * 10 }"}, steps: []string{
++			"bp:5", "start => entry * d0", "cont => breakpoint 5 d0", "repl:f:A => ok", "event => breakpoint 5 d0",
++			"clear", "cont => completed [10,20,30]", "host => (none)",
++		}},
++		{name: "basic/running-call-stays-on-the-old-code", query: inLoop, src: map[string]string{"A": "FUNC f(x) { RETURN x * 10 }"}, steps: []string{
++			"bp:2", "start => entry * d0", "cont => breakpoint 2 d1", "clear", "frames => f@2,<main>@5", "locals => [x=1]",
++			"repl:f:A => ok", "frames => f@2,<main>@5", "locals => [x=1]", "cont => completed [1,20,30]", "host => note:1",
++		}},
++		{name: "basic/running-call-keeps-changed-locals", query: "FUNC f(x) {\n  VAR y = 0\n  y = y + x + 5\n  LET z = y * 2\n  RETURN z\n}\nLET a = f(1)\nLET b = f(2)\nRETURN [a, b]",
++			src: map[string]string{"A": "FUNC f(x) => 0"}, steps: []string{
++				"bp:4", "start => entry * d0", "cont => breakpoint 4 d1", "clear", "frames => f@4,<main>@7", "locals => [x=1 y=6]",
++				"repl:f:A => ok", "frames => f@4,<main>@7", "sources => stop=query f=query <main>=query", "locals => [x=1 y=6]", "eval:0:y * 2 => Int 12",
++				"over => step 5 d1", "sources => stop=query f=query <main>=query", "cont => completed [12,0]",
++			}},
++		{name: "basic/arrow-and-renamed-parameter", query: twoCalls, src: map[string]string{"A": "FUNC f(other) => other + 100"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "cont => completed [101,102]", "host => (none)",
++		}},
++		{name: "basic/running-recursion-calls-the-new-code", query: "FUNC down(n) {\n  LET r = n > 0 ? down(n - 1) + 1 : NOTE(0)\n  RETURN r\n}\nRETURN down(2)",
++			src: map[string]string{"A": "FUNC down(m) => m * 100"}, steps: []string{
++				"bp:2", "start => entry * d0", "cont => breakpoint 2 d1", "clear", "repl:down:A => ok", "cont => completed 101", "host => (none)",
++			}},
++		{name: "basic/new-parameter-keeps-the-locals-of-the-stop", query: "LET k = 2\nFUNC f(x) {\n  RETURN x\n}\nLET v = f(1)\nRETURN [k, v]", params: map[string]any{"input": 5},
++			src: map[string]string{"A": "FUNC f(x) => x + @input"}, steps: []string{
++				"start => entry 1 d0", "over => step 5 d0", "locals => [k=2]", "repl:f:A => ok", "frames => <main>@5", "locals => [k=2]", "cont => completed [2,6]",
++			}},
++		{name: "basic/two-parameters", query: "FUNC g(a, b) => a - b\nLET v = g(5, 2)\nLET w = g(9, 4)\nRETURN [v, w]", src: map[string]string{"A": "FUNC g(p, q) {\n  RETURN p * q\n}"}, steps: []string{
++			"start => entry 2 d0", "repl:g:A => ok", "in => step 2 d1", "locals => [p=5 q=2]", "cont => completed [10,36]",
++		}},
++		{name: "basic/replaced-again", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => 1", "B": "FUNC f(x) => x + 1"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "repl:f:B => ok", "cont => completed [2,3]",
++		}},
++		{name: "basic/replaced-between-calls", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 2", "B": "FUNC f(x) => x * 3"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "over => step 5 d0", "repl:f:B => ok", "cont => completed [2,6]",
++		}},
++		{name: "basic/name-found-from-the-stop", query: "FUNC f() => 1\nFUNC g() {\n  FUNC f() => 2\n  LET a = f()\n  RETURN a\n}\nLET b = g()\nLET c = f()\nRETURN [b, c]",
++			src: map[string]string{"A": "FUNC f() => 20"}, steps: []string{
++				"bp:4", "start => entry * d0", "cont => breakpoint 4 d1", "clear", "repl:f:A => ok", "cont => completed [20,1]",
++			}},
++		{name: "debug/step-in", query: twoCalls, src: map[string]string{"A": "FUNC f(x) {\n  LET y = x * 2\n  RETURN y + 1\n}"}, steps: []string{
++			"start => entry 4 d0", "sources => stop=query <main>=query", "repl:f:A => ok", "in => step 2 d1", "frames => f@2,<main>@4", "sources => stop=other f=other <main>=query", "locals => [x=1]",
++			"over => step 3 d1", "sources => stop=other f=other <main>=query", "locals => [x=1 y=2]", "eval:0:y + 1 => Int 3", "out => step 5 d0", "sources => stop=query <main>=query", "cont => completed [3,5]",
++		}},
++		{name: "debug/first-line-of-the-source", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x + 1"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "in => step 1 d1", "frames => f@1,<main>@4", "out => step 5 d0", "cont => completed [2,3]",
++		}},
++		{name: "debug/lines-count-comments-and-blank-lines", query: twoCalls, src: map[string]string{"A": "FUNC f(x) {\n  // add one\n\n  LET y = x + 1\n  RETURN y\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "in => step 4 d1", "over => step 5 d1", "frames => f@5,<main>@4", "locals => [x=1 y=2]", "cont => completed [2,3]",
++		}},
++		// Line 1 is the first line of the source, also when blank lines or a
++		// comment come before FUNC.
++		{name: "debug/lines-count-from-the-first-line-of-the-source", query: twoCalls, src: map[string]string{"A": "\n\nFUNC f(x) {\n  LET y = x + 1\n  RETURN y\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "in => step 4 d1", "frames => f@4,<main>@4", "over => step 5 d1", "locals => [x=1 y=2]", "cont => completed [2,3]", "host => (none)",
++		}},
++		{name: "debug/lines-count-a-comment-before-the-declaration", query: "FUNC f(x) {\n  RETURN x\n}\nLET v = f(0)\nRETURN v", src: map[string]string{"A": "// fails for 0\nFUNC f(x) {\n  RETURN 1 / x\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "in => step 3 d1", "frames => f@3,<main>@4", "cont => runtime-error 3 d1", "errtext:RETURN 1 / x => yes", "cont => terminated",
++		}},
++		{name: "debug/unhandled-failure-in-the-new-code", query: twoCalls, src: map[string]string{"A": "FUNC f(x) {\n\n  LET a = BOOM()\n  RETURN a\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "cont => runtime-error 3 d1", "frames => f@3,<main>@4", "sources => stop=other f=other <main>=query", "cont => terminated",
++		}},
++		{name: "debug/handled-failure-in-the-new-code", query: "FUNC f(x) {\n  RETURN x\n}\nLET a = f(1)?\nRETURN a", src: map[string]string{"A": "FUNC f(x) {\n  LET a = BOOM()\n  RETURN a\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "cont => completed null", "host => boom",
++		}},
++		{name: "only/other-session-keeps-the-old-code", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 2"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "other => completed [1,2]", "cont => completed [2,4]",
++		}},
++		{name: "only/session-started-before-keeps-the-old-code", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 2"}, steps: []string{
++			"b-start => entry 4 d0", "start => entry 4 d0", "repl:f:A => ok", "b-cont => completed [1,2]", "cont => completed [2,4]",
++		}},
++		{name: "only/plain-run-keeps-the-old-code", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 2"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "rerun => completed [1,2]", "cont => completed [2,4]", "rerun => completed [1,2]", "other => completed [1,2]",
++		}},
++		{name: "refused/keeps-an-earlier-replacement", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 2", "B": "FUNC f(x) => nosuch"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "repl:f:B => error", "cont => completed [2,4]",
++		}},
++		{name: "refused/name-of-a-use-alias", query: "USE API::HELPER AS f\nFUNC f(x) => x\nLET v = f(2)\nRETURN v", src: map[string]string{"A": "FUNC f(x) => 99"}, steps: []string{
++			"start => entry 3 d0", "repl:f:A => error", "cont => completed 2", "host => helper:2",
++		}},
++		// A call made while Start or Continue runs returns an error, or replaces
++		// the function at the stop that command reaches. The stop is the same in
++		// both cases, and the query runs the code the call left.
++		{name: "refused/while-start-runs-or-waits-for-the-entry-stop", hook: true, query: twoCalls, src: map[string]string{"A": "FUNC f(x) => 0", "B": "FUNC f(x) => x * 3"}, steps: []string{
++			"start-repl:f:A => either", "event => entry 4 d0", "over => step 5 d0", "repl:f:B => ok", "cont => ok? completed [0,6] : completed [1,6]", "host => ok? (none) : note:1",
++		}},
++		{name: "refused/inside-a-running-call-keeps-frames-and-locals", query: "FUNC f(x) {\n  VAR y = 0\n  y = y + x + 5\n  LET z = y * 2\n  RETURN z\n}\nLET a = f(1)\nLET b = f(2)\nRETURN [a, b]",
++			src: map[string]string{"A": "FUNC f(x) => nosuch"}, steps: []string{
++				"bp:4", "start => entry * d0", "cont => breakpoint 4 d1", "clear", "frames => f@4,<main>@7", "locals => [x=1 y=6]",
++				"repl:f:A => error", "frames => f@4,<main>@7", "locals => [x=1 y=6]", "cont => completed [12,14]",
++			}},
++		{name: "refused/before-start", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => 0"}, steps: []string{
++			"repl:f:A => error", "start => entry 4 d0", "cont => completed [1,2]",
++		}},
++		{name: "refused/after-completion", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => 0"}, steps: []string{
++			"start => entry 4 d0", "cont => completed [1,2]", "repl:f:A => error",
++		}},
++		{name: "refused/while-running", query: "FUNC f(x) {\n  LET a = GATE()\n  RETURN x\n}\nLET v = f(1)\nRETURN v", src: map[string]string{"A": "FUNC f(x) => 0"}, steps: []string{
++			"start => entry 5 d0", "running-repl:f:A => error", "event => completed 1",
++		}},
++		{name: "refused/while-continue-runs-or-waits-for-the-breakpoint", query: "FUNC f(x) => x\nLET g = GATE()\nLET a = f(1)\nRETURN a", src: map[string]string{"A": "FUNC f(x) => x * 100"}, steps: []string{
++			"bp:3", "start => entry 2 d0", "running-repl:f:A => either", "event => breakpoint 3 d0", "clear", "cont => ok? completed 100 : completed 1",
++		}},
++		{name: "refused/reads-a-parameter-the-session-does-not-bind", query: "LET t = NOTE(0)\nFUNC f(x) {\n  RETURN x\n}\nLET a = f(1)\nRETURN [t, a]",
++			inPlace: "LET t = NOTE(0)\nFUNC f(x) => x + @missing\nLET a = f(1)\nRETURN [t, a]",
++			src:     map[string]string{"A": "FUNC f(x) => x + @missing", "B": "FUNC f(x) => x * 3"}, steps: []string{
++				"in-place-run => error", "host => (none)", "start => entry 1 d0", "repl:f:A => error", "repl:f:B => ok", "cont => completed [0,3]", "host => note:0",
++			}},
++		{name: "refused/no-such-function", query: twoCalls, src: map[string]string{"A": "FUNC g(x) => 0"}, steps: []string{
++			"start => entry 4 d0", "repl:g:A => error", "cont => completed [1,2]",
++		}},
++		{name: "refused/host-function", query: twoCalls, src: map[string]string{"A": "FUNC NOTE(x) => 0"}, steps: []string{
++			"start => entry 4 d0", "repl:NOTE:A => error", "cont => completed [1,2]",
++		}},
++		{name: "refused/function-out-of-reach", query: "FUNC g() {\n  FUNC inner() => 2\n  RETURN inner()\n}\nLET a = g()\nRETURN a", src: map[string]string{"A": "FUNC inner() => 3"}, steps: []string{
++			"start => entry 5 d0", "repl:inner:A => error", "cont => completed 2",
++		}},
++		{name: "refused/bad-source", query: twoCalls, src: map[string]string{
++			"syntax": "FUNC f(x) {", "name": "FUNC g(x) => 0", "count": "FUNC f(x, y) => 0", "fewer": "FUNC f() => 0", "none": "", "two": "FUNC f(x) => 0\nFUNC f(y) => 1",
++			"more": "FUNC f(x) => 0\nFUNC g(y) => 1", "query": "RETURN 1", "extra": "FUNC f(x) => 0\nRETURN 1", "ok": "FUNC f(x) => x * 3",
++		}, steps: []string{
++			"start => entry 4 d0", "repl:f:syntax => error", "repl:f:name => error", "repl:f:count => error", "repl:f:fewer => error", "repl:f:none => error",
++			"repl:f:two => error", "repl:f:more => error", "repl:f:query => error", "repl:f:extra => error", "repl:f:ok => ok", "cont => completed [3,6]",
++		}},
++		{name: "refused/code-that-does-not-compile-there", query: "LET base = 10\nFUNC f(x) {\n  RETURN x\n}\nLET later = 1\nLET v = f(1)\nRETURN v + later", src: map[string]string{
++			"undefined": "FUNC f(x) => nosuch", "later": "FUNC f(x) => later", "let": "FUNC f(x) {\n  base = 1\n  RETURN x\n}", "ok": "FUNC f(x) => x + base",
++		}, steps: []string{
++			"start => entry 1 d0", "repl:f:undefined => error", "repl:f:later => error", "repl:f:let => error", "repl:f:ok => ok", "cont => completed 12",
++		}},
++		// The compiler resolves every variable a function captures at each call of
++		// it: a call that runs before
++		// the variable is declared does not compile ("Variable 'base' is not
++		// defined"). Written where the old declaration stands, the new code below
++		// makes the call on line 1 (or the call of g on line 2) such a call, so it
++		// is not a declaration that could run there. The in-place step compiles
++		// that query without a debugger to show it.
++		{name: "refused/reads-a-variable-a-call-ahead-runs-before", query: "LET a = f(1)\nLET base = 10\nFUNC f(x) => x\nLET v = f(2)\nRETURN [a, v]",
++			inPlace: "LET a = f(1)\nLET base = 10\nFUNC f(x) => x + base\nLET v = f(2)\nRETURN [a, v]",
++			src:     map[string]string{"A": "FUNC f(x) => x + base", "B": "FUNC f(x) => x * 3"}, steps: []string{
++				"in-place => error", "start => entry 1 d0", "repl:f:A => error", "repl:f:B => ok", "cont => completed [3,6]",
++			}},
++		{name: "refused/reads-a-variable-a-caller-ahead-runs-before", query: "FUNC g() => f(1)\nLET a = g()\nLET base = 10\nFUNC f(x) => x\nLET v = g()\nRETURN [a, v]",
++			inPlace: "FUNC g() => f(1)\nLET a = g()\nLET base = 10\nFUNC f(x) => x + base\nLET v = g()\nRETURN [a, v]",
++			src:     map[string]string{"A": "FUNC f(x) => x + base"}, steps: []string{
++				"in-place => error", "start => entry 2 d0", "repl:f:A => error", "cont => completed [1,1]",
++			}},
++		// The same rule holds while stopped inside a function the top level
++		// calls before the early call of f.
++		{name: "refused/reads-a-variable-a-call-ahead-runs-before-stopped-in-a-function", query: "FUNC h() {\n  RETURN 0\n}\nLET a = h()\nLET b = f(1)\nLET base = 10\nFUNC f(x) => x\nLET c = f(2)\nRETURN [a, b, c]",
++			inPlace: "FUNC h() {\n  RETURN 0\n}\nLET a = h()\nLET b = f(1)\nLET base = 10\nFUNC f(x) => x + base\nLET c = f(2)\nRETURN [a, b, c]",
++			src:     map[string]string{"A": "FUNC f(x) => x + base"}, steps: []string{
++				"in-place => error", "start => entry 4 d0", "in => step 2 d1", "repl:f:A => error", "cont => completed [0,1,2]",
++			}},
++		// Written in the earlier new code, h reading late, which that code
++		// declares after the call of h, does not compile.
++		{name: "refused/reads-a-later-variable-of-the-earlier-new-code", query: "FUNC f(x) => x\nLET v = f(5)\nRETURN v",
++			inPlace: "FUNC f(x) {\n  FUNC h(y) => y + late\n  LET a = h(1)\n  LET late = 7\n  RETURN a\n}\nLET v = f(5)\nRETURN v",
++			src:     map[string]string{"A": "FUNC f(x) {\n  FUNC h(y) => y\n  LET a = h(1)\n  LET late = 7\n  RETURN a\n}", "B": "FUNC h(y) => y + late"}, steps: []string{
++				"in-place => error", "start => entry 2 d0", "repl:f:A => ok", "in => step 3 d1", "repl:h:B => error", "cont => completed 1",
++			}},
++		// Like every Session command, a call with a context that is already
++		// cancelled returns context.Canceled and changes nothing.
++		{name: "refused/context-already-canceled", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 10"}, steps: []string{
++			"start => entry 4 d0", "repl-canceled:f:A => canceled", "over => step 5 d0", "repl:f:A => ok", "cont => completed [1,20]", "host => note:1",
++		}},
++		{name: "refused/context-already-canceled-in-a-running-call", query: twoCalls, src: map[string]string{"A": "FUNC f(x) => x * 10"}, steps: []string{
++			"start => entry 4 d0", "in => step 2 d1", "repl-canceled:f:A => canceled", "frames => f@2,<main>@4", "cont => completed [1,2]", "host => note:1,note:2",
++		}},
++		{name: "refused/new-parameters-of-refused-code-are-not-listed", query: "FUNC f(x) {\n  RETURN x\n}\nLET v = f(1)\nRETURN v", params: map[string]any{"input": 5},
++			src: map[string]string{"A": "FUNC f(x) => NOSUCH(x) + @input", "B": "FUNC f(x) => nosuch + @input", "C": "FUNC f(x, y) => @input"}, steps: []string{
++				"start => entry 4 d0", "locals => []", "repl:f:A => error", "repl:f:B => error", "repl:f:C => error", "locals => []", "in => step 2 d1", "locals => [x=1]", "cont => completed 1",
++			}},
++		{name: "refused/code-that-could-not-start", query: twoCalls, src: map[string]string{
++			"host": "FUNC f(x) => NOSUCH(x)", "ok": "FUNC f(x) => x * 3",
++		}, steps: []string{
++			"start => entry 4 d0", "repl:f:host => error", "repl:f:ok => ok", "cont => completed [3,6]", "host => (none)",
++		}},
++	}
++	out = append(out, bodyScenarios()...)
++	out = append(out, scopeScenarios()...)
++	out = append(out, relScenarios()...)
++	for _, sc := range []scenario{
++		swap("loaded/json/variable-the-old-code-did-not-use", "LET base = 10\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) {\n  RETURN x\n}", "FUNC f(x) => x * base", "10", "(none)"),
++		swap("loaded/msgpack/assign-a-var", "VAR n = 0\n%F%\nLET a = f()\nRETURN [a, n]", "FUNC f() {\n  RETURN 1\n}", "FUNC f() {\n  n = n + 1\n  RETURN n\n}", "[1,1]", "(none)"),
++	} {
++		sc.load = "json"
++		if strings.HasPrefix(sc.name, "loaded/msgpack") {
++			sc.load = "msgpack"
++		}
++		out = append(out, sc)
++	}
++	return out
++}
++
++// stopped makes a swap scenario stop at line before the replacement.
++func stopped(sc scenario, line string) scenario {
++	sc.steps = append([]string{"bp:" + line, "start", "cont", "clear"}, sc.steps[1:]...)
++	return sc
++}
++
++// relScenarios compare the new code with a twin, the query with the new code
++// written in place: run also runs the twin in a plain session and checks that
++// it gives the result and host log the steps want.
++func relScenarios() []scenario {
++	const zero = "FUNC f() => 0"
++	return []scenario{
++		swap("var/read-in-evaluation-order", "VAR n = 0\n%F%\nLET a = [n, f(), n]\nRETURN a", "FUNC f() => 1", "FUNC f() {\n  n = n + 1\n  RETURN n\n}", "[0,1,1]", "(none)"),
++		swap("var/value-at-call-time", "VAR n = 1\n%F%\nn = 2\nLET a = f()\nRETURN a", zero, "FUNC f() => n", "2", "(none)"),
++		swap("var/assigned-in-a-loop", "VAR n = 0\n%F%\nLET xs = (FOR i IN [1, 2]\n  n = i\n  RETURN f())\nRETURN xs", zero, "FUNC f() => n", "[1,2]", "(none)"),
++		swap("var/read-after-collect", "VAR n = 5\n%F%\nLET xs = (FOR i IN [1, 2, 2]\n  COLLECT g = i\n  RETURN f() + g)\nRETURN xs", zero, "FUNC f() => n", "[6,7]", "(none)"),
++		swap("var/destructured", "VAR [a, b] = [1, 2]\n%F%\nLET r = f()\nRETURN [a, b, r]", zero, "FUNC f() {\n  a = 5\n  RETURN a + b\n}", "[5,2,7]", "(none)"),
++		swap("var/compound", "VAR n = 1\n%F%\nLET r = f()\nRETURN [n, r]", zero, "FUNC f() {\n  n += 2\n  RETURN n\n}", "[3,3]", "(none)"),
++		swap("var/object-member", "VAR o = {a: 1}\n%F%\nLET r = f()\nRETURN [o, r]", zero, "FUNC f() {\n  o.a = 2\n  RETURN o.a\n}", `[{"a":2},2]`, "(none)"),
++		swap("var/new-object", "VAR o = {a: 1}\n%F%\nLET r = f()\nRETURN [o, r]", zero, "FUNC f() {\n  o = {a: 3}\n  RETURN 1\n}", `[{"a":3},1]`, "(none)"),
++		stopped(swap("var/of-the-enclosing-function", "FUNC outer() {\n  VAR m = 1\n  %F%\n  LET a = f()\n  RETURN [a, m]\n}\nRETURN outer()", zero, "FUNC f() {\n  m = m + 1\n  RETURN m\n}", "[2,2]", "(none)"), "4"),
++		swap("var/seen-by-a-function-called-after-the-write", "VAR n = 0\nFUNC g() => n\n%F%\nLET b = f()\nLET a = g()\nRETURN [b, a]", zero, "FUNC f() {\n  n = 7\n  RETURN 1\n}", "[1,7]", "(none)"),
++		stopped(swap("var/seen-by-a-function-called-before-and-after", "VAR n = 0\nFUNC g() => n\n%F%\nLET x = g()\nLET b = f()\nLET y = g()\nRETURN [x, b, y]", zero, "FUNC f() {\n  n = 7\n  RETURN 1\n}", "[0,1,7]", "(none)"), "5"),
++		swap("var/seen-by-a-nested-function", "VAR n = 0\n%F%\nFUNC g() {\n  FUNC h() => n\n  LET b = f()\n  RETURN [b, h()]\n}\nRETURN g()", zero, "FUNC f() {\n  n = 7\n  RETURN 1\n}", "[1,7]", "(none)"),
++		swap("var/assigned-next-to-a-sorted-loop", "LET b = [1, 2, 3]\nVAR n = 1\n%F%\nLET r0 = f(3)\nLET r1 = f(1)\nRETURN [r0, r1, n]", "FUNC f(x) => x", "FUNC f(x) {\n  n = n + x\n  LET t = (FOR i IN b\n      SORT i DESC\n      RETURN i)\n  RETURN [n, t]\n}", "[[4,[3,2,1]],[5,[3,2,1]],5]", "(none)"),
++		swap("var/assigned-after-a-sorted-loop", "VAR n = 1\n%F%\nLET r0 = f(3)\nRETURN [r0, n]", "FUNC f(x) => x", "FUNC f(x) {\n  LET t = (FOR i IN [2, 3, 1]\n      SORT i\n      RETURN i)\n  n = n + x\n  RETURN [n, t]\n}", "[[4,[1,2,3]],4]", "(none)"),
++		swap("var/assigned-and-a-sorted-loop-over-a-parameter", "VAR n = 0\n%F%\nLET r0 = f([2, 3, 1])\nRETURN [r0, n]", "FUNC f(xs) => xs", "FUNC f(xs) {\n  n = LENGTH(xs)\n  RETURN FOR x IN xs\n    SORT x\n    RETURN x\n}", "[[1,2,3],3]", "(none)"),
++		swap("var/shared-with-an-old-writer", "VAR n = 0\nFUNC bump() {\n  n = n + 1\n  RETURN n\n}\n%F%\nLET a = bump()\nLET b = f()\nLET c = bump()\nRETURN [a, b, c, n]", zero, "FUNC f() {\n  n = n * 10\n  RETURN n\n}", "[1,10,11,11]", "(none)"),
++		swap("capture/old-captures-dropped", "LET base = 10\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x + base", "FUNC f(x) => x", "1", "(none)"),
++		swap("capture/different-captures", "LET a = 1\nLET b = 2\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x + a", "FUNC f(x) => x + b", "3", "(none)"),
++		stopped(swap("capture/two-levels", "FUNC a(k) {\n  LET m = k * 2\n  FUNC b() {\n    LET q = m + 1\n    %F%\n    LET r = f()\n    RETURN r\n  }\n  RETURN b()\n}\nRETURN a(3)", zero, "FUNC f() => m + k + q", "16", "(none)"), "6"),
++		stopped(swap("capture/recursive-enclosing-function", "FUNC outer(k) {\n  %F%\n  LET a = k > 0 ? outer(k - 1) : []\n  LET b = f()\n  RETURN [k, b, a]\n}\nRETURN outer(2)", zero, "FUNC f() => k * 10", "[2,20,[1,10,[0,0,[]]]]", "(none)"), "3"),
++		swap("capture/nested-function-in-the-new-code", "LET base = 10\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) {\n  FUNC g() => base\n  RETURN g() + x\n}", "11", "(none)"),
++		swap("capture/calls-a-reader-of-a-var", "VAR n = 1\nFUNC g() => n\n%F%\nLET v = f()\nRETURN v", zero, "FUNC f() {\n  n = 9\n  RETURN g()\n}", "9", "(none)"),
++		swap("capture/parameter-shadows", "LET base = 10\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(base) => base + 1", "2", "(none)"),
++		swap("capture/local-shadows", "LET base = 10\n%F%\nLET v = f(1)\nRETURN [v, base]", "FUNC f(x) => x", "FUNC f(x) {\n  LET base = 1\n  RETURN x + base\n}", "[2,10]", "(none)"),
++		{name: "two/new-code-calls-new-code", query: "FUNC g(x) => x\nFUNC f(x) => x\nLET v = f(1)\nRETURN v", twin: "FUNC g(x) => x * 5\nFUNC f(x) => g(x) + 1\nLET v = f(1)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) => g(x) + 1", "B": "FUNC g(x) => x * 5"}, steps: []string{"start", "repl:f:A => ok", "repl:g:B => ok", "cont => completed 6", "host => (none)"}},
++		{name: "two/replace-a-function-of-the-new-code", query: "FUNC f(x) => x\nLET v = f(1)\nRETURN v", twin: "FUNC f(x) {\n  FUNC h(y) => y * 3\n  LET a = h(x)\n  RETURN a\n}\nLET v = f(1)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  FUNC h(y) => y\n  LET a = h(x)\n  RETURN a\n}", "B": "FUNC h(y) => y * 3"}, steps: []string{"start", "repl:f:A => ok", "in", "repl:h:B => ok", "cont => completed 3", "host => (none)"}},
++		// New code for a function the earlier new code declared reads what that
++		// earlier new code holds: its parameter and its local variable.
++		{name: "two/new-code-reads-a-parameter-of-the-earlier-new-code", query: "FUNC f(x) => x\nLET v = f(5)\nRETURN v", twin: "FUNC f(x) {\n  FUNC h(y) => y + x * 100\n  RETURN h(1)\n}\nLET v = f(5)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  FUNC h(y) => y\n  RETURN h(1)\n}", "B": "FUNC h(y) => y + x * 100"}, steps: []string{
++				"start => entry 2 d0", "repl:f:A => ok", "in => step 3 d1", "frames => f@3,<main>@2", "repl:h:B => ok", "in => step 1 d2", "frames => h@1,f@3,<main>@2", "cont => completed 501", "host => (none)",
++			}},
++		{name: "two/new-code-reads-a-variable-of-the-earlier-new-code", query: "FUNC f(x) => x\nLET v = f(5)\nRETURN v", twin: "FUNC f(x) {\n  LET k = x * 2\n  FUNC h(y) => y + k\n  RETURN h(1)\n}\nLET v = f(5)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  LET k = x * 2\n  FUNC h(y) => y\n  RETURN h(1)\n}", "B": "FUNC h(y) => y + k"}, steps: []string{
++				"start => entry 2 d0", "repl:f:A => ok", "in => step 2 d1", "over => step 4 d1", "repl:h:B => ok", "cont => completed 11", "host => (none)",
++			}},
++		// Stopped inside the earlier new code's h: that call ends with the h it
++		// started with, and the next call runs the newer h.
++		{name: "two/new-code-of-a-running-function-of-the-earlier-new-code", query: "FUNC f(x) => x\nLET v = f(5)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  FUNC h(y) {\n    RETURN y\n  }\n  LET a = h(1)\n  LET b = h(2)\n  RETURN [a, b]\n}", "B": "FUNC h(y) => y + x * 100"}, steps: []string{
++				"start => entry 2 d0", "repl:f:A => ok", "in => step 5 d1", "in => step 3 d2", "frames => h@3,f@5,<main>@2", "repl:h:B => ok", "cont => completed [1,502]", "host => (none)",
++			}},
++		{name: "dbg/frames-of-two-new-functions", query: "FUNC g(x) => x\nFUNC f(x) => x\nLET v = f(1)\nRETURN v", twin: "FUNC g(x) {\n  LET y = x + 1\n  RETURN y\n}\nFUNC f(x) {\n  RETURN g(x)\n}\nLET v = f(1)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  RETURN g(x)\n}", "B": "FUNC g(x) {\n  LET y = x + 1\n  RETURN y\n}"}, steps: []string{"start", "repl:f:A => ok", "repl:g:B => ok", "in => step 2 d1", "in => step 2 d2", "frames => g@2,f@2,<main>@3", "sources => stop=other g=other f=other <main>=query", "cont => completed 2", "host => (none)"}},
++		{name: "dbg/frame-of-the-caller", query: "LET k = 5\nFUNC f(x) => x\nLET v = f(1)\nRETURN v", twin: "LET k = 5\nFUNC f(x) {\n  RETURN x + 1\n}\nLET v = f(1)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  RETURN x + 1\n}"}, steps: []string{"bp:3", "start", "cont", "repl:f:A => ok", "clear", "in => step 2 d1", "eval:1:k => Int 5", "cont => completed 2", "host => (none)"}},
++		{name: "dbg/evaluate-an-outer-variable", query: "LET base = 10\nFUNC f(x) => x\nLET v = f(1)\nRETURN v", twin: "LET base = 10\nFUNC f(x) {\n  RETURN x + base\n}\nLET v = f(1)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  RETURN x + base\n}"}, steps: []string{"bp:3", "start", "cont", "repl:f:A => ok", "clear", "in => step 2 d1", "eval:0:base + x => Int 11", "cont => completed 11", "host => (none)"}},
++		// The formatted error of a failure in the new code quotes the line of the
++		// new code that failed, as it does for code written in the query, and not
++		// the old declaration, which did not run.
++		{name: "dbg/failure-text", query: "FUNC f(x) {\n  RETURN x\n}\nLET k = 1\nLET v = f(0)\nRETURN v", src: map[string]string{"A": "FUNC f(x) {\n  RETURN 1 / x\n}"}, steps: []string{
++			"start => entry 4 d0", "repl:f:A => ok", "cont => runtime-error 2 d1", "errmsg => division by zero", "errtext:RETURN 1 / x => yes", "errtext:RETURN x => no", "cont => terminated",
++		}},
++		// A failure in g, which the new code calls on its line 3: the formatted
++		// error quotes the line of g that failed, and no line of the old
++		// declaration of f (lines 4 to 6 of the query) as a call site.
++		{name: "dbg/failure-text-of-a-call-the-new-code-makes", query: "FUNC g(x) {\n  RETURN 1 / x\n}\nFUNC f(x) {\n  RETURN x\n}\nLET k = 1\nLET v = f(0)\nRETURN v",
++			src: map[string]string{"A": "FUNC f(x) {\n  LET y = 1\n  RETURN g(x)\n}"}, steps: []string{
++				"start => entry 7 d0", "repl:f:A => ok", "cont => runtime-error 2 d2", "frames => g@2,f@3,<main>@8", "errmsg => division by zero", "errtext:RETURN 1 / x => yes", "errtext:q.fql:4: => no", "errtext:q.fql:5: => no", "errtext:q.fql:6: => no", "cont => terminated",
++			}},
++		swap("body/tail-call-site", "%F%\nFUNC g(x) => f(x)\nLET v = g(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => x + 1", "2", "(none)"),
++		swap("body/new-tail-call", "FUNC h(x) => x * 2\n%F%\nLET v = f(1)\nRETURN v", "FUNC f(x) => x", "FUNC f(x) => h(x)", "2", "(none)"),
++		swap("body/member-in-a-loop", oneCall, identity, "FUNC f(xs) {\n  LET os = [{a: 1}, {a: 2}, {b: 3}]\n  RETURN FOR o IN os\n    RETURN o.a\n}", "[1,2,null]", "(none)"),
++		swap("body/nested-loops", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    FOR y IN [1, 2]\n      FILTER y < x\n      RETURN x * y\n}", "[3,6,2]", "(none)"),
++		swap("body/do-while", oneCall, identity, "FUNC f(xs) {\n  VAR n = 0\n  FOR DO WHILE n < 2 {\n    n = n + 1\n  }\n  RETURN n\n}", "2", "(none)"),
++		swap("body/collect-into", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    COLLECT big = x > 1 INTO g = x\n    RETURN {big, g}\n}", `[{"big":false,"g":[1]},{"big":true,"g":[3,2]}]`, "(none)"),
++		swap("body/global-aggregate-after-a-let", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    LET y = x * 2\n    COLLECT AGGREGATE s = SUM(y)\n    RETURN s\n}", "[12]", "(none)"),
++		swap("body/sort-two-keys", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    SORT x % 2, x DESC\n    RETURN x\n}", "[2,3,1]", "(none)"),
++		swap("body/limit-offset", oneCall, identity, "FUNC f(xs) {\n  RETURN FOR x IN xs\n    LIMIT 1, 2\n    RETURN x\n}", "[1,2]", "(none)"),
++		swap("body/like-and-in", oneCall, identity, "FUNC f(xs) {\n  RETURN [\"ab\" LIKE \"a*\", 3 IN xs, 9 NOT IN xs]\n}", "[true,true,true]", "(none)"),
++		swap("body/regex-from-a-variable", oneCall, identity, "FUNC f(xs) {\n  LET re = \"^a\"\n  RETURN \"abc\" =~ re\n}", "true", "(none)"),
++		swap("body/retry-delay", oneCall, identity, "FUNC f(xs) {\n  LET a = BOOM() ON ERROR RETRY 2 DELAY 1 OR RETURN 3\n  RETURN a\n}", "3", "boom,boom,boom"),
++		swap("body/for-on-error", oneCall, identity, "FUNC f(xs) {\n  LET r = (FOR x IN xs\n    RETURN BOOM()) ON ERROR RETURN []\n  RETURN r\n}", "[]", "boom"),
++		swap("body/optional-chain", oneCall, identity, "FUNC f(xs) {\n  LET o = {a: NONE}\n  RETURN o.a?.b\n}", "null", "(none)"),
++	}
++}

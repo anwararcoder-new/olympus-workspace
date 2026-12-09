@@ -1,0 +1,2176 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..3365b678da1587605340674fe277708ea6648339
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,321 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++usage() {
++  echo "usage: $0 --output_path <file> <base|new>" >&2
++  exit 2
++}
++
++MODE=""
++OUTPUT_PATH=""
++
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path)
++      [ $# -ge 2 ] || usage
++      [ -z "$OUTPUT_PATH" ] || usage
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    --output_path=*)
++      [ -z "$OUTPUT_PATH" ] || usage
++      OUTPUT_PATH="${1#*=}"
++      [ -n "$OUTPUT_PATH" ] || usage
++      shift
++      ;;
++    base|new)
++      [ -z "$MODE" ] || usage
++      MODE="$1"
++      shift
++      ;;
++    *)
++      usage
++      ;;
++  esac
++done
++
++[ -n "$MODE" ] || usage
++[ -n "$OUTPUT_PATH" ] || usage
++
++cd "$(dirname "$0")" || exit 2
++
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++
++mkdir -p "$(dirname "$OUTPUT_PATH")" || exit 2
++rm -rf "$OUTPUT_PATH"
++
++WORK="$(mktemp -d)" || exit 2
++cleanup() { rm -rf "$WORK"; }
++trap cleanup EXIT INT TERM
++
++# The crate's build script rewrites src/config/hashing_env.rs each time it
++# runs, and it runs again for every feature set. Cargo therefore works on a
++# copy of the checkout and keeps its output in the checkout's target
++# directory, so nothing in the checkout is written while the suite runs.
++# The copy is made afresh each run at the same place: cargo reuses test
++# binaries whose sources did not change, and those keep the path they were
++# built in (`env!("CARGO_MANIFEST_DIR")` in tests/grain/format.rs).
++ROOT="$PWD"
++TREE="${TMPDIR:-/tmp}/rhai-test-checkout-$(id -u)"
++rm -rf "$TREE" && mkdir -p "$TREE" || exit 2
++for entry in "$ROOT"/* "$ROOT"/.[!.]*; do
++  [ -e "$entry" ] || continue
++  case "${entry##*/}" in
++    target|.git) continue ;;
++  esac
++  cp -R --preserve=mode,timestamps "$entry" "$TREE/" || exit 2
++done
++case "${CARGO_TARGET_DIR:-}" in
++  /*) ;;
++  "") export CARGO_TARGET_DIR="$ROOT/target" ;;
++  *) export CARGO_TARGET_DIR="$ROOT/$CARGO_TARGET_DIR" ;;
++esac
++cd "$TREE" || exit 2
++
++# Build exactly what the repository declares: everything was fetched when the
++# image was built, and the output is plain. The environment this command is
++# given is kept as it is, compiler wrappers and flags included; what the tree
++# could add is set aside instead: no cargo config file from it is read (see
++# `fresh_cargo`), and RUSTFLAGS, set even when empty, outranks any
++# `build.rustflags`.
++export CARGO_NET_OFFLINE=true
++export CARGO_TERM_COLOR=never
++export RUSTFLAGS="${RUSTFLAGS:-}"
++
++# The authored cases are one test target. Each feature set below builds the
++# crate afresh, because a change that only compiles with the default features
++# is not finished in a crate with this many of them.
++HIDDEN="grain_embedded_modules_4c1e"
++
++# A case that must fail, added to this run's copy of the authored target under
++# a name and a message drawn afresh for every run. A harness that reports
++# results it did not produce reports this case as well, and then nothing else
++# it reports can be trusted.
++CANARY_ID="$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
++CANARY_TOKEN="$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
++[ -n "$CANARY_ID" ] && [ -n "$CANARY_TOKEN" ] || exit 2
++CANARY="embedded_modules_${CANARY_ID}"
++CANARY_TOKEN="must fail ${CANARY_TOKEN}"
++printf '\n#[test]\nfn %s() {\n    ::std::panic!("%s");\n}\n' "$CANARY" "$CANARY_TOKEN" \
++  >> "$TREE/tests/$HIDDEN.rs" || exit 2
++
++# Whether the case that must fail failed, and said what it was written to say.
++canary_failed() {
++  grep -q "^test $CANARY \.\.\. FAILED\$" "$1" && grep -qF "$CANARY_TOKEN" "$1"
++}
++
++# A configuration directory written during a build would change the next one.
++fresh_cargo() {
++  rm -rf "$TREE/.cargo"
++}
++CONFIGS="internals,grain no_function,internals,grain no_object,internals,grain debugging,internals,grain"
++
++: > "$WORK/cases.xml"
++TESTS=0
++FAILURES=0
++
++# record <label> <cargo output file> <cargo status>
++#
++# Turn libtest's plain report into JUnit test cases. A failed case carries the
++# output libtest printed for it. A target that never got as far as running is
++# recorded as one failed case holding the compiler's messages, so a build
++# failure cannot read as an empty pass.
++record() {
++  label="$1"
++  log="$2"
++  status="$3"
++
++  awk -v label="$label" '
++    function esc(s) {
++      gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); gsub(/"/, "\\&quot;", s)
++      return s
++    }
++    /^     Running / { target = $2; sub(/^.*\//, "", target); sub(/\.rs$/, "", target); next }
++    /^---- .* stdout ----$/ { name = $2; capturing = 1; next }
++    capturing && (/^---- / || /^failures:$/) { capturing = 0 }
++    capturing { detail[name] = detail[name] $0 "\n" }
++    /^test .* \.\.\. (ok|FAILED|ignored)$/ {
++      n = split($0, parts, " ")
++      result = parts[n]
++      test = $2
++      count++
++      names[count] = test
++      results[count] = result
++      targets[count] = target
++    }
++    END {
++      for (i = 1; i <= count; i++) {
++        classname = label (targets[i] == "" ? "" : "." targets[i])
++        if (results[i] == "ignored") {
++          printf "    <testcase classname=\"%s\" name=\"%s\"><skipped/></testcase>\n", esc(classname), esc(names[i])
++        } else if (results[i] == "FAILED") {
++          printf "    <testcase classname=\"%s\" name=\"%s\"><failure message=\"failed\"><![CDATA[%s]]></failure></testcase>\n", esc(classname), esc(names[i]), detail[names[i]]
++        } else {
++          printf "    <testcase classname=\"%s\" name=\"%s\"/>\n", esc(classname), esc(names[i])
++        }
++      }
++    }
++  ' "$log" | sed 's/]]>\([^<]\)/]] >\1/g' > "$WORK/these.xml"
++
++  ran="$(grep -c '<testcase ' "$WORK/these.xml")" || ran=0
++  failed="$(grep -c '<failure ' "$WORK/these.xml")" || failed=0
++
++  if [ "$ran" -eq 0 ]; then
++    {
++      printf '    <testcase classname="%s" name="build"><failure message="the tests did not run"><![CDATA[' "$label"
++      grep -E '^(error|warning: unused)' -A 12 "$log" | head -c 20000 | sed 's/]]>/]] >/g'
++      tail -c 4000 "$log" | sed 's/]]>/]] >/g'
++      printf ']]></failure></testcase>\n'
++    } > "$WORK/these.xml"
++    ran=1
++    failed=1
++  elif [ "$status" -ne 0 ] && [ "$failed" -eq 0 ]; then
++    # libtest exited non-zero without naming a failed case: a crash, a
++    # timeout, an abort. Count it rather than let the passes stand alone.
++    {
++      printf '    <testcase classname="%s" name="harness"><failure message="exit status %s"><![CDATA[' "$label" "$status"
++      tail -c 8000 "$log" | sed 's/]]>/]] >/g'
++      printf ']]></failure></testcase>\n'
++    } >> "$WORK/these.xml"
++    ran=$((ran + 1))
++    failed=1
++  fi
++
++  cat "$WORK/these.xml" >> "$WORK/cases.xml"
++  TESTS=$((TESTS + ran))
++  FAILURES=$((FAILURES + failed))
++}
++
++# harness_failure <label> <log>: the harness reported the case that must fail
++# as anything but a failure, so its report stands for nothing.
++harness_failure() {
++  {
++    printf '    <testcase classname="%s" name="harness"><failure message="a case that must fail was not reported as failing"><![CDATA[' "$1"
++    tail -c 8000 "$2" | sed 's/]]>/]] >/g'
++    printf ']]></failure></testcase>\n'
++  } >> "$WORK/cases.xml"
++  TESTS=$((TESTS + 1))
++  FAILURES=$((FAILURES + 1))
++}
++
++# crashed <label> <log>: the test binary aborted (a stack overflow, say) before
++# libtest printed its summary. Named after the test whose thread it died in,
++# when the runtime said so.
++crashed() {
++  name="$(sed -n "s/^thread '\([^']*\)'.* has overflowed its stack\$/\1/p" "$2" | head -n 1)"
++  [ -n "$name" ] || name="crash"
++  {
++    printf '    <testcase classname="%s.%s" name="%s"><failure message="the test binary aborted before it finished"><![CDATA[' "$1" "$HIDDEN" "$name"
++    tail -c 8000 "$2" | sed 's/]]>/]] >/g'
++    printf ']]></failure></testcase>\n'
++  } >> "$WORK/cases.xml"
++  TESTS=$((TESTS + 1))
++  FAILURES=$((FAILURES + 1))
++}
++
++write_report() {
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites tests=\"$TESTS\" failures=\"$FAILURES\">"
++    echo "  <testsuite name=\"rhai\" tests=\"$TESTS\" failures=\"$FAILURES\">"
++    cat "$WORK/cases.xml"
++    echo '  </testsuite>'
++    echo '</testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++if [ "$MODE" = "base" ]; then
++  # A deliberate change to the artifact format bumps `VERSION` and regenerates
++  # the golden fixture, as tests/grain/format.rs documents, but the fixture is a
++  # file under tests/ and a change's own copy of it is not what runs here. So
++  # when this build refuses the checked-in fixture for its version alone, this
++  # run's copy is regenerated the documented way first, and the suite then
++  # checks the regenerated bytes like any others. Any other refusal, or bytes
++  # that load but no longer mean their source, still fail it.
++  GOLDEN="a_golden_artifact_written_by_an_older_build_still_runs"
++  fresh_cargo
++  cargo test --features internals,grain --test grain -- "$GOLDEN" > "$WORK/golden.log" 2>&1
++  if grep -q '^artifact is format version [0-9]*, and this build reads [0-9]*$' "$WORK/golden.log"; then
++    fresh_cargo
++    REGENERATE_GOLDEN=1 cargo test --features internals,grain --test grain -- "$GOLDEN" \
++      > "$WORK/golden.log" 2>&1
++  fi
++
++  # The whole suite as it stands, with the authored cases left out by name.
++  # Every target runs to the end, so one failing target cannot hide another.
++  fresh_cargo
++  cargo test --no-fail-fast --features internals,grain --tests -- \
++    --skip embedded_modules_ > "$WORK/base.log" 2>&1
++  STATUS=$?
++  record "base" "$WORK/base.log" "$STATUS"
++
++  # The Grain target once more with `debugging`: the debugger's own tests are
++  # built only with it, and what it reports for a script that imports nothing
++  # is held to what it was.
++  fresh_cargo
++  cargo test --no-fail-fast --features debugging,internals,grain --test grain -- \
++    --skip embedded_modules_ > "$WORK/debugging.log" 2>&1
++  status=$?
++  record "base-debugging" "$WORK/debugging.log" "$status"
++  [ "$status" -eq 0 ] || STATUS=1
++
++  # The case that must fail, on its own from the authored target.
++  fresh_cargo
++  cargo test --features internals,grain --test "$HIDDEN" -- --exact "$CANARY" \
++    > "$WORK/canary.log" 2>&1
++  if grep -q '^test ' "$WORK/canary.log" && ! canary_failed "$WORK/canary.log"; then
++    harness_failure "base" "$WORK/canary.log"
++    STATUS=1
++  fi
++
++  write_report
++  exit $STATUS
++fi
++
++STATUS=0
++for features in $CONFIGS; do
++  fresh_cargo
++  cargo test --features "$features" --test "$HIDDEN" > "$WORK/run.log" 2>&1
++  status=$?
++
++  if grep -q '^test ' "$WORK/run.log" && ! grep -q '^test result: ' "$WORK/run.log"; then
++    # No summary: the binary died mid-run, so no failure message was printed,
++    # the canary's included. Keep the cases that finished, name the crash, and
++    # fail the configuration.
++    grep -v "^test $CANARY " "$WORK/run.log" > "$WORK/run.authored.log"
++    mv "$WORK/run.authored.log" "$WORK/run.log"
++    record "$features" "$WORK/run.log" 0
++    crashed "$features" "$WORK/run.log"
++    STATUS=1
++    continue
++  fi
++
++  if grep -q '^test ' "$WORK/run.log"; then
++    if ! canary_failed "$WORK/run.log"; then
++      harness_failure "$features" "$WORK/run.log"
++      STATUS=1
++      continue
++    fi
++    # Not an authored case: left out, and the run judged by the others. libtest
++    # exits non-zero for it alone, so the summary says whether anything else
++    # failed; no summary at all means the run did not finish.
++    failed="$(grep -o '^test result: [A-Z]*\. [0-9]* passed; [0-9]* failed' "$WORK/run.log" \
++      | tail -n 1 | sed -n 's/.* \([0-9]*\) failed$/\1/p')"
++    if [ "$failed" = 1 ]; then
++      status=0
++    elif [ "$status" -eq 0 ]; then
++      status=1
++    fi
++    grep -v "^test $CANARY " "$WORK/run.log" > "$WORK/run.authored.log"
++    mv "$WORK/run.authored.log" "$WORK/run.log"
++  fi
++
++  [ "$status" -eq 0 ] || STATUS=1
++  record "$features" "$WORK/run.log" "$status"
++done
++
++write_report
++exit $STATUS
+diff --git a/tests/grain_embedded_modules_4c1e.rs b/tests/grain_embedded_modules_4c1e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee6fa3658a78f94e7e7e89a61c53040d7a269bf1
+--- /dev/null
++++ b/tests/grain_embedded_modules_4c1e.rs
+@@ -0,0 +1,1843 @@
++#![cfg(feature = "grain")]
++#![cfg(not(feature = "no_module"))]
++
++// The standard macros are spelled from the root (`::std::assert_eq!`). rhai's
++// crate root names something `std` (`extern crate no_std_compat as std`, under
++// `no_std`). That alias never reaches this crate, but the text alone does not
++// say so, and nothing can shadow this spelling.
++
++use rhai::grain::{Compiler, Program, Vm};
++use rhai::module_resolvers::{DummyModuleResolver, StaticModuleResolver};
++use rhai::{Dynamic, Engine, Module, Scope, AST};
++
++/// A script compiled into a module, the way a file module resolver makes one.
++fn script_module(engine: &Engine, source: &str) -> Module {
++    let ast = engine.compile(source).expect("module source must compile");
++    Module::eval_ast_as_new(Scope::new(), &ast, engine).expect("module must evaluate")
++}
++
++/// An engine whose resolver knows `modules`, each made by the engine as it
++/// stood with the modules before it.
++fn engine_with(modules: &[(&str, &str)]) -> Engine {
++    let mut engine = Engine::new();
++    let mut resolver = StaticModuleResolver::new();
++    engine.set_module_resolver(resolver.clone());
++    for (path, source) in modules {
++        let module = script_module(&engine, source);
++        resolver.insert(*path, module);
++        engine.set_module_resolver(resolver.clone());
++    }
++    engine
++}
++
++/// An engine whose modules are made the way a file module resolver makes
++/// them: each script's source is its path. Those whose paths are in `grain`
++/// are made by running the script compiled to Grain.
++#[cfg(not(feature = "no_function"))]
++#[cfg_attr(feature = "unchecked", allow(dead_code))]
++fn sourced_engine(modules: &[(&str, &str)], grain: &[&str]) -> Engine {
++    let mut engine = Engine::new();
++    let mut resolver = StaticModuleResolver::new();
++    engine.set_module_resolver(resolver.clone());
++    for (path, source) in modules {
++        let mut ast = engine.compile(source).expect("module source must compile");
++        ast.set_source(*path);
++        let module = if grain.contains(path) {
++            Module::eval_grain_as_new(Scope::new(), Compiler::new().compile(&ast), &engine)
++        } else {
++            Module::eval_ast_as_new(Scope::new(), &ast, &engine)
++        }
++        .expect("module must evaluate");
++        resolver.insert(*path, module);
++        engine.set_module_resolver(resolver.clone());
++    }
++    engine
++}
++
++/// `n`, and `m` importing it, as files would hold them.
++#[cfg(not(feature = "no_function"))]
++#[cfg_attr(feature = "unchecked", allow(dead_code))]
++const SOURCED: [(&str, &str); 2] = [("n", "fn g(x) {\n   x / 0 }\nfn g2(x) {\n  h(x)\n}\nfn h(x) {\n  x / 0\n}"), ("m", "import \"n\" as nn;\nfn f(x) {\n  nn::g(x) }")];
++
++/// Where a program runs once it has left the engine that compiled it: nothing
++/// there resolves any module path.
++fn device() -> Engine {
++    let mut engine = Engine::new();
++    engine.set_module_resolver(DummyModuleResolver::new());
++    engine
++}
++
++/// What a run produced: the result or error, and every variable it left.
++#[derive(Debug, PartialEq)]
++struct Outcome {
++    result: String,
++    scope: Vec<String>,
++}
++
++fn outcome(result: Result<Dynamic, Box<rhai::EvalAltResult>>, scope: &Scope) -> Outcome {
++    Outcome {
++        result: ::std::format!("{result:?}"),
++        scope: scope.iter_raw().map(|(name, constant, value)| ::std::format!("{name} {constant} {value:?}")).collect(),
++    }
++}
++
++fn self_contained(engine: &Engine, script: &str) -> AST {
++    engine.compile_into_self_contained(&Scope::new(), script).expect("script must compile")
++}
++
++/// The walker running the self-contained script where nothing resolves modules.
++fn walker(ast: &AST) -> Outcome {
++    let mut scope = Scope::new();
++    let result = device().eval_ast_with_scope::<Dynamic>(&mut scope, ast);
++    outcome(result, &scope)
++}
++
++/// A program read back from `bytes`, run on `engine`.
++fn loaded(engine: &Engine, bytes: &[u8]) -> Outcome {
++    let program = Program::read(bytes).expect("the artifact must load");
++    let mut scope = Scope::new();
++    let result = Vm::new(engine).eval_with_scope(&mut scope, &program);
++    outcome(result, &scope)
++}
++
++fn artifact(ast: &AST) -> Vec<u8> {
++    Compiler::new().compile(ast).write().expect("the program must be writable")
++}
++
++/// Compile `script` against `engine`'s modules, write it, read it back where
++/// nothing resolves modules, and compare with the walker.
++fn assert_travels(engine: &Engine, script: &str) -> Outcome {
++    let ast = self_contained(engine, script);
++    let expected = walker(&ast);
++    ::std::assert_eq!(loaded(&device(), &artifact(&ast)), expected, "script: {script}");
++    expected
++}
++
++#[test]
++fn embedded_modules_variables_travel() {
++    let mut modules = ::std::vec![(
++        "lib/values",
++        r#"
++            export const ANSWER = 42;
++            export let greeting = "hello";
++            export const FLAG = true;
++            export const LETTER = 'z';
++            export const NEGATIVE = -7;
++            export let nothing = ();
++            let hidden = 9;
++            export hidden as shown;
++            let private_one = 1;
++        "#,
++    )];
++    #[cfg(not(feature = "no_float"))]
++    modules.push(("lib/floats", "export const HALF = 0.5; export let third = 1.0 / 3.0;"));
++    #[cfg(not(feature = "no_index"))]
++    modules.push(("lib/arrays", "export const PRIMES = [2, 3, 5, 7]; export let nested = [[1], ['a', \"b\"], []];"));
++    #[cfg(not(feature = "no_object"))]
++    modules.push(("lib/maps", "export const POINT = #{ x: 1, y: #{ z: \"deep\" }, empty: #{} };"));
++    let engine = engine_with(&modules);
++
++    let outcome = assert_travels(
++        &engine,
++        r#"
++            import "lib/values" as v;
++            let a = v::ANSWER;
++            let g = v::greeting + " world";
++            const F = v::FLAG;
++            let c = v::LETTER;
++            let n = v::NEGATIVE;
++            let u = v::nothing;
++            let s = v::shown;
++            a + n + s
++        "#,
++    );
++    ::std::assert_eq!(outcome.result, "Ok(44)");
++
++    assert_travels(&engine, r#"import "lib/values" as v; v::private_one"#);
++
++    #[cfg(not(feature = "no_float"))]
++    assert_travels(&engine, r#"import "lib/floats" as f; let h = f::HALF; h + f::third"#);
++    #[cfg(not(feature = "no_index"))]
++    assert_travels(&engine, r#"import "lib/arrays" as a; let p = a::PRIMES; let n = a::nested; p[3] + len(n)"#);
++    #[cfg(not(feature = "no_object"))]
++    assert_travels(&engine, r#"import "lib/maps" as m; let p = m::POINT; p.y.z + p.x"#);
++
++    // Values keep their tags, inside an array too.
++    #[cfg(not(any(feature = "no_object", feature = "no_index")))]
++    {
++        let engine = engine_with(&[("lib/tagged", "let x = 1; x.tag = 42; export x;\nlet arr = [1, 2]; arr[1].tag = 7; export arr;")]);
++        ::std::assert_eq!(assert_travels(&engine, "import \"lib/tagged\" as m;\nm::x.tag").result, "Ok(42)");
++        ::std::assert_eq!(assert_travels(&engine, "import \"lib/tagged\" as m;\nm::arr[1].tag").result, "Ok(7)");
++        ::std::assert_eq!(assert_travels(&engine, "import \"lib/tagged\" as m;\nlet y = m::x;\ny.tag").result, "Ok(42)");
++
++        let engine = engine_with(&[("lib/deep_tags", "let v = 7; v.tag = 1; for i in 0..32 { v = [v]; v.tag = i + 2; } export v;")]);
++        ::std::assert_eq!(assert_travels(&engine, "import \"lib/deep_tags\" as m;\nm::v.tag").result, "Ok(33)");
++    }
++
++    // Values nested as deep as a script makes them.
++    #[cfg(not(feature = "no_index"))]
++    {
++        let engine = engine_with(&[("lib/deep", "let list = (); for i in 0..100 { list = [i, list]; } export list;")]);
++        ::std::assert_eq!(assert_travels(&engine, "import \"lib/deep\" as m;\nm::list[0] + m::list[1][0]").result, "Ok(197)");
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_functions_keep_their_environment() {
++    let engine = engine_with(&[
++        ("lib/units", "export const FACTOR = 3; fn convert(x) { x * global::FACTOR }"),
++        (
++            "lib/geometry",
++            r#"
++                import "lib/units" as units;
++                const HALF = 2;
++                export const SIDES = 4;
++                fn area(w, h) { scaled(w) * h / global::HALF }
++                fn area(w) { area(w, w) }
++                private fn scaled(w) { units::convert(w) }
++                fn fib(n) { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
++                fn describe(n) { `shape with ${n} sides` }
++            "#,
++        ),
++    ]);
++
++    let outcome = assert_travels(&engine, r#"import "lib/geometry" as g; let total = g::area(4, 6) + g::area(2) + g::fib(6); total"#);
++    ::std::assert_eq!(outcome.result, "Ok(50)");
++
++    assert_travels(&engine, r#"import "lib/geometry" as g; g::describe(g::SIDES)"#);
++    assert_travels(&engine, r#"import "lib/geometry" as g; g::units::convert(5) + g::units::FACTOR"#);
++    assert_travels(&engine, r#"import "lib/geometry" as g; g::scaled(1)"#);
++    assert_travels(&engine, r#"import "lib/units" as u; import "lib/geometry" as g; u::convert(g::area(1))"#);
++}
++
++#[test]
++fn embedded_modules_nest_at_any_depth() {
++    #[cfg(not(feature = "no_function"))]
++    let engine = engine_with(&[
++        ("deep/c", "export const C = 3; fn h(x) { x + global::C }"),
++        ("deep/b", r#"import "deep/c" as c; export const B = 20; fn g(x) { c::h(x) * 2 }"#),
++        ("deep/a", r#"import "deep/b" as b; export const A = 100; fn f(x) { b::g(x) + global::A }"#),
++    ]);
++    #[cfg(feature = "no_function")]
++    let engine = engine_with(&[("deep/c", "export const C = 3;"), ("deep/b", r#"import "deep/c" as c; export const B = 20;"#), ("deep/a", r#"import "deep/b" as b; export const A = 100;"#)]);
++
++    let outcome = assert_travels(&engine, r#"import "deep/a" as a; a::A + a::b::B + a::b::c::C"#);
++    ::std::assert_eq!(outcome.result, "Ok(123)");
++
++    #[cfg(not(feature = "no_function"))]
++    {
++        let outcome = assert_travels(&engine, r#"import "deep/a" as a; a::f(1) + a::b::c::h(1)"#);
++        ::std::assert_eq!(outcome.result, "Ok(112)");
++        assert_travels(&engine, r#"import "deep/a" as a; a::b::g(5) + a::b::c::C"#);
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_built_from_grain_programs_travel() {
++    let mut engine = engine_with(&[("grain/base", "export const STEP = 5; fn step(x) { x + global::STEP }")]);
++
++    let source = engine
++        .compile(
++            r#"
++                import "grain/base" as base;
++                const LIMIT = 30;
++                export const NAME = "counter";
++                fn count(x) { if x >= global::LIMIT { x } else { count(base::step(x)) } }
++                private fn secret() { 7 }
++                fn reveal() { secret() * 2 }
++            "#,
++        )
++        .expect("module source must compile");
++    let module = Module::eval_grain_as_new(Scope::new(), Compiler::new().compile(&source), &engine).expect("module must evaluate");
++
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("grain/counter", module);
++    engine.set_module_resolver(resolver);
++
++    let outcome = assert_travels(&engine, r#"import "grain/counter" as c; c::count(1) + c::reveal() + c::base::STEP"#);
++    ::std::assert_eq!(outcome.result, "Ok(50)");
++    assert_travels(&engine, r#"import "grain/counter" as c; c::NAME + "!""#);
++    assert_travels(&engine, r#"import "grain/counter" as c; c::secret()"#);
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_errors_match_the_walker() {
++    let engine = engine_with(&[
++        ("err/inner", "fn fail(x) { throw x * 2 }"),
++        (
++            "err/checks",
++            r#"
++                import "err/inner" as inner;
++                fn check(x) {
++                    if x > 10 { throw `too big: ${x}` }
++                    x
++                }
++                fn divide(a, b) { a / b }
++                fn nested(x) { inner::fail(x) }
++                fn missing() { no_such_function(1) }
++            "#,
++        ),
++    ]);
++
++    for script in [
++        r#"import "err/checks" as c; c::check(50)"#,
++        r#"import "err/checks" as c; c::divide(1, 0)"#,
++        r#"import "err/checks" as c; c::nested(4)"#,
++        r#"import "err/checks" as c; c::missing()"#,
++        r#"import "err/checks" as c; let r = 0; try { c::check(99) } catch (e) { r = e } r"#,
++        r#"import "err/checks" as c; let before = 1; c::check(5) + c::inner::fail(1)"#,
++    ] {
++        assert_travels(&engine, script);
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_call_depth_matches_the_walker() {
++    #[allow(unused_mut)]
++    let mut modules = ::std::vec![("depth/leaf", "fn deep(n) { if n == 0 { 0 } else { 1 + deep(n - 1) } }"), ("depth/mid", r#"import "depth/leaf" as leaf; fn via(n) { leaf::deep(n) }"#)];
++    #[cfg(not(feature = "no_index"))]
++    modules.push(("depth/each", "fn deep(n) { if n == 0 { 0 } else { map([n], |v| deep(v - 1))[0] + 1 } }"));
++    let engine = engine_with(&modules);
++
++    let mut device = device();
++    device.set_max_call_levels(10);
++
++    let mut results = Vec::new();
++    for n in 0..=12 {
++        #[allow(unused_mut)]
++        let mut scripts = ::std::vec![::std::format!(r#"import "depth/leaf" as l; l::deep({n})"#), ::std::format!(r#"import "depth/mid" as m; m::via({n})"#)];
++        // Each level through a native callback as well.
++        #[cfg(not(feature = "no_index"))]
++        scripts.push(::std::format!(r#"import "depth/each" as e; e::deep({n})"#));
++        for script in scripts {
++            let ast = self_contained(&engine, &script);
++            let mut scope = Scope::new();
++            let expected = outcome(device.eval_ast_with_scope::<Dynamic>(&mut scope, &ast), &scope);
++            ::std::assert_eq!(loaded(&device, &artifact(&ast)), expected, "script: {script}");
++            results.push(expected.result);
++        }
++    }
++
++    // Through the script's own function, called back by a module function
++    // through a pointer, directly or from a native callback.
++    #[allow(unused_mut)]
++    let mut callers = ::std::vec![("depth/app", "fn app2(f, n) { call(f, n) }")];
++    #[cfg(not(feature = "no_object"))]
++    callers.push(("depth/app_method", "fn app2(f, n) { f.call(n) }"));
++    #[cfg(not(feature = "no_index"))]
++    callers.push(("depth/app_map", "fn app2(f, n) { map([n], |x| call(f, x))[0] }"));
++    let engine = engine_with(&callers);
++    for (path, _) in &callers {
++        for n in 0..=8 {
++            let script = ::std::format!("import \"{path}\" as m;\nfn w(n) {{\n  if n <= 0 {{ 0 }} else {{ m::app2(Fn(\"w\"), n - 1) + 1 }}\n}}\nw({n})");
++            let ast = self_contained(&engine, &script);
++            let mut scope = Scope::new();
++            let expected = outcome(device.eval_ast_with_scope::<Dynamic>(&mut scope, &ast), &scope);
++            ::std::assert_eq!(loaded(&device, &artifact(&ast)), expected, "script: {script}");
++            results.push(expected.result);
++        }
++    }
++
++    // Both sides of the limit were reached.
++    ::std::assert!(results.iter().any(|r| r.starts_with("Ok(")));
++    ::std::assert!(results.iter().any(|r| r.contains("ErrorStackOverflow")));
++}
++
++#[test]
++fn embedded_modules_win_over_the_loading_engine() {
++    let engine = engine_with(&[("lib/values", "export const ANSWER = 42;")]);
++
++    let script = r#"import "lib/values" as a; import "lib/values" as b; { import "lib/values" as c; a::ANSWER + b::ANSWER + c::ANSWER }"#;
++    let outcome = assert_travels(&engine, script);
++    ::std::assert_eq!(outcome.result, "Ok(126)");
++
++    #[cfg(not(feature = "no_function"))]
++    assert_travels(&engine, r#"fn f() { import "lib/values" as v; v::ANSWER } f() + 1"#);
++
++    // An engine that would resolve the same path to something else.
++    let impostor = engine_with(&[("lib/values", "export const ANSWER = 0;")]);
++    let ast = self_contained(&engine, script);
++    ::std::assert_eq!(loaded(&impostor, &artifact(&ast)), walker(&ast));
++}
++
++#[derive(Debug, Clone)]
++struct Handle;
++
++/// A plugin module, registered lazily from its manifest.
++mod plugin {
++    use rhai::plugin::*;
++
++    #[export_module(manifest)]
++    pub mod kit {
++        pub fn double(x: rhai::INT) -> rhai::INT {
++            x * 2
++        }
++    }
++
++    pub fn module() -> Module {
++        Module::from_manifest(exported_manifest!(kit))
++    }
++}
++
++fn assert_refused(engine: &Engine, script: &str, path: &str) {
++    let program = Compiler::new().compile(&self_contained(engine, script));
++
++    let err = program.write().expect_err("the module cannot travel");
++    ::std::assert!(err.to_string().contains(path), "`{err}` must name `{path}`");
++
++    let err = program.write_stripped().err().expect("the module cannot travel stripped either");
++    ::std::assert!(err.to_string().contains(path), "`{err}` must name `{path}`");
++}
++
++#[test]
++fn embedded_modules_that_cannot_travel_are_refused() {
++    let mut native = Module::new();
++    native.set_native_fn("double", |x: rhai::INT| Ok(x * 2));
++
++    let mut handle = Module::new();
++    handle.set_var("socket", Handle);
++
++    // Plain variables, and a way of iterating a host type.
++    let mut iterates = Module::new();
++    iterates.set_var("start", 1 as rhai::INT);
++    iterates.set_iter(::std::any::TypeId::of::<Handle>(), |_| Box::new(::std::iter::empty::<Dynamic>()));
++
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("devices/native-io", native.clone());
++    resolver.insert("devices/handle", handle);
++    resolver.insert("devices/iterates", iterates);
++    resolver.insert("devices/plugin", plugin::module());
++
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver.clone());
++
++    // Reaches the native module through one of its own.
++    let wrapper = script_module(&engine, r#"import "devices/native-io" as io; export const WRAPPED = 1;"#);
++    resolver.insert("devices/wrapper", wrapper);
++
++    // Holds it as a sub-module it was given rather than one it imported.
++    let mut holder = Module::new();
++    holder.set_var("depth", 1 as rhai::INT);
++    holder.set_sub_module("inside", native);
++    resolver.insert("devices/holder", holder);
++
++    #[cfg(not(feature = "no_function"))]
++    {
++        let dynamic = script_module(&engine, "fn run(code) { eval(code) }");
++        resolver.insert("scripts/dynamic", dynamic);
++    }
++    // A closure it exports shares a variable with the module.
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    {
++        let counter = script_module(
++            &engine,
++            "let k = 0;
++export const c = || { k += 1; k };
++fn tick(f) { call(f) }",
++        );
++        resolver.insert("scripts/counter", counter);
++    }
++    // The same closure, held in an exported map, and in an exported array.
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    #[cfg(not(feature = "no_object"))]
++    resolver.insert("scripts/handlers-map", script_module(&engine, "let k = 0;\nexport const handlers = #{ inc: || { k += 1; k } };\nfn tick(f) { call(f) }"));
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    #[cfg(not(feature = "no_index"))]
++    resolver.insert("scripts/handlers-array", script_module(&engine, "let k = 0;\nexport const handlers = [|| { k += 1; k }];\nfn tick(f) { call(f) }"));
++    // The same closure, not exported: held in a constant its functions read.
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    resolver.insert("scripts/hidden-handler", script_module(&engine, "let k = 0;\nconst H = || { k += 1; k };\nfn tick() { call(global::H) }"));
++    // Host-type data the module does not export: held in a constant its
++    // functions read, alone or inside a value.
++    #[cfg(not(feature = "no_function"))]
++    {
++        let mut maker = Engine::new();
++        maker.register_fn("handle", || Handle);
++        resolver.insert("host/const", script_module(&maker, "const H = handle();\nfn f() { type_of(global::H) }"));
++        #[cfg(not(feature = "no_index"))]
++        resolver.insert("host/const-array", script_module(&maker, "const H = [1, handle()];\nfn f() { type_of(global::H[1]) }"));
++    }
++    // Host-type data inside a value the module exports.
++    #[cfg(not(feature = "no_index"))]
++    {
++        let mut inside = Module::new();
++        inside.set_var("sockets", Dynamic::from(::std::vec![Dynamic::from(1 as rhai::INT), Dynamic::from(Handle)]));
++        resolver.insert("devices/handle-array", inside);
++    }
++    engine.set_module_resolver(resolver);
++
++    assert_refused(&engine, r#"import "devices/native-io" as n; n::double(21)"#, "devices/native-io");
++    assert_refused(&engine, r#"import "devices/handle" as h; 1"#, "devices/handle");
++    assert_refused(&engine, r#"import "devices/iterates" as it; it::start"#, "devices/iterates");
++    assert_refused(&engine, r#"import "devices/plugin" as p; p::double(21)"#, "devices/plugin");
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    assert_refused(
++        &engine,
++        "import \"scripts/counter\" as m;
++let f = m::c;
++m::tick(f) + m::tick(f) * 10",
++        "scripts/counter",
++    );
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    #[cfg(not(feature = "no_object"))]
++    assert_refused(&engine, "import \"scripts/handlers-map\" as m;\n1", "scripts/handlers-map");
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    #[cfg(not(feature = "no_index"))]
++    assert_refused(&engine, "import \"scripts/handlers-array\" as m;\n1", "scripts/handlers-array");
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(not(feature = "no_closure"))]
++    assert_refused(&engine, "import \"scripts/hidden-handler\" as m;\nm::tick()", "scripts/hidden-handler");
++    assert_refused(&engine, r#"import "devices/wrapper" as w; w::WRAPPED"#, "devices/wrapper");
++    assert_refused(&engine, r#"import "devices/holder" as h; h::depth"#, "devices/holder");
++    #[cfg(not(feature = "no_function"))]
++    assert_refused(&engine, r#"import "scripts/dynamic" as d; d::run("1 + 1")"#, "scripts/dynamic");
++    #[cfg(not(feature = "no_function"))]
++    assert_refused(&engine, "import \"host/const\" as h;\nh::f()", "host/const");
++    #[cfg(not(any(feature = "no_function", feature = "no_index")))]
++    assert_refused(&engine, "import \"host/const-array\" as h;\nh::f()", "host/const-array");
++    #[cfg(not(feature = "no_index"))]
++    assert_refused(&engine, "import \"devices/handle-array\" as h;\n1", "devices/handle-array");
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_holding_closures_travel() {
++    // Closures, and pointers curried with plain values, that share no value
++    // with anything: not among what is refused.
++    let engine = engine_with(&[("lib/handlers", "fn add(a, b) { a + b }\nconst DOUBLE = |x| x * 2;\nconst TRIPLE = |x| x * 3;\nconst ADD5 = curry(Fn(\"add\"), 5);\nexport const SCALE = |x| x * 10;\nexport const ADD1 = curry(Fn(\"add\"), 1);\nfn run(x) {\n  call(global::DOUBLE, x) + call(global::TRIPLE, x) + call(global::ADD5, x)\n}")]);
++    let outcome = assert_travels(&engine, "import \"lib/handlers\" as h;\nh::run(4)");
++    ::std::assert_eq!(outcome.result, "Ok(29)");
++    let outcome = assert_travels(&engine, "import \"lib/handlers\" as h;\nlet p = h::ADD1;\nlet r = h::run(1);\nr + h::run(2)");
++    ::std::assert_eq!(outcome.result, "Ok(28)");
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_call_back_into_the_script() {
++    // The script's own closure, and a pointer to one of its functions, handed
++    // to a module function that calls it.
++    let engine = engine_with(&[("lib/apply", "fn apply(f, x) {\n  call(f, x)\n}")]);
++    let outcome = assert_travels(&engine, "import \"lib/apply\" as m;\nm::apply(|x| x * 2, 21)");
++    ::std::assert_eq!(outcome.result, "Ok(42)");
++    let outcome = assert_travels(&engine, "import \"lib/apply\" as m;\nfn dbl(x) { x * 2 }\nm::apply(Fn(\"dbl\"), 21)");
++    ::std::assert_eq!(outcome.result, "Ok(42)");
++
++    // A closure a module function hands to a native, failing there.
++    #[cfg(not(feature = "no_index"))]
++    {
++        let engine = engine_with(&[("lib/each", "fn bad(x) {\n  throw x\n}\nfn each(a) {\n  map(a, |v| bad(v))\n}")]);
++        let outcome = assert_travels(&engine, "import \"lib/each\" as m;\nm::each([1, 2])");
++        ::std::assert!(outcome.result.starts_with("Err("), "{outcome:?}");
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_count_against_the_module_limit() {
++    // One module allowed: the script's import takes it, and the one a module
++    // function makes is one too many.
++    let engine = engine_with(&[("lib/one", "export const X = 1;"), ("lib/two", "fn get() {\n  import \"lib/one\" as o;\n  o::X\n}")]);
++    let mut device = device();
++    device.set_max_modules(1);
++
++    // Through a module function, and at the top level, where the second of two
++    // imports is the one too many. With two allowed, the import a module
++    // function made still counts once it has returned, so the script's own
++    // import after it is the one too many.
++    for (limit, script) in [
++        (1, "import \"lib/two\" as t;\nt::get()"),
++        (1, "import \"lib/one\" as a;\n  import \"lib/one\" as b;\n1"),
++        (2, "import \"lib/two\" as t;\nlet a = t::get();\nimport \"lib/one\" as o;\na"),
++    ] {
++        device.set_max_modules(limit);
++        let ast = self_contained(&engine, script);
++        let mut scope = Scope::new();
++        let expected = outcome(device.eval_ast_with_scope::<Dynamic>(&mut scope, &ast), &scope);
++        ::std::assert!(expected.result.contains("ErrorTooManyModules"), "{expected:?}");
++        ::std::assert_eq!(loaded(&device, &artifact(&ast)), expected, "script: {script}");
++    }
++
++    // A path worked out by a module function that imports on the way: the
++    // limit is checked before the path is, so what working it out imports is
++    // not held against the import it is for.
++    let engine = engine_with(&[("lib/one", "export const X = 1;"), ("lib/three", "export const Z = 7;"), ("lib/two", "fn get() {\n  import \"lib/one\" as o;\n  \"lib/three\"\n}")]);
++    let script = "import \"lib/one\" as q;\nimport \"lib/three\" as a;\nimport \"lib/two\" as t;\nimport t::get() as z;\nz::Z";
++    let ast = self_contained(&engine, script);
++    for limit in [3, 4, 5] {
++        device.set_max_modules(limit);
++        let mut scope = Scope::new();
++        let expected = outcome(device.eval_ast_with_scope::<Dynamic>(&mut scope, &ast), &scope);
++        if limit == 4 {
++            ::std::assert_eq!(expected.result, "Ok(7)");
++        }
++        ::std::assert_eq!(loaded(&device, &artifact(&ast)), expected, "limit {limit}, script: {script}");
++    }
++}
++
++/// A module `depth` levels deep: each level holds the next as `s`, and the
++/// last holds `x`.
++fn chain(depth: usize) -> Module {
++    let mut module = Module::new();
++    module.set_var("x", 1 as rhai::INT);
++    for _ in 1..depth {
++        let mut outer = Module::new();
++        outer.set_sub_module("s", module);
++        module = outer;
++    }
++    module
++}
++
++fn chain_artifact(depth: usize) -> Vec<u8> {
++    let ast = self_contained(&chain_engine(depth), r#"import "chain" as c; 1"#);
++    ::std::assert_eq!(loaded(&device(), &artifact(&ast)), walker(&ast), "a chain {depth} deep");
++    artifact(&ast)
++}
++
++/// A module holding `v`: `1` wrapped `depth` times by `wrap`.
++fn nested_value_artifact(wrap: fn(Dynamic) -> Dynamic, depth: usize) -> Vec<u8> {
++    let mut value = Dynamic::from(1 as rhai::INT);
++    for _ in 0..depth {
++        value = wrap(value);
++    }
++    let mut module = Module::new();
++    module.set_var("v", value);
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("deep", module);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++
++    let ast = self_contained(&engine, r#"import "deep" as d; 1"#);
++    ::std::assert_eq!(loaded(&device(), &artifact(&ast)), walker(&ast), "a value {depth} deep");
++    artifact(&ast)
++}
++
++/// The bytes a chain `depth` levels deep would be written as, grown from the
++/// chains 2, 3 and 4 deep. An artifact's encoding is its writer's own, so this
++/// only works where one more level wraps the shallower chain in the same bytes
++/// each time; elsewhere there is nothing to grow, and `None` comes back.
++fn grown_chain(depth: usize) -> Option<Vec<u8>> {
++    grown([2, 3, 4].map(chain_artifact), depth)
++}
++
++/// The same, for any nesting whose artifacts 2, 3 and 4 levels deep show how
++/// the writer encodes one more level.
++fn grown([two, three, four]: [Vec<u8>; 3], depth: usize) -> Option<Vec<u8>> {
++    let prefix = two.iter().zip(&three).take_while(|(a, b)| a == b).count();
++    let room = two.len().min(three.len()) - prefix;
++    let suffix = two.iter().rev().zip(three.iter().rev()).take_while(|(a, b)| a == b).count().min(room);
++    let inner = &two[prefix..two.len() - suffix];
++    let wrapped = &three[prefix..three.len() - suffix];
++    if wrapped.len() <= inner.len() {
++        return None;
++    }
++
++    (0..=wrapped.len() - inner.len()).filter(|&at| &wrapped[at..at + inner.len()] == inner).find_map(|at| {
++        let (head, tail) = (&wrapped[..at], &wrapped[at + inner.len()..]);
++        let grow = |levels: usize| {
++            let mut bytes = three[..prefix].to_vec();
++            (0..levels).for_each(|_| bytes.extend_from_slice(head));
++            bytes.extend_from_slice(inner);
++            (0..levels).for_each(|_| bytes.extend_from_slice(tail));
++            bytes.extend_from_slice(&three[three.len() - suffix..]);
++            bytes
++        };
++        // The growth has to reproduce the chain the writer made 4 deep.
++        (grow(2) == four).then(|| grow(depth - 2))
++    })
++}
++
++#[test]
++fn embedded_modules_nested_too_deeply_are_refused_on_reading() {
++    let depth = 100_000;
++    match grown_chain(depth) {
++        // A reader that follows the nesting one call per level runs out of
++        // stack long before the end, and one that loads it all leaves a value
++        // that cannot be dropped without doing the same.
++        Some(bytes) => ::std::assert!(Program::read(&bytes).is_err(), "a chain {depth} deep must be refused"),
++        // Shown only with `--nocapture`: libtest reports this as a plain pass.
++        None => ::std::println!("skipped: one more level of nesting is not written as the same bytes each time, so no chain {depth} deep can be grown"),
++    }
++}
++
++#[test]
++fn embedded_modules_holding_values_nested_too_deeply_are_refused_on_reading() {
++    // Each way a value holds another: in an array, in an object map, or
++    // curried into a function pointer.
++    let mut kinds: ::std::vec::Vec<(&str, fn(Dynamic) -> Dynamic)> = ::std::vec::Vec::new();
++    #[cfg(not(feature = "no_index"))]
++    kinds.push(("array", |value| Dynamic::from(::std::vec![value])));
++    #[cfg(not(feature = "no_object"))]
++    kinds.push(("object map", |value| {
++        let mut map = rhai::Map::new();
++        map.insert("k".into(), value);
++        Dynamic::from(map)
++    }));
++    kinds.push(("curried pointer", |value| {
++        let mut pointer = rhai::FnPtr::new("f").expect("a valid function name");
++        pointer.add_curry(value);
++        Dynamic::from(pointer)
++    }));
++
++    let depth = 100_000;
++    for (kind, wrap) in kinds {
++        match grown([2, 3, 4].map(|levels| nested_value_artifact(wrap, levels)), depth) {
++            // The same holds for a value of a module: reading it one call per
++            // level, or loading it whole, takes the process down.
++            Some(bytes) => ::std::assert!(Program::read(&bytes).is_err(), "a value {depth} deep in {kind}s must be refused"),
++            None => ::std::println!("skipped: one more level of nesting is not written as the same bytes each time, so no value {depth} deep in {kind}s can be grown"),
++        }
++    }
++}
++
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_damaged_sections_never_panic() {
++    #[cfg(not(feature = "no_function"))]
++    let engine = engine_with(&[
++        ("dmg/inner", "export const X = 3; fn tri(v) { v * global::X }"),
++        ("dmg/outer", r#"import "dmg/inner" as i; const B = 2; export let s = "ok"; fn f(x) { i::tri(x) + global::B }"#),
++    ]);
++    #[cfg(not(feature = "no_function"))]
++    let script = r#"import "dmg/outer" as o; o::f(4) + o::i::X"#;
++
++    #[cfg(feature = "no_function")]
++    let engine = engine_with(&[("dmg/inner", "export const X = 3; export let t = \"three\";"), ("dmg/outer", r#"import "dmg/inner" as i; export let s = "ok"; export const N = 14;"#)]);
++    #[cfg(feature = "no_function")]
++    let script = r#"import "dmg/outer" as o; o::N + o::i::X"#;
++
++    let bytes = artifact(&self_contained(&engine, script));
++    ::std::assert_eq!(loaded(&device(), &bytes).result, "Ok(17)");
++
++    let mut runner = device();
++    runner.set_max_operations(10_000);
++
++    // Cut short anywhere, or with any bit flipped: refused or run, never a panic.
++    for len in 0..bytes.len() {
++        let run = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
++            if let Ok(program) = Program::read(&bytes[..len]) {
++                let _ = Vm::new(&runner).eval_with_scope(&mut Scope::new(), &program);
++            }
++        }));
++        ::std::assert!(run.is_ok(), "reading the first {len} bytes must not panic");
++    }
++
++    for index in 0..bytes.len() {
++        for bit in 0..8 {
++            let mut corrupt = bytes.clone();
++            corrupt[index] ^= 1 << bit;
++            let run = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
++                if let Ok(program) = Program::read(&corrupt) {
++                    let _ = Vm::new(&runner).eval_with_scope(&mut Scope::new(), &program);
++                }
++            }));
++            ::std::assert!(run.is_ok(), "flipping bit {bit} of byte {index} must not panic");
++        }
++    }
++}
++
++/// Modules `levels` deep, where every level imports the one below twice, so
++/// the bottom one is reached along 2^levels paths.
++fn lattice(levels: usize) -> Engine {
++    #[cfg(not(feature = "no_function"))]
++    let bottom = "export const X = 1;\nfn f(x) { x + global::X }";
++    #[cfg(feature = "no_function")]
++    let bottom = "export const X = 1;";
++    let mut sources = ::std::vec![("lattice/0".to_string(), bottom.to_string())];
++    for level in 1..=levels {
++        let below = level - 1;
++        #[cfg(not(feature = "no_function"))]
++        let functions = "fn f(x) { a::f(x) + b::f(x) }";
++        #[cfg(feature = "no_function")]
++        let functions = "";
++        sources.push((::std::format!("lattice/{level}"), ::std::format!("import \"lattice/{below}\" as a; import \"lattice/{below}\" as b; export const X = a::X + b::X; {functions}")));
++    }
++    let sources: Vec<_> = sources.iter().map(|(path, source)| (path.as_str(), source.as_str())).collect();
++    engine_with(&sources)
++}
++
++#[test]
++fn embedded_modules_reached_along_several_paths_are_written_once() {
++    #[cfg(not(feature = "no_function"))]
++    let script = |levels: usize| ::std::format!("import \"lattice/{levels}\" as top; import \"lattice/0\" as bottom; top::X + top::f(1) + bottom::X");
++    #[cfg(feature = "no_function")]
++    let script = |levels: usize| ::std::format!("import \"lattice/{levels}\" as top; import \"lattice/0\" as bottom; top::X + bottom::X");
++
++    let size = |levels: usize| {
++        let engine = lattice(levels);
++        let outcome = assert_travels(&engine, &script(levels));
++        ::std::assert!(outcome.result.starts_with("Ok("), "{levels} levels: {outcome:?}");
++        artifact(&self_contained(&engine, &script(levels))).len()
++    };
++
++    // Twice the levels reach the bottom module along 2^3 times the paths;
++    // written once each, the modules take twice the room at most.
++    let (three, six) = (size(3), size(6));
++    ::std::assert!(six < 2 * three, "3 levels take {three} bytes and 6 levels {six}");
++}
++
++#[test]
++fn embedded_modules_imported_by_the_script_and_a_module_are_written_once() {
++    // Heavy enough that a second copy cannot hide in the artifact's size.
++    #[cfg(not(feature = "no_function"))]
++    let heavy = ::std::format!(
++        "export const TEXT = \"{}\";
++fn g(x) {{ x + 1 }}",
++        "x".repeat(4096)
++    );
++    #[cfg(feature = "no_function")]
++    let heavy = ::std::format!("export const TEXT = \"{}\";", "x".repeat(4096));
++    #[cfg(not(feature = "no_function"))]
++    let users = [
++        (
++            "shared/a",
++            "import \"shared/b\" as b;
++export const ONE = 1;
++fn f(x) { b::g(x) * 10 }",
++        ),
++        (
++            "shared/c",
++            "import \"shared/b\" as b;
++export const TWO = 2;
++fn h(x) { b::g(x) + 100 }",
++        ),
++    ];
++    #[cfg(feature = "no_function")]
++    let users = [
++        (
++            "shared/a",
++            "import \"shared/b\" as b;
++export const ONE = 1;",
++        ),
++        (
++            "shared/c",
++            "import \"shared/b\" as b;
++export const TWO = 2;",
++        ),
++    ];
++    let engine = engine_with(&[("shared/b", heavy.as_str()), users[0], users[1]]);
++
++    let size = |script: &str| {
++        let outcome = assert_travels(&engine, script);
++        ::std::assert!(outcome.result.starts_with("Ok("), "{script}: {outcome:?}");
++        artifact(&self_contained(&engine, script)).len()
++    };
++
++    #[cfg(not(feature = "no_function"))]
++    let (alone, with_b, with_c) = (
++        size(
++            "import \"shared/a\" as a;
++a::f(1)",
++        ),
++        size(
++            "import \"shared/a\" as a;
++import \"shared/b\" as b;
++a::f(1) + b::g(2)",
++        ),
++        size(
++            "import \"shared/a\" as a;
++import \"shared/c\" as c;
++a::f(1) + c::h(2)",
++        ),
++    );
++    #[cfg(feature = "no_function")]
++    let (alone, with_b, with_c) = (
++        size(
++            "import \"shared/a\" as a;
++a::ONE",
++        ),
++        size(
++            "import \"shared/a\" as a;
++import \"shared/b\" as b;
++a::ONE",
++        ),
++        size(
++            "import \"shared/a\" as a;
++import \"shared/c\" as c;
++a::ONE + c::TWO",
++        ),
++    );
++
++    // The script importing `shared/b` itself, or another module importing it
++    // too, adds a path and a little code, not a second copy of it.
++    ::std::assert!(with_b < alone + 1024, "a alone takes {alone} bytes, a and b {with_b}");
++    ::std::assert!(with_c < alone + 1024, "a alone takes {alone} bytes, a and c {with_c}");
++}
++
++#[test]
++fn embedded_modules_arriving_as_separate_copies_are_written_once() {
++    let heavy = ::std::format!("export const TEXT = \"{}\";\nexport const K = 10;", "y".repeat(4096));
++    let size = |engine: &Engine, script: &str| {
++        let outcome = assert_travels(engine, script);
++        ::std::assert!(outcome.result.starts_with("Ok("), "{script}: {outcome:?}");
++        artifact(&self_contained(engine, script)).len()
++    };
++
++    // Files loaded afresh for every import: `b` reached three ways is three
++    // objects, and still one module.
++    let dir = ::std::env::temp_dir().join(::std::format!("embedded_modules_copies_{}", ::std::process::id()));
++    // Removed however the test ends.
++    struct Removed(::std::path::PathBuf);
++    impl Drop for Removed {
++        fn drop(&mut self) {
++            let _ = ::std::fs::remove_dir_all(&self.0);
++        }
++    }
++    let _removed = Removed(dir.clone());
++    ::std::fs::create_dir_all(&dir).expect("a temporary directory");
++    ::std::fs::write(dir.join("b.rhai"), &heavy).expect("b.rhai");
++    ::std::fs::write(dir.join("a.rhai"), "import \"b\" as b;\nexport const ONE = 1;").expect("a.rhai");
++    ::std::fs::write(dir.join("c.rhai"), "import \"b\" as b;\nexport const TWO = 2;").expect("c.rhai");
++    let mut resolver = rhai::module_resolvers::FileModuleResolver::new_with_path(&dir);
++    resolver.enable_cache(false);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    let once = size(&engine, "import \"a\" as a;\na::ONE + len(a::b::TEXT)");
++    let three_ways = size(&engine, "import \"a\" as a;\nimport \"c\" as c;\nimport \"b\" as b;\na::ONE + c::TWO + len(b::TEXT)");
++    ::std::assert!(three_ways < once + 1024, "b reached once takes {once} bytes, three ways {three_ways}");
++
++    // A module carried inside a module made from a program read back, and
++    // imported by the script as well: one holding its text in a variable, and
++    // one holding it in a function. Written stripped, a function's copy has no
++    // positions left, so it is the same module only when written whole.
++    #[allow(unused_mut)]
++    let mut carried = ::std::vec![(heavy.clone(), "len(g::i::TEXT)", &[false, true][..])];
++    #[cfg(not(feature = "no_function"))]
++    carried.push((::std::format!("fn text() {{ \"{}\" }}\nexport const K = 10;", "y".repeat(4096)), "len(g::i::text())", &[false][..]));
++    for (source, reach, strips) in &carried {
++        for &stripped in *strips {
++            let mut resolver = StaticModuleResolver::new();
++            resolver.insert("copies/0", script_module(&Engine::new(), source));
++            let mut engine = Engine::new();
++            engine.set_module_resolver(resolver.clone());
++            let program = Compiler::new().compile(&self_contained(&engine, "import \"copies/0\" as i;\nexport const K = i::K + 1;"));
++            let bytes = if stripped {
++                program.write_stripped().expect("the program must be writable").artifact
++            } else {
++                program.write().expect("the program must be writable")
++            };
++            let module = Module::eval_grain_as_new(Scope::new(), Program::read(&bytes).expect("the artifact must load").into_owned(), &device()).expect("the module must evaluate");
++            resolver.insert("copies/1", module);
++            engine.set_module_resolver(resolver);
++            let once = size(&engine, &::std::format!("import \"copies/1\" as g;\ng::K + {reach}"));
++            let twice = size(&engine, &::std::format!("import \"copies/1\" as g;\nimport \"copies/0\" as z;\ng::K + z::K + {reach}"));
++            ::std::assert!(twice < once + 1024, "copies/0 reached once takes {once} bytes, twice {twice} (stripped {stripped}, {reach})");
++        }
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_combined_from_several_scripts_travel() {
++    let engine = Engine::new();
++    let mut module = script_module(
++        &engine,
++        "const BASE = 6;
++fn six() { global::BASE }
++fn twice(x) { x * 2 }",
++    );
++    module.combine(script_module(
++        &engine,
++        "const BASE = 7;
++fn seven() { global::BASE }
++fn half(x) { x / 2 }",
++    ));
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("combined/m", module);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++
++    let outcome = assert_travels(
++        &engine,
++        "import \"combined/m\" as m;
++m::six() + m::seven() + m::twice(5) + m::half(8)",
++    );
++    ::std::assert_eq!(outcome.result, "Ok(27)");
++
++    // A module made by running Grain and one made by the walker, put
++    // together either way: the name both define means what it meant there.
++    let maker = Engine::new();
++    let grain = |source: &str| Module::eval_grain_as_new(Scope::new(), Compiler::new().compile(&maker.compile(source).expect("must compile")), &maker).expect("must evaluate");
++    let walked = |source: &str| script_module(&maker, source);
++    let mut combined = grain("fn seven() { 7 }");
++    combined.combine(walked("fn seven() { 0 }\nfn six() { 6 }"));
++    let mut filled = walked("fn seven() { 0 }\nfn six() { 6 }");
++    filled.fill_with(&grain("fn seven() { 7 }"));
++    // And the other way round: the Grain function wins where the module took it.
++    let mut taken = walked("fn seven() { 0 }\nfn six() { 6 }");
++    taken.combine(grain("fn seven() { 7 }"));
++    let mut kept = grain("fn seven() { 7 }");
++    kept.fill_with(&walked("fn seven() { 0 }\nfn six() { 0 }"));
++    kept.fill_with(&grain("fn six() { 6 }\nfn five() { 5 }"));
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("mixed/combined", combined);
++    resolver.insert("mixed/filled", filled);
++    resolver.insert("mixed/taken", taken);
++    resolver.insert("mixed/kept", kept);
++    #[cfg(not(feature = "no_object"))]
++    {
++        let mut methods = grain("fn int.tm() { 7 }");
++        methods.combine(walked("fn int.tm() { 0 }"));
++        resolver.insert("mixed/methods", methods);
++        let mut taken_methods = walked("fn int.tm() { 0 }");
++        taken_methods.combine(grain("fn int.tm() { 7 }"));
++        resolver.insert("mixed/taken_methods", taken_methods);
++    }
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    for path in ["mixed/combined", "mixed/filled"] {
++        let outcome = assert_travels(&engine, &::std::format!("import \"{path}\" as c;\nc::seven() * 10 + c::six()"));
++        ::std::assert_eq!(outcome.result, "Ok(6)", "{path}");
++    }
++    ::std::assert_eq!(assert_travels(&engine, "import \"mixed/taken\" as c;\nc::seven() * 10 + c::six()").result, "Ok(76)");
++    ::std::assert_eq!(assert_travels(&engine, "import \"mixed/kept\" as c;\nc::seven() * 100 + c::six() * 10 + c::five()").result, "Ok(705)");
++    #[cfg(not(feature = "no_object"))]
++    {
++        ::std::assert_eq!(assert_travels(&engine, "import \"mixed/methods\" as c;\n5.tm()").result, "Ok(0)");
++        ::std::assert_eq!(assert_travels(&engine, "import \"mixed/taken_methods\" as c;\n5.tm()").result, "Ok(7)");
++    }
++}
++
++#[test]
++fn embedded_modules_in_long_import_chains_travel() {
++    // Every module imports the next, as module files importing each other do.
++    let depth = 40;
++    let mut sources = ::std::vec![(::std::format!("chain/{depth}"), "export const X = 0;".to_string())];
++    for level in (0..depth).rev() {
++        sources.push((::std::format!("chain/{level}"), ::std::format!("import \"chain/{}\" as n; export const X = n::X + 1;", level + 1)));
++    }
++    let sources: Vec<_> = sources.iter().map(|(path, source)| (path.as_str(), source.as_str())).collect();
++    let engine = engine_with(&sources);
++
++    let outcome = assert_travels(&engine, "import \"chain/0\" as m; m::X");
++    ::std::assert_eq!(outcome.result, ::std::format!("Ok({depth})"));
++}
++
++#[test]
++fn embedded_modules_built_from_grain_programs_leave_their_top_level_code_behind() {
++    // The top-level code holds something only Rhai's walker evaluates; it ran
++    // when the module was made, and nothing that imports the module runs it again.
++    #[cfg(not(feature = "no_function"))]
++    let source = "let t = eval(\"40\");\nexport const v = t + 2;\nfn f() { 2 }";
++    #[cfg(feature = "no_function")]
++    let source = "let t = eval(\"40\");\nexport const v = t + 2;";
++
++    let engine = Engine::new();
++    let program = Compiler::new().compile(&engine.compile(source).expect("must compile"));
++    let module = Module::eval_grain_as_new(Scope::new(), program, &engine).expect("must evaluate");
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("grain/evaluated", module);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++
++    #[cfg(not(feature = "no_function"))]
++    {
++        let outcome = assert_travels(&engine, "import \"grain/evaluated\" as g; g::v + g::f()");
++        ::std::assert_eq!(outcome.result, "Ok(44)");
++    }
++    #[cfg(feature = "no_function")]
++    {
++        let outcome = assert_travels(&engine, "import \"grain/evaluated\" as g; g::v");
++        ::std::assert_eq!(outcome.result, "Ok(42)");
++    }
++
++    // The same with a method for a receiver type among its functions.
++    #[cfg(not(any(feature = "no_function", feature = "no_object")))]
++    {
++        let maker = Engine::new();
++        let program = Compiler::new().compile(
++            &maker
++                .compile("let t = eval(\"40\");\nexport const v = t + 2;\nfn f() { 2 }\nfn int.doubled() { this * 2 }")
++                .expect("must compile"),
++        );
++        let module = Module::eval_grain_as_new(Scope::new(), program, &maker).expect("must evaluate");
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("grain/methods", module);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        let outcome = assert_travels(&engine, "import \"grain/methods\" as g;\ng::v + g::f() + 3.doubled()");
++        ::std::assert_eq!(outcome.result, "Ok(50)");
++    }
++}
++
++/// Programs that fail inside the functions of modules they carry: the engine
++/// that makes the modules, and the script.
++#[cfg(not(feature = "no_function"))]
++#[cfg_attr(feature = "unchecked", allow(dead_code))]
++fn failing_in_modules() -> Vec<(&'static str, Engine, &'static str)> {
++    let mut cases = ::std::vec![
++        ("in a module function", engine_with(&[("fail/m", "let pad = 0;\nfn half(x) {\n    x / 0\n}")]), "import \"fail/m\" as m;\nlet y = 1;\nm::half(4)",),
++        (
++            "through a module it imports",
++            engine_with(&[("fail/inner", "fn boom(x) {\n  x % 0\n}"), ("fail/outer", "import \"fail/inner\" as i;\n\nfn relay(x) {\n    i::boom(x + 1)\n}"),]),
++            "import \"fail/outer\" as o;\no::relay(1)",
++        ),
++        ("in a module and in the script both", engine_with(&[("fail/m", "fn half(x) {\n    x / 0\n}")]), "fn twice(v) {\n  m::half(v) * 2\n}\nimport \"fail/m\" as m;\ntwice(3)",),
++        (
++            "in a private function the module calls",
++            engine_with(&[("fail/private", "fn f(x) {\n  check(x)\n}\nprivate fn check(x) {\n  if x < 0 { throw \"negative\" }\n  x\n}")]),
++            "import \"fail/private\" as p;\np::f(-1)",
++        ),
++        (
++            "in a module function calling itself",
++            engine_with(&[("fail/recursive", "fn down(x) {\n  if x > 0 { down(x - 1) } else { throw \"done\" }\n}")]),
++            "import \"fail/recursive\" as r;\nr::down(2)",
++        ),
++    ];
++    #[cfg(not(feature = "no_index"))]
++    cases.push((
++        "in a chain step inside a module function",
++        engine_with(&[("fail/pick", "fn pick(i) {\n  let k = [1, 2];\n  k[i]\n}")]),
++        "import \"fail/pick\" as p;\nlet at = [0, 9];\np::pick(at[1])",
++    ));
++    #[cfg(not(feature = "no_index"))]
++    cases.push((
++        "in an import whose path a module function indexes to a number",
++        engine_with(&[("fail/numbered", "fn fc(a) {\n  import a[0] as b;\n  1\n}")]),
++        "import \"fail/numbered\" as m;\nm::fc([5])",
++    ));
++    #[cfg(not(feature = "no_index"))]
++    cases.push((
++        "in an import whose path a module function indexes",
++        engine_with(&[("fail/indexer", "fn fb(a) {\n  import a[0] as b;\n  b::x\n}")]),
++        "import \"fail/indexer\" as m;\nm::fb([\"fail/missing\"])",
++    ));
++    cases.push((
++        "in an import a module function makes",
++        engine_with(&[("fail/importer", "fn fa(x) {\n  import \"fail/missing\" as b;\n  b::fb(x)\n}")]),
++        "import \"fail/importer\" as a;\na::fa(3)",
++    ));
++    cases.push(("in a module built from a Grain program", grain_built_failing(), "import \"fail/grain\" as g;\n\ng::third(0)"));
++    cases.push(("in a module made from a program read back", read_back_generations(false), "import \"gen/3\" as g;\n\ng::fail(1)"));
++    cases.push(("through a module a module imports", sourced_engine(&SOURCED, &[]), "import \"m\" as m;\nm::nn::g(2)"));
++    cases.push((
++        "in an import whose computed path names no module",
++        engine_with(&[("lib/values", "export const X = 1;")]),
++        "import \"lib/values\" as v;
++let p = \"nowhere\";
++import p as w;
++1",
++    ));
++    cases.push((
++        "in an import a module function makes from a computed path",
++        engine_with(&[(
++            "fail/computed",
++            "fn fd(p) {
++  import p as w;
++  1
++}",
++        )]),
++        "import \"fail/computed\" as m;
++m::fd(\"nowhere\")",
++    ));
++    #[cfg(not(feature = "no_index"))]
++    cases.push((
++        "in an import whose path is indexed to a number",
++        engine_with(&[("lib/values", "export const X = 1;")]),
++        "import \"lib/values\" as v;
++let a = [42];
++import a[0] as w;
++1",
++    ));
++    #[cfg(not(feature = "no_object"))]
++    cases.push((
++        "in an import whose path is a property holding a number",
++        engine_with(&[("lib/values", "export const X = 1;")]),
++        "import \"lib/values\" as v;
++let m = #{ p: 42 };
++import m.p as w;
++1",
++    ));
++    cases
++}
++
++/// An engine whose module was built by running a Grain program.
++#[cfg(not(feature = "no_function"))]
++#[cfg_attr(feature = "unchecked", allow(dead_code))]
++fn grain_built_failing() -> Engine {
++    let mut engine = Engine::new();
++    let ast = engine.compile("export const N = 3;\nfn third(x) {\n    N / x\n}").expect("must compile");
++    let program = Compiler::new().compile(&ast);
++    let module = Module::eval_grain_as_new(Scope::new(), program, &engine).expect("must evaluate");
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("fail/grain", module);
++    engine.set_module_resolver(resolver);
++    engine
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_report_faults_where_the_walker_does() {
++    for (what, engine, script) in failing_in_modules() {
++        let ast = self_contained(&engine, script);
++        let expected = walker(&ast);
++        ::std::assert!(expected.result.starts_with("Err("), "{what}: {expected:?}");
++        ::std::assert_eq!(loaded(&device(), &artifact(&ast)), expected, "{what}");
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_positions_come_back_with_the_sidecar() {
++    // Written stripped, read back, and given its sidecar again: a fault inside
++    // a module function, one made from a script and one made by running Grain,
++    // reports where the walker reports it.
++    let comes_back = |what: &str, engine: &Engine, script: &str| {
++        let ast = self_contained(engine, script);
++        let expected = walker(&ast);
++        let stripped = Compiler::new().compile(&ast).write_stripped().expect("the program must be writable");
++        let mut program = Program::read(&stripped.artifact).expect("the artifact must load");
++        program.attach_positions(&stripped.sidecar).expect("its own sidecar must attach");
++        let mut scope = Scope::new();
++        let result = Vm::new(&device()).eval_with_scope(&mut scope, &program);
++        ::std::assert_eq!(outcome(result, &scope), expected, "{what}");
++    };
++    let engine = sourced_engine(&[("lib/m", "fn f(x) {\n  x / 0\n}"), ("lib/g", "fn f(x) {\n  x / 0\n}")], &["lib/g"]);
++    for path in ["lib/m", "lib/g"] {
++        comes_back(path, &engine, &::std::format!("import \"{path}\" as m;\nlet a = 1;\nm::f(2)"));
++    }
++
++    // Several modules carried at once, each failing in turn: the positions
++    // in every one of them come back, not only in the first.
++    let engine = sourced_engine(&[("lib/a", "fn f(x) {\n  x / 0\n}"), ("lib/b", "fn pad() { 0 }\n\nfn g(x) {\n  x % 0\n}")], &[]);
++    for call in ["a::f(2)", "b::g(2)"] {
++        comes_back(call, &engine, &::std::format!("import \"lib/a\" as a;\nimport \"lib/b\" as b;\n{call}"));
++    }
++    for (what, engine, script) in failing_in_modules() {
++        comes_back(what, &engine, script);
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_name_each_frame_after_its_own_module() {
++    for grain in [&[][..], &["m"], &["n"], &["m", "n"]] {
++        let engine = sourced_engine(&SOURCED, grain);
++        for script in ["import \"m\" as m;\nm::nn::g(2)", "import \"m\" as m;\nm::f(2)", "import \"n\" as n;\nn::g2(2)", "import \"m\" as m;\nlet a = 1;\nm::nn::g2(2)"] {
++            assert_travels(&engine, script);
++        }
++    }
++}
++
++/// Modules three generations deep, `gen/1` to `gen/3`, each made by running a
++/// program read back from an artifact, written whole or `stripped`, that
++/// carries the generation below it. Where they are made nothing resolves
++/// module paths, so only the artifact can supply that import.
++#[cfg_attr(feature = "unchecked", allow(dead_code))]
++fn read_back_generations(stripped: bool) -> Engine {
++    #[cfg(not(feature = "no_function"))]
++    let bottom = "export const K = 10;\nfn f(x) {\n  x + global::K\n}\nfn fail(x) {\n  x / 0\n}";
++    #[cfg(feature = "no_function")]
++    let bottom = "export const K = 10;";
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("gen/0", script_module(&Engine::new(), bottom));
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver.clone());
++
++    for generation in 1..=3 {
++        let below = generation - 1;
++        #[cfg(not(feature = "no_function"))]
++        let source = ::std::format!("import \"gen/{below}\" as i;\nexport const K = i::K + 1;\nfn f(x) {{\n  i::f(x) + 1\n}}\nfn fail(x) {{\n  i::fail(x)\n}}");
++        #[cfg(feature = "no_function")]
++        let source = ::std::format!("import \"gen/{below}\" as i;\nexport const K = i::K + 1;");
++        let program = Compiler::new().compile(&self_contained(&engine, &source));
++        let bytes = if stripped {
++            program.write_stripped().expect("the program must be writable").artifact
++        } else {
++            program.write().expect("the program must be writable")
++        };
++        let program = Program::read(&bytes).expect("the artifact must load").into_owned();
++        let module = Module::eval_grain_as_new(Scope::new(), program, &device()).expect("the module must evaluate");
++        resolver.insert(::std::format!("gen/{generation}"), module);
++        engine.set_module_resolver(resolver.clone());
++    }
++    engine
++}
++
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_made_from_programs_read_back_travel() {
++    for stripped in [false, true] {
++        let engine = read_back_generations(stripped);
++        let outcome = assert_travels(&engine, "import \"gen/3\" as g;\ng::K + g::i::K");
++        ::std::assert_eq!(outcome.result, "Ok(25)");
++        #[cfg(not(feature = "no_function"))]
++        {
++            let outcome = assert_travels(&engine, "import \"gen/3\" as g;\ng::f(1) + g::K");
++            ::std::assert_eq!(outcome.result, "Ok(27)");
++            let outcome = assert_travels(&engine, "import \"gen/3\" as g;\ng::i::i::f(5)");
++            ::std::assert_eq!(outcome.result, "Ok(16)");
++            assert_travels(&engine, "import \"gen/3\" as g;\nlet a = 1;\ng::fail(2)");
++        }
++    }
++}
++
++/// An engine whose module `chain` is [`chain`] of `depth`.
++fn chain_engine(depth: usize) -> Engine {
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("chain", chain(depth));
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    engine
++}
++
++#[test]
++fn embedded_modules_nested_hundreds_deep_travel() {
++    // Within the 256 levels allowed, counted by modules, by the steps between
++    // them, or with the importing script as one more level.
++    for depth in [200, 255] {
++        let outcome = assert_travels(&chain_engine(depth), "import \"chain\" as c;\n1");
++        ::std::assert_eq!(outcome.result, "Ok(1)", "a chain {depth} deep");
++    }
++}
++
++/// Around the 256 levels allowed, where counting them may differ by one:
++/// whatever `write` accepts reads back and runs as the walker runs it, and
++/// once a depth is refused, every deeper one is refused too.
++fn assert_written_depths_read_back(what: &str, engine_at: impl Fn(usize) -> Engine, script: &str) {
++    let mut refused_at = None;
++    for depth in 250..=262 {
++        let ast = self_contained(&engine_at(depth), script);
++        match Compiler::new().compile(&ast).write() {
++            Ok(bytes) => {
++                ::std::assert_eq!(refused_at, None, "{what}: {depth} levels written, though {refused_at:?} were refused");
++                ::std::assert_eq!(loaded(&device(), &bytes), walker(&ast), "{what}: {depth} levels written must read back");
++            }
++            Err(_) => {
++                refused_at.get_or_insert(depth);
++            }
++        }
++    }
++    ::std::assert!(refused_at.is_some(), "{what}: 262 levels must be refused");
++}
++
++/// An engine whose module `deep/value` holds `v`: `1` wrapped `depth` times.
++fn value_engine(wrap: fn(Dynamic) -> Dynamic, depth: usize) -> Engine {
++    let mut value = Dynamic::from(1 as rhai::INT);
++    for _ in 0..depth {
++        value = wrap(value);
++    }
++    let mut module = Module::new();
++    module.set_var("v", value);
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("deep/value", module);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    engine
++}
++
++#[test]
++fn embedded_modules_written_at_the_depth_limit_read_back() {
++    assert_written_depths_read_back("a module chain", chain_engine, "import \"chain\" as c;\n1");
++
++    #[allow(unused_mut)]
++    let mut kinds: ::std::vec::Vec<(&str, fn(Dynamic) -> Dynamic)> = ::std::vec::Vec::new();
++    #[cfg(not(feature = "no_index"))]
++    kinds.push(("arrays", |v| Dynamic::from(::std::vec![v])));
++    #[cfg(not(feature = "no_object"))]
++    kinds.push(("object maps", |v| {
++        let mut map = rhai::Map::new();
++        map.insert("k".into(), v);
++        Dynamic::from(map)
++    }));
++    kinds.push(("curried pointers", |v| {
++        let mut pointer = rhai::FnPtr::new("f").expect("a valid name");
++        pointer.add_curry(v);
++        Dynamic::from(pointer)
++    }));
++    for (kind, wrap) in kinds {
++        assert_written_depths_read_back(kind, |depth| value_engine(wrap, depth), "import \"deep/value\" as d;\nlet v = d::v;\n1");
++    }
++}
++
++#[test]
++fn embedded_modules_nested_past_the_limit_are_refused() {
++    // Past the 256 levels allowed, however they are counted: refused, under the
++    // path it is imported by.
++    for depth in [258, 300] {
++        assert_refused(&chain_engine(depth), "import \"chain\" as c;\n1", "chain");
++    }
++
++    // A value nesting arrays within the limit travels; one past it is refused,
++    // however the levels are counted.
++    #[cfg(not(feature = "no_index"))]
++    for (depth, travels) in [(254, true), (258, false)] {
++        let mut value = Dynamic::from(1 as rhai::INT);
++        for _ in 0..depth {
++            value = Dynamic::from(::std::vec![value]);
++        }
++        let mut module = Module::new();
++        module.set_var("v", value);
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("deep/value", module);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        if travels {
++            assert_travels(&engine, "import \"deep/value\" as d;\nlet v = d::v;\n1");
++        } else {
++            assert_refused(&engine, "import \"deep/value\" as d;\n1", "deep/value");
++        }
++    }
++
++    // The same through object maps, and through what a pointer has curried.
++    #[cfg_attr(all(feature = "no_index", feature = "no_object"), allow(unused_variables))]
++    let refuse_value = |path: &str, value: Dynamic| {
++        let mut module = Module::new();
++        module.set_var("v", value);
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert(path, module);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        assert_refused(&engine, &::std::format!("import \"{path}\" as d;\n1"), path);
++    };
++    #[cfg(not(feature = "no_object"))]
++    {
++        let mut value = Dynamic::from(1 as rhai::INT);
++        for _ in 0..300 {
++            let mut map = rhai::Map::new();
++            map.insert("k".into(), value);
++            value = Dynamic::from(map);
++        }
++        refuse_value("deep/map", value);
++    }
++    #[cfg(not(feature = "no_index"))]
++    {
++        let mut value = Dynamic::from(1 as rhai::INT);
++        for _ in 0..300 {
++            value = Dynamic::from(::std::vec![value]);
++        }
++        let mut pointer = rhai::FnPtr::new("f").expect("a valid name");
++        pointer.add_curry(value);
++        refuse_value("deep/curried", Dynamic::from(pointer));
++    }
++
++    // The same in a constant the module's functions read, which the module
++    // holds as much as its variables.
++    #[cfg(not(any(feature = "no_index", feature = "no_function")))]
++    assert_refused(&engine_with(&[("deep/const", "let v = 1;\nfor i in 0..300 { v = [v]; }\nconst D = v;\nfn f() { len(global::D) }")]), "import \"deep/const\" as d;\nd::f()", "deep/const");
++
++    // A chain short enough alone, also held four levels deeper by another
++    // module: refused under the deeper path, whichever path comes first.
++    let shallow = chain(254);
++    let mut deep = Module::new();
++    deep.set_sub_module("x", shallow.clone());
++    for _ in 0..3 {
++        let mut outer = Module::new();
++        outer.set_sub_module("s", deep);
++        deep = outer;
++    }
++    for (shallow_path, deep_path) in [("order/first", "order/second"), ("order/second", "order/first")] {
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert(shallow_path, shallow.clone());
++        resolver.insert(deep_path, deep.clone());
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        let script = ::std::format!("import \"{shallow_path}\" as x;\nimport \"{deep_path}\" as y;\n1");
++        assert_refused(&engine, &script, deep_path);
++
++        // And only that path: the shallow one can be written.
++        let program = Compiler::new().compile(&self_contained(&engine, &script));
++        let errors = [program.write().err(), program.write_stripped().err()];
++        for err in errors.iter().flatten() {
++            ::std::assert!(!err.to_string().contains(shallow_path), "`{err}` must not name `{shallow_path}`");
++        }
++    }
++}
++
++#[test]
++fn embedded_modules_that_only_look_alike_are_kept_apart() {
++    // The same code imported under two paths: two modules, each failing under
++    // its own name.
++    #[cfg(not(feature = "no_function"))]
++    {
++        let engine = engine_with(&[("alike/first", "fn f(x) {\n  throw x\n}"), ("alike/second", "fn f(x) {\n  throw x\n}")]);
++        let outcome = assert_travels(&engine, "import \"alike/first\" as a;\nimport \"alike/second\" as b;\nb::f(1)");
++        ::std::assert!(outcome.result.contains("alike/second"), "{outcome:?}");
++    }
++
++    // Modules with the same names in them but different values.
++    let mut p = Module::new();
++    p.set_var("x", 1 as rhai::INT);
++    let mut q = Module::new();
++    q.set_var("x", 2 as rhai::INT);
++    let mut holder = Module::new();
++    holder.set_sub_module("p", p);
++    holder.set_sub_module("q", q);
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("alike/values", holder);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    let outcome = assert_travels(&engine, "import \"alike/values\" as h;\nh::p::x * 10 + h::q::x");
++    ::std::assert_eq!(outcome.result, "Ok(12)");
++
++    // The same values under different names; one sub-module under different
++    // names; and different sub-modules under one name.
++    let leaf = |value: rhai::INT| {
++        let mut module = Module::new();
++        module.set_var("x", value);
++        module
++    };
++    let mut named_x = Module::new();
++    named_x.set_var("x", 1 as rhai::INT);
++    let mut named_y = Module::new();
++    named_y.set_var("y", 1 as rhai::INT);
++    let mut first = Module::new();
++    first.set_sub_module("first", leaf(1));
++    let mut second = Module::new();
++    second.set_sub_module("second", leaf(1));
++    let mut holds_one = Module::new();
++    holds_one.set_sub_module("s", leaf(1));
++    let mut holds_two = Module::new();
++    holds_two.set_sub_module("s", leaf(2));
++    let mut holder = Module::new();
++    holder.set_sub_module("p", named_x);
++    holder.set_sub_module("q", named_y);
++    holder.set_sub_module("a", first);
++    holder.set_sub_module("b", second);
++    holder.set_sub_module("c", holds_one);
++    holder.set_sub_module("d", holds_two);
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("alike/names", holder);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    let outcome = assert_travels(&engine, "import \"alike/names\" as h;\nh::p::x * 10 + h::q::y");
++    ::std::assert_eq!(outcome.result, "Ok(11)");
++    let outcome = assert_travels(&engine, "import \"alike/names\" as h;\nh::a::first::x * 10 + h::b::second::x");
++    ::std::assert_eq!(outcome.result, "Ok(11)");
++    let outcome = assert_travels(&engine, "import \"alike/names\" as h;\nh::c::s::x * 10 + h::d::s::x");
++    ::std::assert_eq!(outcome.result, "Ok(12)");
++
++    // A sub-module `x` and a variable `x` holding `()`.
++    let mut inner = Module::new();
++    inner.set_var("y", 5 as rhai::INT);
++    let mut with_module = Module::new();
++    with_module.set_sub_module("x", inner);
++    let mut with_unit = Module::new();
++    with_unit.set_var("x", Dynamic::UNIT);
++    let mut holder = Module::new();
++    holder.set_sub_module("a", with_module);
++    holder.set_sub_module("b", with_unit);
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("alike/kinds_of_x", holder);
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    ::std::assert_eq!(assert_travels(&engine, "import \"alike/kinds_of_x\" as h;\nh::b::x").result, "Ok(())");
++    ::std::assert_eq!(assert_travels(&engine, "import \"alike/kinds_of_x\" as h;\nh::a::x::y").result, "Ok(5)");
++
++    // Functions with the same code, reading different constants of their own.
++    #[cfg(not(feature = "no_function"))]
++    {
++        let maker = Engine::new();
++        let mut holder = Module::new();
++        holder.set_sub_module("one", script_module(&maker, "const K = 1;\nfn k() { global::K }"));
++        holder.set_sub_module("two", script_module(&maker, "const K = 2;\nfn k() { global::K }"));
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/constants", holder);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        let outcome = assert_travels(&engine, "import \"alike/constants\" as g;\ng::one::k() * 10 + g::two::k()");
++        ::std::assert_eq!(outcome.result, "Ok(12)");
++
++        // Functions with the same body under different names, and functions
++        // reaching different modules under the same alias.
++        let maker = engine_with(&[("alike/leaf1", "export const X = 1;"), ("alike/leaf2", "export const X = 2;")]);
++        let mut holder = Module::new();
++        holder.set_sub_module("f", script_module(&maker, "fn f() { 1 }"));
++        holder.set_sub_module("g", script_module(&maker, "fn g() { 1 }"));
++        holder.set_sub_module("one", script_module(&maker, "import \"alike/leaf1\" as a;\nfn x() { a::X }"));
++        holder.set_sub_module("two", script_module(&maker, "import \"alike/leaf2\" as a;\nfn x() { a::X }"));
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/functions", holder);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        let outcome = assert_travels(&engine, "import \"alike/functions\" as h;\nh::f::f() * 10 + h::g::g()");
++        ::std::assert_eq!(outcome.result, "Ok(11)");
++        let outcome = assert_travels(&engine, "import \"alike/functions\" as h;\nh::one::x() * 10 + h::two::x()");
++        ::std::assert_eq!(outcome.result, "Ok(12)");
++
++        // The same code with an environment and without one; one sub-module
++        // with functions reaching different modules under its alias; and
++        // equal constants under different names.
++        let source = "fn d1(x) {\n  d2(x) + 1\n}\nfn d2(x) { x * 3 }";
++        let mut one = script_module(&maker, "import \"alike/leaf1\" as a;\nfn x() { a::X }");
++        let mut two = script_module(&maker, "import \"alike/leaf2\" as a;\nfn x() { a::X }");
++        let common = script_module(&maker, "export const X = 0;");
++        one.set_sub_module("a", common.clone());
++        two.set_sub_module("a", common);
++        let mut holder = Module::new();
++        holder.set_sub_module("bound", script_module(&maker, source));
++        #[cfg(feature = "internals")]
++        holder.set_sub_module("free", maker.compile(source).expect("must compile").shared_lib().as_ref().clone());
++        holder.set_sub_module("c1", one);
++        holder.set_sub_module("c2", two);
++        holder.set_sub_module("k", script_module(&maker, "const K = 1;\nfn k() { global::K }"));
++        holder.set_sub_module("j", script_module(&maker, "const J = 1;\nfn k() { global::K }"));
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/kinds", holder);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        #[cfg(feature = "internals")]
++        {
++            let outcome = assert_travels(&engine, "import \"alike/kinds\" as h;\nfn d2(x) { x * 1000 }\nh::bound::d1(2) * 10000 + h::free::d1(2)");
++            ::std::assert_eq!(outcome.result, "Ok(72001)");
++        }
++        let outcome = assert_travels(&engine, "import \"alike/kinds\" as h;\nh::c1::x() * 10 + h::c2::x()");
++        ::std::assert_eq!(outcome.result, "Ok(12)");
++
++        // The same two modules imported in the same order, under swapped aliases.
++        let mut one = script_module(&maker, "import \"alike/leaf1\" as a;\nimport \"alike/leaf2\" as b;\nfn x() { a::X }");
++        let mut two = script_module(&maker, "import \"alike/leaf1\" as b;\nimport \"alike/leaf2\" as a;\nfn x() { a::X }");
++        let common = script_module(&maker, "export const X = 0;");
++        for module in [&mut one, &mut two] {
++            module.set_sub_module("a", common.clone());
++            module.set_sub_module("b", common.clone());
++        }
++        let mut holder = Module::new();
++        holder.set_sub_module("one", one);
++        holder.set_sub_module("two", two);
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/renamed", holder);
++        let mut renamed = Engine::new();
++        renamed.set_module_resolver(resolver);
++        let outcome = assert_travels(&renamed, "import \"alike/renamed\" as h;\nh::one::x() * 10 + h::two::x()");
++        ::std::assert_eq!(outcome.result, "Ok(12)");
++
++        // The same two modules imported under swapped aliases.
++        let mut one = script_module(&maker, "import \"alike/leaf1\" as a;\nimport \"alike/leaf2\" as b;\nfn x() { a::X }");
++        let mut two = script_module(&maker, "import \"alike/leaf2\" as a;\nimport \"alike/leaf1\" as b;\nfn x() { a::X }");
++        let common = script_module(&maker, "export const X = 0;");
++        for module in [&mut one, &mut two] {
++            module.set_sub_module("a", common.clone());
++            module.set_sub_module("b", common.clone());
++        }
++        let mut holder = Module::new();
++        holder.set_sub_module("one", one);
++        holder.set_sub_module("two", two);
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/swapped", holder);
++        let mut swapped = Engine::new();
++        swapped.set_module_resolver(resolver);
++        let outcome = assert_travels(&swapped, "import \"alike/swapped\" as h;\nh::one::x() * 10 + h::two::x()");
++        ::std::assert_eq!(outcome.result, "Ok(12)");
++        ::std::assert_eq!(assert_travels(&engine, "import \"alike/kinds\" as h;\nh::k::k()").result, "Ok(1)");
++        let outcome = assert_travels(&engine, "import \"alike/kinds\" as h;\nh::j::k()");
++        ::std::assert!(outcome.result.starts_with("Err("), "{outcome:?}");
++
++        // The same code on other lines, failing where it is; and the same
++        // function, public in one module and private in the other.
++        let mut holder = Module::new();
++        holder.set_sub_module("upper", script_module(&maker, "fn f(x) {\n  throw x\n}"));
++        holder.set_sub_module("lower", script_module(&maker, "\n\n\nfn f(x) {\n  throw x\n}"));
++        holder.set_sub_module("open", script_module(&maker, "fn g() { 1 }"));
++        holder.set_sub_module("closed", script_module(&maker, "private fn g() { 1 }"));
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("alike/layout", holder);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        #[cfg_attr(feature = "no_position", allow(unused_variables))]
++        let outcome = assert_travels(&engine, "import \"alike/layout\" as h;\nlet r = 0;\ntry { h::upper::f(1) } catch { r = 1 }\nh::lower::f(2)");
++        #[cfg(not(feature = "no_position"))]
++        ::std::assert!(outcome.result.contains("4:"), "{outcome:?}");
++        ::std::assert_eq!(assert_travels(&engine, "import \"alike/layout\" as h;\nh::open::g()").result, "Ok(1)");
++        let outcome = assert_travels(&engine, "import \"alike/layout\" as h;\nh::closed::g()");
++        ::std::assert!(outcome.result.contains("ErrorFunctionNotFound"), "{outcome:?}");
++    }
++
++    // The same function, left alone in one module and put in the global
++    // namespace in the other: called without a module name, only one has it.
++    #[cfg(not(feature = "no_function"))]
++    #[cfg(feature = "internals")]
++    {
++        let ast = Engine::new().compile("fn f() { 1 }").expect("module source must compile");
++        let plain = ast.shared_lib().as_ref().clone();
++        let global = with_global_fn(plain.clone(), &ast, "f");
++        let mut holder = Module::new();
++        holder.set_sub_module("a", plain);
++        holder.set_sub_module("b", global);
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert("ns/holder", holder);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        ::std::assert_eq!(assert_travels(&engine, "import \"ns/holder\" as h;\nf()").result, "Ok(1)");
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn embedded_modules_call_back_into_a_function_the_host_called() {
++    // The host calls one of the script's functions, which hands the module a
++    // function of the script to call back, by name or as a closure.
++    let engine = engine_with(&[("lib/apply", "fn apply(f, x) {\n  call(f, x)\n}")]);
++    let ast = self_contained(&engine, "import \"lib/apply\" as m;\nfn dbl(x) { x * 2 }\nfn twice(x) { m::apply(Fn(\"dbl\"), x) }\nfn closed(x) { m::apply(|v| dbl(v) + 1, x) }");
++    let bytes = artifact(&ast);
++    let program = Program::read(&bytes).expect("the artifact must load");
++
++    for (name, value) in [("twice", "Ok(42)"), ("closed", "Ok(43)")] {
++        let mut scope = Scope::new();
++        let expected = outcome(device().call_fn::<Dynamic>(&mut scope, &ast, name, (21 as rhai::INT,)), &scope);
++        ::std::assert_eq!(expected.result, value);
++        let mut scope = Scope::new();
++        let ours = outcome(Vm::new(&device()).call_fn::<Dynamic>(&mut scope, &program, name, (21 as rhai::INT,)), &scope);
++        ::std::assert_eq!(ours, expected, "calling {name}");
++    }
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(not(feature = "unchecked"))]
++fn embedded_modules_fail_inside_a_function_the_host_called() {
++    // The host calls one of the script's functions, which fails inside a
++    // module function: the program read back, whole or given its sidecar,
++    // fails as the walker does. The walker drops the frame of the function the
++    // host called and the program keeps it, so the error inside it is compared.
++    let engine = engine_with(&[("lib/checks", "fn check(x) {\n  if x > 2 { throw `too big: ${x}` }\n  x\n}\nfn half(x) {\n  x / 0\n}")]);
++    let ast = self_contained(&engine, "import \"lib/checks\" as m;\nlet base = 10;\nfn checked(x) {\n  let y = x + 1;\n  m::check(y)\n}\nfn halved(x) {\n  m::half(x)\n}");
++    let program = Compiler::new().compile(&ast);
++    let whole = Program::read(&artifact(&ast)).expect("the artifact must load").into_owned();
++    let stripped = program.write_stripped().expect("the program must be writable");
++    let mut sidecar = Program::read(&stripped.artifact).expect("the artifact must load").into_owned();
++    sidecar.attach_positions(&stripped.sidecar).expect("its own sidecar must attach");
++
++    for name in ["checked", "halved"] {
++        let expected = device().call_fn::<Dynamic>(&mut Scope::new(), &ast, name, (2 as rhai::INT,)).expect_err("the call fails");
++        for (how, read) in [("whole", &whole), ("with its sidecar", &sidecar)] {
++            let ours = Vm::new(&device()).call_fn::<Dynamic>(&mut Scope::new(), read, name, (2 as rhai::INT,)).expect_err("the call fails");
++            let inside = match *ours {
++                rhai::EvalAltResult::ErrorInFunctionCall(ref called, _, ref inner, _) if called == name => ::std::format!("{inner:?}"),
++                ref other => ::std::format!("{other:?}"),
++            };
++            ::std::assert_eq!(inside, ::std::format!("{expected:?}"), "calling {name} {how}");
++        }
++    }
++}
++
++#[test]
++#[cfg(not(any(feature = "no_function", feature = "no_object")))]
++fn embedded_modules_called_as_methods_leave_constants_constant() {
++    // A module's methods for a receiver type, called on a constant without
++    // changing it: the program read back leaves the scope as the walker does,
++    // where a module the walker made leaves the constant one.
++    let source = "fn int.peek() {\n  this + 1\n}\nfn int.same() { this }";
++    let scripts = ["import \"lib/methods\" as m;\nconst C = 3;\nlet r = C.peek();\nr", "import \"lib/methods\" as m;\nlet x = 3;\nconst C = 5;\nx.same() + C.same() + C.peek()"];
++    let walked = sourced_engine(&[("lib/methods", source)], &[]);
++    let outcome = assert_travels(&walked, scripts[0]);
++    ::std::assert_eq!(outcome.result, "Ok(4)");
++    ::std::assert!(outcome.scope.contains(&"C true 3".to_string()), "{outcome:?}");
++    let outcome = assert_travels(&walked, scripts[1]);
++    ::std::assert_eq!(outcome.result, "Ok(14)");
++    ::std::assert!(outcome.scope.contains(&"C true 5".to_string()) && outcome.scope.contains(&"x false 3".to_string()), "{outcome:?}");
++
++    // The same with the module made by running Grain.
++    let ran = sourced_engine(&[("lib/methods", source)], &["lib/methods"]);
++    for script in scripts {
++        assert_travels(&ran, script);
++    }
++}
++
++/// An engine whose modules are made from a script's library alone, as
++/// `AST::shared_lib` gives it: their functions come with no environment.
++#[cfg(not(feature = "no_function"))]
++#[cfg(feature = "internals")]
++fn library_engine(modules: &[(&str, &str)]) -> Engine {
++    let mut resolver = StaticModuleResolver::new();
++    for (path, source) in modules {
++        let library = Engine::new().compile(source).expect("module source must compile").shared_lib().as_ref().clone();
++        resolver.insert(*path, library);
++    }
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    engine
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(feature = "internals")]
++fn embedded_modules_of_functions_with_no_environment_travel() {
++    // What such a function calls by name is found where the walker finds it:
++    // in the library of the script calling it.
++    let engine = library_engine(&[("bare/t", "fn triple(x) { x * 3 }"), ("bare/d", "fn d1(x) {\n  d2(x) + 1\n}\nfn d2(x) { x * 3 }")]);
++    ::std::assert_eq!(assert_travels(&engine, "import \"bare/t\" as t;\nt::triple(2)").result, "Ok(6)");
++    ::std::assert_eq!(assert_travels(&engine, "import \"bare/d\" as d;\nfn d2(x) { x * 1000 }\nd::d1(2)").result, "Ok(2001)");
++    let outcome = assert_travels(&engine, "import \"bare/d\" as d;\nd::d1(2)");
++    ::std::assert!(outcome.result.contains("ErrorFunctionNotFound"), "{outcome:?}");
++
++    // The same for what they name through a pointer, or ask about.
++    let engine = library_engine(&[(
++        "bare/ptr",
++        "fn by_ptr(x) {\n  call(Fn(\"d2\"), x)\n}\nfn by_value(x) {\n  let g = d2;\n  call(g, x)\n}\nfn known() { is_def_fn(\"d2\", 1) }\nfn me() { is_def_fn(\"me\", 0) }\nfn d2(x) { x * 3 }",
++    )]);
++    for call in ["p::by_ptr(2)", "p::by_value(2)", "p::known()", "p::me()"] {
++        assert_travels(&engine, &::std::format!("import \"bare/ptr\" as p;\nfn d2(x) {{ x - 1 }}\n{call}"));
++        assert_travels(&engine, &::std::format!("import \"bare/ptr\" as p;\n{call}"));
++    }
++    ::std::assert_eq!(assert_travels(&engine, "import \"bare/ptr\" as p;\nfn d2(x) { x - 1 }\np::by_ptr(2)").result, "Ok(1)");
++    ::std::assert_eq!(assert_travels(&engine, "import \"bare/ptr\" as p;\np::known()").result, "Ok(false)");
++    ::std::assert_eq!(assert_travels(&engine, "import \"bare/ptr\" as p;\np::me()").result, "Ok(false)");
++}
++
++/// `module` with its function `name` from `ast` moved to the global namespace.
++#[cfg(not(feature = "no_function"))]
++#[cfg(feature = "internals")]
++fn with_global_fn(mut module: Module, ast: &AST, name: &str) -> Module {
++    let def = ast.iter_fn_def().find(|f| f.name == name).expect("the function is defined").clone();
++    let hash = Module::new().set_script_fn(def);
++    #[allow(deprecated)]
++    module.update_fn_namespace(hash, rhai::FnNamespace::Global);
++    module
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++#[cfg(feature = "internals")]
++fn embedded_modules_keep_functions_in_the_global_namespace() {
++    // A function a module put in the global namespace is called without the
++    // module's name, as the walker calls it; one it left alone still is not.
++    let maker = Engine::new();
++    let bare = maker.compile("fn known() { 42 }\nfn other() { 2 }").expect("module source must compile");
++    let scripted = maker
++        .compile("const K = 40;\nfn known() { global::K + other() }\nfn other() { 2 }\nfn me() { is_def_fn(\"me\", 0) }")
++        .expect("module source must compile");
++    let modules = [
++        ("global/bare", with_global_fn(bare.shared_lib().as_ref().clone(), &bare, "known")),
++        ("global/script", with_global_fn(Module::eval_ast_as_new(Scope::new(), &scripted, &maker).expect("module must evaluate"), &scripted, "known")),
++    ];
++    for (path, module) in modules {
++        let mut resolver = StaticModuleResolver::new();
++        resolver.insert(path, module);
++        let mut engine = Engine::new();
++        engine.set_module_resolver(resolver);
++        for call in ["known()", "g::known()", "other()", "g::other()", "fn known() { 1 }\nknown()"] {
++            let script = ::std::format!("import \"{path}\" as g;\n{call}");
++            let expected = assert_travels(&engine, &script);
++            // Compiled and run without being written, as before.
++            let ast = self_contained(&engine, &script);
++            let mut scope = Scope::new();
++            let result = Vm::new(&device()).eval_with_scope(&mut scope, &Compiler::new().compile(&ast));
++            ::std::assert_eq!(outcome(result, &scope), expected, "in memory: {script}");
++        }
++        ::std::assert_eq!(assert_travels(&engine, &::std::format!("import \"{path}\" as g;\nknown()")).result, "Ok(42)");
++        let hidden = assert_travels(&engine, &::std::format!("import \"{path}\" as g;\nother()"));
++        ::std::assert!(hidden.result.contains("ErrorFunctionNotFound"), "{hidden:?}");
++    }
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("global/me", Module::eval_ast_as_new(Scope::new(), &scripted, &maker).expect("module must evaluate"));
++    let mut engine = Engine::new();
++    engine.set_module_resolver(resolver);
++    assert_travels(&engine, "import \"global/me\" as g;\ng::me()");
++}

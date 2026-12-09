@@ -1,0 +1,969 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites tests="967" failures="0" errors="0" skipped="0"><testsuite name="baseline" tests="967" failures="0" errors="0" skipped="0"><testcase name="testAdd" classname="org.basex.build.AddBinaryOptionTest" time="0.542" />
+  <testcase name="archiveSlip" classname="org.basex.build.AddBinaryOptionTest" time="0.041" />
+  <testcase name="testCreate" classname="org.basex.build.AddBinaryOptionTest" time="0.032" />
+<testcase name="createDeleteAdd" classname="org.basex.build.AddDeleteTest" time="0.042" />
+  <testcase name="addFileFail" classname="org.basex.build.AddDeleteTest" time="0.007" />
+  <testcase name="addCorrupt" classname="org.basex.build.AddDeleteTest" time="0.013" />
+  <testcase name="addZip" classname="org.basex.build.AddDeleteTest" time="0.058" />
+  <testcase name="addFile" classname="org.basex.build.AddDeleteTest" time="0.011" />
+  <testcase name="addGzip" classname="org.basex.build.AddDeleteTest" time="0.02" />
+  <testcase name="addHtml" classname="org.basex.build.AddDeleteTest" time="0.077" />
+  <testcase name="addZstd" classname="org.basex.build.AddDeleteTest" time="0.038" />
+  <testcase name="createCorrupt" classname="org.basex.build.AddDeleteTest" time="0.009" />
+  <testcase name="skipCorrupt" classname="org.basex.build.AddDeleteTest" time="0.009" />
+  <testcase name="addFolder" classname="org.basex.build.AddDeleteTest" time="0.026" />
+  <testcase name="addXMLString" classname="org.basex.build.AddDeleteTest" time="0.011" />
+  <testcase name="addXz" classname="org.basex.build.AddDeleteTest" time="0.029" />
+  <testcase name="createCorruptFromFile" classname="org.basex.build.AddDeleteTest" time="0.005" />
+  <testcase name="deletePath" classname="org.basex.build.AddDeleteTest" time="0.027" />
+  <testcase name="addFoldersDeleteFiles" classname="org.basex.build.AddDeleteTest" time="0.019" />
+<testcase name="findDoc" classname="org.basex.build.CollectionPathTest" time="0.026" />
+  <testcase name="findDocs" classname="org.basex.build.CollectionPathTest" time="0.002" />
+  <testcase name="baseUri" classname="org.basex.build.CollectionPathTest" time="0.002" />
+  <testcase name="reuseUris" classname="org.basex.build.CollectionPathTest" time="0.013" />
+  <testcase name="encodedUris" classname="org.basex.build.CollectionPathTest" time="0.012" />
+<testcase name="createDBandAddToTargetName" classname="org.basex.build.CreateTest" time="0.016" />
+  <testcase name="createDBandAddToTarget" classname="org.basex.build.CreateTest" time="0.036" />
+  <testcase name="createDBWithVersionDeclaration" classname="org.basex.build.CreateTest" time="0.014" />
+  <testcase name="createDBWithInput" classname="org.basex.build.CreateTest" time="0.016" />
+  <testcase name="createDBandAdd" classname="org.basex.build.CreateTest" time="0.019" />
+  <testcase name="createDBandAddToName" classname="org.basex.build.CreateTest" time="0.013" />
+  <testcase name="createDB" classname="org.basex.build.CreateTest" time="0.003" />
+<testcase name="emptyFile" classname="org.basex.build.CsvParserTest" time="0.008" />
+  <testcase name="gh2653" classname="org.basex.build.CsvParserTest" time="0.013" />
+  <testcase name="quotes" classname="org.basex.build.CsvParserTest" time="0.014" />
+  <testcase name="one" classname="org.basex.build.CsvParserTest" time="0.015" />
+  <testcase name="atts" classname="org.basex.build.CsvParserTest" time="0.011" />
+  <testcase name="backslash" classname="org.basex.build.CsvParserTest" time="0.007" />
+  <testcase name="encoding" classname="org.basex.build.CsvParserTest" time="0.005" />
+  <testcase name="separator" classname="org.basex.build.CsvParserTest" time="0.008" />
+<testcase name="exampleFile" classname="org.basex.build.JsonParserTest" time="0.02" />
+  <testcase name="invalidSyntax" classname="org.basex.build.JsonParserTest" time="0.001" />
+  <testcase name="jsonLines" classname="org.basex.build.JsonParserTest" time="0.014" />
+  <testcase name="emptyInput" classname="org.basex.build.JsonParserTest" time="0.001" />
+  <testcase name="nested" classname="org.basex.build.JsonParserTest" time="0.006" />
+  <testcase name="duplicateKeyObject" classname="org.basex.build.JsonParserTest" time="0.003" />
+  <testcase name="attsExampleFile" classname="org.basex.build.JsonParserTest" time="0.007" />
+  <testcase name="w3MappingCommand" classname="org.basex.build.JsonParserTest" time="0.012" />
+  <testcase name="duplicateKeyScalar" classname="org.basex.build.JsonParserTest" time="0.002" />
+  <testcase name="attsDuplicateKey" classname="org.basex.build.JsonParserTest" time="0.004" />
+  <testcase name="w3XmlNested" classname="org.basex.build.JsonParserTest" time="0.005" />
+  <testcase name="w3XmlObject" classname="org.basex.build.JsonParserTest" time="0.007" />
+  <testcase name="stringsOption" classname="org.basex.build.JsonParserTest" time="0.002" />
+  <testcase name="topLevelArray" classname="org.basex.build.JsonParserTest" time="0.005" />
+  <testcase name="w3XmlArray" classname="org.basex.build.JsonParserTest" time="0.004" />
+  <testcase name="attsNested" classname="org.basex.build.JsonParserTest" time="0.006" />
+  <testcase name="w3Mapping" classname="org.basex.build.JsonParserTest" time="0.025" />
+  <testcase name="attsTopLevelArray" classname="org.basex.build.JsonParserTest" time="0.005" />
+  <testcase name="mergeIgnored" classname="org.basex.build.JsonParserTest" time="0.002" />
+  <testcase name="directMergeOption" classname="org.basex.build.JsonParserTest" time="0.002" />
+  <testcase name="attsMergeOption" classname="org.basex.build.JsonParserTest" time="0.003" />
+  <testcase name="w3XmlDuplicateKey" classname="org.basex.build.JsonParserTest" time="0.005" />
+  <testcase name="truncated" classname="org.basex.build.JsonParserTest" time="0.0" />
+<testcase name="documentTestInput" classname="org.basex.build.PathTest" time="0.003" />
+  <testcase name="emptyCollection" classname="org.basex.build.PathTest" time="0.003" />
+  <testcase name="withIndexTest" classname="org.basex.build.PathTest" time="0.006" />
+  <testcase name="docParsing" classname="org.basex.build.PathTest" time="0.003" />
+  <testcase name="withoutIndexTest" classname="org.basex.build.PathTest" time="0.011" />
+  <testcase name="documentTestWeek" classname="org.basex.build.PathTest" time="0.002" />
+<testcase name="discardPutCreate" classname="org.basex.build.SpillBuilderTest" time="0.026" />
+  <testcase name="inputs" classname="org.basex.build.SpillBuilderTest" time="0.441" />
+  <testcase name="spill" classname="org.basex.build.SpillBuilderTest" time="0.261" />
+  <testcase name="discard" classname="org.basex.build.SpillBuilderTest" time="0.009" />
+<testcase name="dtdElementContentWhitespace" classname="org.basex.build.XMLParserTest" time="0.014" />
+  <testcase name="gh1648" classname="org.basex.build.XMLParserTest" time="0.008" />
+  <testcase name="gh2027" classname="org.basex.build.XMLParserTest" time="0.003" />
+  <testcase name="dtdContentModel" classname="org.basex.build.XMLParserTest" time="0.011" />
+  <testcase name="xml11Chars" classname="org.basex.build.XMLParserTest" time="0.013" />
+  <testcase name="xmlSpace" classname="org.basex.build.XMLParserTest" time="0.004" />
+  <testcase name="duplicateAttributes" classname="org.basex.build.XMLParserTest" time="0.002" />
+  <testcase name="parse" classname="org.basex.build.XMLParserTest" time="0.003" />
+  <testcase name="dtdContentModelParsers" classname="org.basex.build.XMLParserTest" time="0.009" />
+  <testcase name="attributeWhitespace" classname="org.basex.build.XMLParserTest" time="0.004" />
+  <testcase name="invalidChars" classname="org.basex.build.XMLParserTest" time="0.006" />
+  <testcase name="intParse" classname="org.basex.build.XMLParserTest" time="0.009" />
+  <testcase name="xml11Undeclarations" classname="org.basex.build.XMLParserTest" time="0.005" />
+  <testcase name="dtdAttributes" classname="org.basex.build.XMLParserTest" time="0.017" />
+  <testcase name="xml11CharRefs" classname="org.basex.build.XMLParserTest" time="0.002" />
+  <testcase name="dtdErrorNotMasked" classname="org.basex.build.XMLParserTest" time="0.001" />
+  <testcase name="dtdExternalSubset" classname="org.basex.build.XMLParserTest" time="0.003" />
+<testcase name="showUsers" classname="org.basex.core.CommandTest" time="0.006" />
+  <testcase name="alterBackup" classname="org.basex.core.CommandTest" time="0.008" />
+  <testcase name="alterUser" classname="org.basex.core.CommandTest" time="0.007" />
+  <testcase name="delete" classname="org.basex.core.CommandTest" time="0.012" />
+  <testcase name="dropDB" classname="org.basex.core.CommandTest" time="0.02" />
+  <testcase name="execute" classname="org.basex.core.CommandTest" time="0.148" />
+  <testcase name="export" classname="org.basex.core.CommandTest" time="0.007" />
+  <testcase name="infoDB" classname="org.basex.core.CommandTest" time="0.009" />
+  <testcase name="listdb" classname="org.basex.core.CommandTest" time="0.008" />
+  <testcase name="binaryGet" classname="org.basex.core.CommandTest" time="0.004" />
+  <testcase name="binaryPut" classname="org.basex.core.CommandTest" time="0.016" />
+  <testcase name="rename" classname="org.basex.core.CommandTest" time="0.016" />
+  <testcase name="alterPassword" classname="org.basex.core.CommandTest" time="0.004" />
+  <testcase name="alterDB" classname="org.basex.core.CommandTest" time="0.007" />
+  <testcase name="openedTarget" classname="org.basex.core.CommandTest" time="0.01" />
+  <testcase name="showOptions" classname="org.basex.core.CommandTest" time="0.004" />
+  <testcase name="xquery" classname="org.basex.core.CommandTest" time="0.007" />
+  <testcase name="dropIndex" classname="org.basex.core.CommandTest" time="0.015" />
+  <testcase name="createIndex" classname="org.basex.core.CommandTest" time="0.009" />
+  <testcase name="dropUser" classname="org.basex.core.CommandTest" time="0.009" />
+  <testcase name="optimize" classname="org.basex.core.CommandTest" time="0.009" />
+  <testcase name="add" classname="org.basex.core.CommandTest" time="0.011" />
+  <testcase name="dir" classname="org.basex.core.CommandTest" time="0.006" />
+  <testcase name="get" classname="org.basex.core.CommandTest" time="0.006" />
+  <testcase name="put" classname="org.basex.core.CommandTest" time="0.18" />
+  <testcase name="run" classname="org.basex.core.CommandTest" time="0.04" />
+  <testcase name="set" classname="org.basex.core.CommandTest" time="0.001" />
+  <testcase name="find" classname="org.basex.core.CommandTest" time="0.009" />
+  <testcase name="help" classname="org.basex.core.CommandTest" time="0.002" />
+  <testcase name="info" classname="org.basex.core.CommandTest" time="0.002" />
+  <testcase name="list" classname="org.basex.core.CommandTest" time="0.029" />
+  <testcase name="open" classname="org.basex.core.CommandTest" time="0.02" />
+  <testcase name="test" classname="org.basex.core.CommandTest" time="0.015" />
+  <testcase name="close" classname="org.basex.core.CommandTest" time="0.004" />
+  <testcase name="flush" classname="org.basex.core.CommandTest" time="0.004" />
+  <testcase name="grant" classname="org.basex.core.CommandTest" time="0.007" />
+  <testcase name="dropBackup" classname="org.basex.core.CommandTest" time="0.011" />
+  <testcase name="createBackup" classname="org.basex.core.CommandTest" time="0.019" />
+  <testcase name="restore" classname="org.basex.core.CommandTest" time="0.022" />
+  <testcase name="infoIndex" classname="org.basex.core.CommandTest" time="0.006" />
+  <testcase name="password" classname="org.basex.core.CommandTest" time="0.002" />
+  <testcase name="infoTable" classname="org.basex.core.CommandTest" time="0.006" />
+  <testcase name="createUser" classname="org.basex.core.CommandTest" time="0.003" />
+  <testcase name="createDB" classname="org.basex.core.CommandTest" time="0.013" />
+  <testcase name="lockedSource" classname="org.basex.core.CommandTest" time="0.008" />
+  <testcase name="lockedTarget" classname="org.basex.core.CommandTest" time="0.015" />
+<testcase name="failing" classname="org.basex.core.XMLCommandTest" time="0.019" />
+  <testcase name="commands" classname="org.basex.core.XMLCommandTest" time="0.117" />
+<testcase name="replaceNode" classname="org.basex.data.DiskDataTest" time="0.009" />
+  <testcase name="replaceValue" classname="org.basex.data.DiskDataTest" time="0.007" />
+  <testcase name="insertNode" classname="org.basex.data.DiskDataTest" time="0.01" />
+  <testcase name="findNonexistingNode" classname="org.basex.data.DiskDataTest" time="0.003" />
+  <testcase name="insertDuplicateNode" classname="org.basex.data.DiskDataTest" time="0.007" />
+  <testcase name="deleteNode" classname="org.basex.data.DiskDataTest" time="0.006" />
+<testcase name="deleteFirstBlock" classname="org.basex.data.DiskTableTest" time="0.016" />
+  <testcase name="simpleInsert" classname="org.basex.data.DiskTableTest" time="0.012" />
+  <testcase name="deleteLastBlock" classname="org.basex.data.DiskTableTest" time="0.005" />
+  <testcase name="deleteOneNode" classname="org.basex.data.DiskTableTest" time="0.008" />
+  <testcase name="deleteAtEnd" classname="org.basex.data.DiskTableTest" time="0.007" />
+  <testcase name="size" classname="org.basex.data.DiskTableTest" time="0.003" />
+  <testcase name="deleteSecondBlock" classname="org.basex.data.DiskTableTest" time="0.008" />
+  <testcase name="deleteSecondBlockAndSurroundingNodes" classname="org.basex.data.DiskTableTest" time="0.006" />
+  <testcase name="insertAtBlockBoundary" classname="org.basex.data.DiskTableTest" time="0.007" />
+  <testcase name="insertMany" classname="org.basex.data.DiskTableTest" time="0.006" />
+  <testcase name="deleteAtBeginning" classname="org.basex.data.DiskTableTest" time="0.006" />
+  <testcase name="insertMultiple" classname="org.basex.data.DiskTableTest" time="0.005" />
+<testcase name="delete10" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.002" />
+  <testcase name="delete11" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete12" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete13" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete14" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete15" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete16" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete17" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete18" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete19" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete20" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete21" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete22" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete23" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete24" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete1" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete2" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete3" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete4" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete5" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete6" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete7" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.001" />
+  <testcase name="delete8" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="delete9" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="insert1" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="insert2" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+  <testcase name="insert3" classname="org.basex.data.IdPreMapBulkFixedTest" time="0.0" />
+<testcase name="bulkDeleteCorrectness2" classname="org.basex.data.IdPreMapBulkTest" time="0.162" />
+  <testcase name="bulkInsertDeleteCorrectness" classname="org.basex.data.IdPreMapBulkTest" time="0.013" />
+  <testcase name="bulkDeleteCorrectness" classname="org.basex.data.IdPreMapBulkTest" time="0.001" />
+  <testcase name="bulkInsertCorrectness" classname="org.basex.data.IdPreMapBulkTest" time="0.001" />
+<testcase name="deletedLastBaseId" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="deletedBaseIdsIO" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="deletePerformance" classname="org.basex.data.IdPreMapTest" time="0.002" />
+  <testcase name="searchPerformanceDummy" classname="org.basex.data.IdPreMapTest" time="0.009" />
+  <testcase name="replay" classname="org.basex.data.IdPreMapTest" time="0.953" />
+  <testcase name="deletedRanges" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="appendCorrectness" classname="org.basex.data.IdPreMapTest" time="0.009" />
+  <testcase name="insertCorrectness" classname="org.basex.data.IdPreMapTest" time="0.009" />
+  <testcase name="insertPerformanceDummy" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="insertDeleteCorrectness" classname="org.basex.data.IdPreMapTest" time="0.007" />
+  <testcase name="insertPerformance" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="searchPerformance" classname="org.basex.data.IdPreMapTest" time="0.0" />
+  <testcase name="deleteCorrectness2" classname="org.basex.data.IdPreMapTest" time="0.062" />
+  <testcase name="deleteCorrectness" classname="org.basex.data.IdPreMapTest" time="0.04" />
+  <testcase name="deleteFromEndCorrectness" classname="org.basex.data.IdPreMapTest" time="0.011" />
+  <testcase name="deletedBaseIds" classname="org.basex.data.IdPreMapTest" time="0.001" />
+  <testcase name="deletePerformanceDummy" classname="org.basex.data.IdPreMapTest" time="0.001" />
+<testcase name="updindexAttribute(boolean)[1]" classname="org.basex.data.IndexTest" time="0.024" />
+  <testcase name="updindexAttribute(boolean)[2]" classname="org.basex.data.IndexTest" time="0.007" />
+  <testcase name="updindexOpenClose1(boolean)[1]" classname="org.basex.data.IndexTest" time="0.011" />
+  <testcase name="updindexOpenClose1(boolean)[2]" classname="org.basex.data.IndexTest" time="0.003" />
+  <testcase name="updindexOpenClose2(boolean)[1]" classname="org.basex.data.IndexTest" time="0.013" />
+  <testcase name="updindexOpenClose2(boolean)[2]" classname="org.basex.data.IndexTest" time="0.002" />
+  <testcase name="outdatedFiles(boolean)[1]" classname="org.basex.data.IndexTest" time="0.008" />
+  <testcase name="outdatedFiles(boolean)[2]" classname="org.basex.data.IndexTest" time="0.006" />
+  <testcase name="updindexText2(boolean)[1]" classname="org.basex.data.IndexTest" time="0.012" />
+  <testcase name="updindexText2(boolean)[2]" classname="org.basex.data.IndexTest" time="0.004" />
+  <testcase name="updindexText3(boolean)[1]" classname="org.basex.data.IndexTest" time="0.006" />
+  <testcase name="updindexText3(boolean)[2]" classname="org.basex.data.IndexTest" time="0.003" />
+  <testcase name="updindexToken(boolean)[1]" classname="org.basex.data.IndexTest" time="0.017" />
+  <testcase name="updindexToken(boolean)[2]" classname="org.basex.data.IndexTest" time="0.006" />
+  <testcase name="updindexReplace1(boolean)[1]" classname="org.basex.data.IndexTest" time="0.006" />
+  <testcase name="updindexReplace1(boolean)[2]" classname="org.basex.data.IndexTest" time="0.001" />
+  <testcase name="updindexReplace2(boolean)[1]" classname="org.basex.data.IndexTest" time="0.007" />
+  <testcase name="updindexReplace2(boolean)[2]" classname="org.basex.data.IndexTest" time="0.002" />
+  <testcase name="updindexRename(boolean)[1]" classname="org.basex.data.IndexTest" time="0.015" />
+  <testcase name="updindexRename(boolean)[2]" classname="org.basex.data.IndexTest" time="0.007" />
+  <testcase name="updindexText(boolean)[1]" classname="org.basex.data.IndexTest" time="0.008" />
+  <testcase name="updindexText(boolean)[2]" classname="org.basex.data.IndexTest" time="0.003" />
+  <testcase name="autooptimize(boolean)[1]" classname="org.basex.data.IndexTest" time="0.012" />
+  <testcase name="autooptimize(boolean)[2]" classname="org.basex.data.IndexTest" time="0.006" />
+<testcase name="updates" classname="org.basex.data.InspectionTest" time="0.072" />
+  <testcase name="valid" classname="org.basex.data.InspectionTest" time="0.01" />
+  <testcase name="corrupt" classname="org.basex.data.InspectionTest" time="0.008" />
+<testcase name="dropIndexes(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.011" />
+  <testcase name="dropIndexes(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.008" />
+  <testcase name="dropIndexes(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.006" />
+  <testcase name="dropIndexes(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.019" />
+  <testcase name="dropIndexes(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.014" />
+  <testcase name="dropIndexes(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.009" />
+  <testcase name="create(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="create(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.005" />
+  <testcase name="create(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="create(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="create(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="create(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.002" />
+  <testcase name="idPreLog" classname="org.basex.data.LegacyStorageTest" time="0.014" />
+  <testcase name="createEmpty(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.002" />
+  <testcase name="createEmpty(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.002" />
+  <testcase name="createEmpty(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.001" />
+  <testcase name="createEmpty(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="createEmpty(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="createEmpty(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.002" />
+  <testcase name="oldVersionUpdated" classname="org.basex.data.LegacyStorageTest" time="0.146" />
+  <testcase name="optimize(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.014" />
+  <testcase name="optimize(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.008" />
+  <testcase name="optimize(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.007" />
+  <testcase name="optimize(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.018" />
+  <testcase name="optimize(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.014" />
+  <testcase name="optimize(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.008" />
+  <testcase name="add(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.005" />
+  <testcase name="add(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="add(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="add(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.009" />
+  <testcase name="add(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.01" />
+  <testcase name="add(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.007" />
+  <testcase name="mixed(boolean)[1]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="mixed(boolean)[2]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="namespaces(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.034" />
+  <testcase name="namespaces(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.022" />
+  <testcase name="namespaces(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.018" />
+  <testcase name="namespaces(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.027" />
+  <testcase name="namespaces(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.022" />
+  <testcase name="namespaces(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.016" />
+  <testcase name="oldVersionNamespaces" classname="org.basex.data.LegacyStorageTest" time="0.007" />
+  <testcase name="replace(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.006" />
+  <testcase name="replace(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="replace(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.003" />
+  <testcase name="replace(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.008" />
+  <testcase name="replace(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.006" />
+  <testcase name="replace(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.004" />
+  <testcase name="oldVersionFullText(boolean)[1]" classname="org.basex.data.LegacyStorageTest" time="0.014" />
+  <testcase name="oldVersionFullText(boolean)[2]" classname="org.basex.data.LegacyStorageTest" time="0.017" />
+  <testcase name="oldVersionStore" classname="org.basex.data.LegacyStorageTest" time="0.029" />
+  <testcase name="optimizeAll(boolean, Indexes)[1]" classname="org.basex.data.LegacyStorageTest" time="0.011" />
+  <testcase name="optimizeAll(boolean, Indexes)[2]" classname="org.basex.data.LegacyStorageTest" time="0.009" />
+  <testcase name="optimizeAll(boolean, Indexes)[3]" classname="org.basex.data.LegacyStorageTest" time="0.006" />
+  <testcase name="optimizeAll(boolean, Indexes)[4]" classname="org.basex.data.LegacyStorageTest" time="0.018" />
+  <testcase name="optimizeAll(boolean, Indexes)[5]" classname="org.basex.data.LegacyStorageTest" time="0.013" />
+  <testcase name="optimizeAll(boolean, Indexes)[6]" classname="org.basex.data.LegacyStorageTest" time="0.007" />
+<testcase name="replaceNode" classname="org.basex.data.MemDataTest" time="0.001" />
+  <testcase name="replaceValue" classname="org.basex.data.MemDataTest" time="0.002" />
+  <testcase name="insertNode" classname="org.basex.data.MemDataTest" time="0.003" />
+  <testcase name="findNonexistingNode" classname="org.basex.data.MemDataTest" time="0.002" />
+  <testcase name="insertDuplicateNode" classname="org.basex.data.MemDataTest" time="0.001" />
+  <testcase name="deleteNode" classname="org.basex.data.MemDataTest" time="0.001" />
+<testcase name="insertAttribute" classname="org.basex.data.MetaUpdateTest" time="0.007" />
+  <testcase name="delete" classname="org.basex.data.MetaUpdateTest" time="0.006" />
+  <testcase name="insert" classname="org.basex.data.MetaUpdateTest" time="0.006" />
+  <testcase name="reopenNumeric" classname="org.basex.data.MetaUpdateTest" time="0.012" />
+  <testcase name="rename" classname="org.basex.data.MetaUpdateTest" time="0.005" />
+  <testcase name="persist" classname="org.basex.data.MetaUpdateTest" time="0.009" />
+  <testcase name="insertPositions" classname="org.basex.data.MetaUpdateTest" time="0.012" />
+  <testcase name="insertDocumentLevel" classname="org.basex.data.MetaUpdateTest" time="0.008" />
+  <testcase name="insertEmpty" classname="org.basex.data.MetaUpdateTest" time="0.01" />
+  <testcase name="insertRange" classname="org.basex.data.MetaUpdateTest" time="0.012" />
+  <testcase name="insertValue" classname="org.basex.data.MetaUpdateTest" time="0.007" />
+  <testcase name="insertEmptyReverse" classname="org.basex.data.MetaUpdateTest" time="0.009" />
+  <testcase name="flags" classname="org.basex.data.MetaUpdateTest" time="0.008" />
+  <testcase name="replaceNode" classname="org.basex.data.MetaUpdateTest" time="0.005" />
+  <testcase name="replaceValue" classname="org.basex.data.MetaUpdateTest" time="0.006" />
+  <testcase name="randomInsertions" classname="org.basex.data.MetaUpdateTest" time="0.135" />
+  <testcase name="mainmem" classname="org.basex.data.MetaUpdateTest" time="0.004" />
+  <testcase name="documents" classname="org.basex.data.MetaUpdateTest" time="0.018" />
+  <testcase name="insertManyAttributes" classname="org.basex.data.MetaUpdateTest" time="0.009" />
+  <testcase name="insertName" classname="org.basex.data.MetaUpdateTest" time="0.006" />
+  <testcase name="insertText" classname="org.basex.data.MetaUpdateTest" time="0.005" />
+  <testcase name="insertType" classname="org.basex.data.MetaUpdateTest" time="0.005" />
+  <testcase name="rebuild(boolean)[1]" classname="org.basex.data.MetaUpdateTest" time="0.018" />
+  <testcase name="rebuild(boolean)[2]" classname="org.basex.data.MetaUpdateTest" time="0.014" />
+  <testcase name="randomUpdates" classname="org.basex.data.MetaUpdateTest" time="0.078" />
+<testcase name="concurrentLookups" classname="org.basex.data.NamespaceConcurrencyTest" time="0.403" />
+<testcase name="emptyElementComparison" classname="org.basex.data.StatisticsTest" time="0.008" />
+  <testcase name="mainmemStatistics" classname="org.basex.data.StatisticsTest" time="0.001" />
+<testcase name="gh1662" classname="org.basex.data.StoreTest" time="0.016" />
+  <testcase name="gh1711" classname="org.basex.data.StoreTest" time="0.007" />
+  <testcase name="gh2208" classname="org.basex.data.StoreTest" time="0.193" />
+  <testcase name="deleteInsert" classname="org.basex.data.StoreTest" time="0.131" />
+  <testcase name="deleteInsertTwo" classname="org.basex.data.StoreTest" time="0.086" />
+  <testcase name="updIndexFlush" classname="org.basex.data.StoreTest" time="0.013" />
+  <testcase name="replace" classname="org.basex.data.StoreTest" time="0.088" />
+<testcase name="staleReader" classname="org.basex.data.TableReaderConcurrencyTest" time="0.068" />
+<testcase name="tableSize" classname="org.basex.data.TableTest" time="0.117" />
+<testcase name="size(boolean)[1]" classname="org.basex.data.UpdateAttributesTest" time="0.002" />
+  <testcase name="size(boolean)[2]" classname="org.basex.data.UpdateAttributesTest" time="0.003" />
+  <testcase name="updateAttribute2(boolean)[1]" classname="org.basex.data.UpdateAttributesTest" time="0.001" />
+  <testcase name="updateAttribute2(boolean)[2]" classname="org.basex.data.UpdateAttributesTest" time="0.002" />
+  <testcase name="addAttribute(boolean)[1]" classname="org.basex.data.UpdateAttributesTest" time="0.0" />
+  <testcase name="addAttribute(boolean)[2]" classname="org.basex.data.UpdateAttributesTest" time="0.002" />
+  <testcase name="updateAttribute(boolean)[1]" classname="org.basex.data.UpdateAttributesTest" time="0.001" />
+  <testcase name="updateAttribute(boolean)[2]" classname="org.basex.data.UpdateAttributesTest" time="0.003" />
+<testcase name="size(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="size(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.002" />
+  <testcase name="cascadingDelete(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="cascadingDelete(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.002" />
+  <testcase name="cascadingDelete2(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="cascadingDelete2(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.003" />
+  <testcase name="deleteAttribute(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="deleteAttribute(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.003" />
+  <testcase name="simpleNodeDelete(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="simpleNodeDelete(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.003" />
+  <testcase name="deleteText(boolean)[1]" classname="org.basex.data.UpdateDeleteTest" time="0.001" />
+  <testcase name="deleteText(boolean)[2]" classname="org.basex.data.UpdateDeleteTest" time="0.003" />
+<testcase name="size(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="size(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.002" />
+  <testcase name="insertElementAfterAttsAsSecond(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="insertElementAfterAttsAsSecond(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.003" />
+  <testcase name="updateElementName(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="updateElementName(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.003" />
+  <testcase name="insertElementAfterAttsAsLast(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="insertElementAfterAttsAsLast(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.004" />
+  <testcase name="insertElementAfterAttsAsFirst(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="insertElementAfterAttsAsFirst(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.003" />
+  <testcase name="insertElementAsOnly1(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="insertElementAsOnly1(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.003" />
+  <testcase name="insertElementAsOnly2(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.001" />
+  <testcase name="insertElementAsOnly2(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.003" />
+  <testcase name="insertElementAsOnly3(boolean)[1]" classname="org.basex.data.UpdateElementTest" time="0.0" />
+  <testcase name="insertElementAsOnly3(boolean)[2]" classname="org.basex.data.UpdateElementTest" time="0.002" />
+<testcase name="size(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.0" />
+  <testcase name="size(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.002" />
+  <testcase name="insertTextAfterTextAsLast(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAfterTextAsLast(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.002" />
+  <testcase name="insertTextBeforeText(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextBeforeText(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.002" />
+  <testcase name="insertTextAfterAttsAsSecond(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAfterAttsAsSecond(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.003" />
+  <testcase name="updateText(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="updateText(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.003" />
+  <testcase name="insertTextAfterAttsAsFirst(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAfterAttsAsFirst(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.004" />
+  <testcase name="insertTextAfterTextAsSecond(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAfterTextAsSecond(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.002" />
+  <testcase name="insertTextAsOnly1(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAsOnly1(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.004" />
+  <testcase name="insertTextAsOnly2(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.0" />
+  <testcase name="insertTextAsOnly2(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.002" />
+  <testcase name="insertTextAsOnly3(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAsOnly3(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.003" />
+  <testcase name="insertTextAfterAttsAsLast(boolean)[1]" classname="org.basex.data.UpdateTextTest" time="0.001" />
+  <testcase name="insertTextAfterAttsAsLast(boolean)[2]" classname="org.basex.data.UpdateTextTest" time="0.003" />
+<testcase name="testAdd" classname="org.basex.index.IndexCacheTest" time="0.002" />
+  <testcase name="testGetNotExisting" classname="org.basex.index.IndexCacheTest" time="0.002" />
+  <testcase name="testUpdate" classname="org.basex.index.IndexCacheTest" time="0.0" />
+<testcase name="checksums" classname="org.basex.index.IndexFormatTest" time="0.004" />
+<testcase name="fewClients" classname="org.basex.index.IndexUpdateConcurrencyTest" time="0.049" />
+  <testcase name="manyClients" classname="org.basex.index.IndexUpdateConcurrencyTest" time="0.062" />
+<testcase name="textIndex" classname="org.basex.index.SelectiveIndexTest" time="0.015" />
+  <testcase name="idNamespaces" classname="org.basex.index.SelectiveIndexTest" time="0.004" />
+  <testcase name="ftIndex" classname="org.basex.index.SelectiveIndexTest" time="0.016" />
+  <testcase name="ftMixed" classname="org.basex.index.SelectiveIndexTest" time="0.016" />
+  <testcase name="attrIndex" classname="org.basex.index.SelectiveIndexTest" time="0.015" />
+  <testcase name="id" classname="org.basex.index.SelectiveIndexTest" time="0.041" />
+  <testcase name="tokenIndex" classname="org.basex.index.SelectiveIndexTest" time="0.016" />
+  <testcase name="names" classname="org.basex.index.SelectiveIndexTest" time="0.01" />
+<testcase name="deletedValues(Collection)[1]" classname="org.basex.index.ValueIndexTest" time="0.005" />
+  <testcase name="deletedValues(Collection)[2]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="deletedValues(Collection)[3]" classname="org.basex.index.ValueIndexTest" time="0.004" />
+  <testcase name="deletedValues(Collection)[4]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="notIndexedValues" classname="org.basex.index.ValueIndexTest" time="0.003" />
+  <testcase name="attributeIndexTest(Collection)[1]" classname="org.basex.index.ValueIndexTest" time="0.004" />
+  <testcase name="attributeIndexTest(Collection)[2]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="attributeIndexTest(Collection)[3]" classname="org.basex.index.ValueIndexTest" time="0.003" />
+  <testcase name="attributeIndexTest(Collection)[4]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="textIndexTest(Collection)[1]" classname="org.basex.index.ValueIndexTest" time="0.003" />
+  <testcase name="textIndexTest(Collection)[2]" classname="org.basex.index.ValueIndexTest" time="0.0" />
+  <testcase name="textIndexTest(Collection)[3]" classname="org.basex.index.ValueIndexTest" time="0.002" />
+  <testcase name="textIndexTest(Collection)[4]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="tokenIndexTest(Collection)[1]" classname="org.basex.index.ValueIndexTest" time="0.002" />
+  <testcase name="tokenIndexTest(Collection)[2]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+  <testcase name="tokenIndexTest(Collection)[3]" classname="org.basex.index.ValueIndexTest" time="0.003" />
+  <testcase name="tokenIndexTest(Collection)[4]" classname="org.basex.index.ValueIndexTest" time="0.001" />
+<testcase name="stopwordsQuery" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.009" />
+  <testcase name="largeInsert" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.021" />
+  <testcase name="optimizeInTransaction" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.006" />
+  <testcase name="orphans" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.004" />
+  <testcase name="random" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.173" />
+  <testcase name="reopen(boolean)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.012" />
+  <testcase name="reopen(boolean)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.012" />
+  <testcase name="createWithInput(boolean)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.017" />
+  <testcase name="createWithInput(boolean)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.012" />
+  <testcase name="smallDatabase" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.018" />
+  <testcase name="supersede" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.141" />
+  <testcase name="autooptimize" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.025" />
+  <testcase name="updates(boolean)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.015" />
+  <testcase name="updates(boolean)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.014" />
+  <testcase name="adopt(boolean)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.013" />
+  <testcase name="adopt(boolean)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.012" />
+  <testcase name="mixed" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.01" />
+  <testcase name="split(boolean)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.012" />
+  <testcase name="split(boolean)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.042" />
+  <testcase name="optimizeEmpty" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.01" />
+  <testcase name="fuzzyWildcards" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.008" />
+  <testcase name="stopwordsNormalized" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.003" />
+  <testcase name="optimizeUnchanged" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.011" />
+  <testcase name="reopenUncommitted" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.011" />
+  <testcase name="largeUnit" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.011" />
+  <testcase name="liveTokens" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.007" />
+  <testcase name="manyChanges" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.018" />
+  <testcase name="replaceRepeatedly" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.075" />
+  <testcase name="incompleteRecord(int)[1]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.008" />
+  <testcase name="incompleteRecord(int)[2]" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.008" />
+  <testcase name="stopwords" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.006" />
+  <testcase name="combiningMark" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.006" />
+  <testcase name="sameTransaction" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.008" />
+  <testcase name="include" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.008" />
+  <testcase name="insertSupersedesNothing" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.01" />
+  <testcase name="mergeSupersedes" classname="org.basex.index.ft.FTIndexUpdateTest" time="0.016" />
+<testcase name="noAutoflush" classname="org.basex.index.value.SegmentedValuesConcurrencyTest" time="0.271" />
+  <testcase name="autoflush" classname="org.basex.index.value.SegmentedValuesConcurrencyTest" time="0.245" />
+<testcase name="emptiedAndReadded" classname="org.basex.index.value.SegmentedValuesTest" time="0.012" />
+  <testcase name="closeSmall" classname="org.basex.index.value.SegmentedValuesTest" time="0.008" />
+  <testcase name="duplicates" classname="org.basex.index.value.SegmentedValuesTest" time="0.082" />
+  <testcase name="emptyDatabase" classname="org.basex.index.value.SegmentedValuesTest" time="0.025" />
+  <testcase name="orphans" classname="org.basex.index.value.SegmentedValuesTest" time="0.006" />
+  <testcase name="noAutoflush" classname="org.basex.index.value.SegmentedValuesTest" time="0.18" />
+  <testcase name="ranges" classname="org.basex.index.value.SegmentedValuesTest" time="0.03" />
+  <testcase name="specialValues" classname="org.basex.index.value.SegmentedValuesTest" time="0.055" />
+  <testcase name="unicode" classname="org.basex.index.value.SegmentedValuesTest" time="0.056" />
+  <testcase name="autoOptimize" classname="org.basex.index.value.SegmentedValuesTest" time="0.097" />
+  <testcase name="optimize" classname="org.basex.index.value.SegmentedValuesTest" time="0.063" />
+  <testcase name="builderSplits" classname="org.basex.index.value.SegmentedValuesTest" time="0.251" />
+  <testcase name="bulk" classname="org.basex.index.value.SegmentedValuesTest" time="0.111" />
+  <testcase name="pins" classname="org.basex.index.value.SegmentedValuesTest" time="0.03" />
+  <testcase name="sizes" classname="org.basex.index.value.SegmentedValuesTest" time="0.008" />
+  <testcase name="largeSubtree" classname="org.basex.index.value.SegmentedValuesTest" time="0.053" />
+  <testcase name="changedTwice" classname="org.basex.index.value.SegmentedValuesTest" time="0.01" />
+  <testcase name="dropCreate" classname="org.basex.index.value.SegmentedValuesTest" time="0.114" />
+  <testcase name="reopenUncommitted" classname="org.basex.index.value.SegmentedValuesTest" time="0.007" />
+  <testcase name="segments" classname="org.basex.index.value.SegmentedValuesTest" time="0.453" />
+  <testcase name="incompleteRecord" classname="org.basex.index.value.SegmentedValuesTest" time="0.007" />
+  <testcase name="sameTransaction" classname="org.basex.index.value.SegmentedValuesTest" time="0.023" />
+  <testcase name="numericRange" classname="org.basex.index.value.SegmentedValuesTest" time="0.005" />
+  <testcase name="closeWithoutFlush" classname="org.basex.index.value.SegmentedValuesTest" time="0.006" />
+<testcase name="textLen" classname="org.basex.io.random.DataAccessConcurrencyTest" time="0.061" />
+<testcase name="testWrite4LongInt" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testReadPartialBlock" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testWriteToken" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testRead1" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testRead4" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testRead5" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testMore" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testWriteNum" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testWriteTokenBig" classname="org.basex.io.random.DataAccessTest" time="0.037" />
+  <testcase name="testWrite4Int" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testCursorLong" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testRead1Long" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testRead4Long" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testRead5Long" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testReadToken" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testReadTokenLong" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testReadBytesLongInt" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testReadNum" classname="org.basex.io.random.DataAccessTest" time="0.0" />
+  <testcase name="testReadNumLong" classname="org.basex.io.random.DataAccessTest" time="0.001" />
+  <testcase name="testPerfWriteTokenBig" classname="org.basex.io.random.DataAccessTest" time="0.617" />
+  <testcase name="testCursor" classname="org.basex.io.random.DataAccessTest" time="0.005" />
+  <testcase name="testLength" classname="org.basex.io.random.DataAccessTest" time="0.004" />
+  <testcase name="testReadBytesInt" classname="org.basex.io.random.DataAccessTest" time="0.002" />
+<testcase name="append5000" classname="org.basex.io.random.TableMemAccessTest" time="0.002" />
+  <testcase name="prepend100000" classname="org.basex.io.random.TableMemAccessTest" time="0.196" />
+  <testcase name="deleteFirst100000" classname="org.basex.io.random.TableMemAccessTest" time="0.048" />
+  <testcase name="delete" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="prepend8" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleAppend2and4095" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleAppend2and8192" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="deleteFirst8" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="deleteLast8" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="append8" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="singleDelete8" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="deleteLast100000" classname="org.basex.io.random.TableMemAccessTest" time="0.009" />
+  <testcase name="singleAppend4095and4098" classname="org.basex.io.random.TableMemAccessTest" time="0.002" />
+  <testcase name="singleAppend100000" classname="org.basex.io.random.TableMemAccessTest" time="0.015" />
+  <testcase name="random5000" classname="org.basex.io.random.TableMemAccessTest" time="0.076" />
+  <testcase name="singleAppend4095and2" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="append100000" classname="org.basex.io.random.TableMemAccessTest" time="0.006" />
+  <testcase name="singleDelete5000" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="emptyAppend" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleAppend5000" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="emptyDelete" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="deleteLast5000" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="deleteFirst5000" classname="org.basex.io.random.TableMemAccessTest" time="0.002" />
+  <testcase name="random8" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleAppend" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="singleAppend8" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="singleAppend1and4096" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleAppend1and4097" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="singleAppend1and8191" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleDelete" classname="org.basex.io.random.TableMemAccessTest" time="0.0" />
+  <testcase name="deleteTail" classname="org.basex.io.random.TableMemAccessTest" time="0.001" />
+  <testcase name="singleDelete100000" classname="org.basex.io.random.TableMemAccessTest" time="0.005" />
+  <testcase name="prepend5000" classname="org.basex.io.random.TableMemAccessTest" time="0.003" />
+<testcase name="mixedContent" classname="org.basex.query.ft.FTIndexQueryTest" time="0.015" />
+  <testcase name="ext" classname="org.basex.query.ft.FTIndexQueryTest" time="0.009" />
+  <testcase name="count" classname="org.basex.query.ft.FTIndexQueryTest" time="0.008" />
+  <testcase name="thesaurus" classname="org.basex.query.ft.FTIndexQueryTest" time="0.059" />
+  <testcase name="mixedIndex" classname="org.basex.query.ft.FTIndexQueryTest" time="0.007" />
+  <testcase name="mixedLeaf" classname="org.basex.query.ft.FTIndexQueryTest" time="0.011" />
+<testcase name="ftOptimize" classname="org.basex.query.ft.FTQueryTest" time="0.001" />
+  <testcase name="fuzzyIndex" classname="org.basex.query.ft.FTQueryTest" time="0.039" />
+  <testcase name="gh1673" classname="org.basex.query.ft.FTQueryTest" time="0.007" />
+  <testcase name="gh1800" classname="org.basex.query.ft.FTQueryTest" time="0.011" />
+  <testcase name="gh1802" classname="org.basex.query.ft.FTQueryTest" time="0.02" />
+  <testcase name="gh1981" classname="org.basex.query.ft.FTQueryTest" time="0.001" />
+  <testcase name="gh2014" classname="org.basex.query.ft.FTQueryTest" time="0.359" />
+  <testcase name="gh2015" classname="org.basex.query.ft.FTQueryTest" time="0.001" />
+  <testcase name="gh2081" classname="org.basex.query.ft.FTQueryTest" time="0.011" />
+  <testcase name="gh2785" classname="org.basex.query.ft.FTQueryTest" time="0.001" />
+<testcase name="wildCardBoolean" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="language" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="anyAllOption" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="thesaurusIndex" classname="org.basex.query.ft.FTSeqTest" time="0.031" />
+  <testcase name="embeddedOptions" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="ordered" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="wildCard" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="caseOption" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="phrase" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="simple" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="weight" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="window" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="diacritics" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="inlinedOperands" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="ftAndOr" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="unaryNot" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="anyAllTimes" classname="org.basex.query.ft.FTSeqTest" time="0.0" />
+  <testcase name="databaseOptions" classname="org.basex.query.ft.FTSeqTest" time="0.01" />
+  <testcase name="ft" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="thesaurusWildcards" classname="org.basex.query.ft.FTSeqTest" time="0.005" />
+  <testcase name="andOr" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="fuzzy" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="preds" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="scope" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="times" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="thesaurus" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="distance" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="atomization" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="content" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="thesaurusDuplicates" classname="org.basex.query.ft.FTSeqTest" time="0.001" />
+  <testcase name="indexRewriteOptions" classname="org.basex.query.ft.FTSeqTest" time="0.009" />
+  <testcase name="mildNot" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="stemming" classname="org.basex.query.ft.FTSeqTest" time="0.003" />
+  <testcase name="stopWords" classname="org.basex.query.ft.FTSeqTest" time="0.002" />
+  <testcase name="wildCardMultiByte" classname="org.basex.query.ft.FTSeqTest" time="0.01" />
+  <testcase name="thesaurusConcepts" classname="org.basex.query.ft.FTSeqTest" time="0.043" />
+<testcase name="wildCardBoolean" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="language" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="anyAllOption" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="thesaurusIndex" classname="org.basex.query.ft.FTTest" time="0.026" />
+  <testcase name="embeddedOptions" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="ordered" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="wildCard" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="caseOption" classname="org.basex.query.ft.FTTest" time="0.0" />
+  <testcase name="phrase" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="simple" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="weight" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="window" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="diacritics" classname="org.basex.query.ft.FTTest" time="0.0" />
+  <testcase name="inlinedOperands" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="ftAndOr" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="unaryNot" classname="org.basex.query.ft.FTTest" time="0.003" />
+  <testcase name="anyAllTimes" classname="org.basex.query.ft.FTTest" time="0.0" />
+  <testcase name="databaseOptions" classname="org.basex.query.ft.FTTest" time="0.01" />
+  <testcase name="ft" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="thesaurusWildcards" classname="org.basex.query.ft.FTTest" time="0.006" />
+  <testcase name="andOr" classname="org.basex.query.ft.FTTest" time="0.004" />
+  <testcase name="fuzzy" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="preds" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="scope" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="times" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="thesaurus" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="distance" classname="org.basex.query.ft.FTTest" time="0.003" />
+  <testcase name="atomization" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="content" classname="org.basex.query.ft.FTTest" time="0.002" />
+  <testcase name="thesaurusDuplicates" classname="org.basex.query.ft.FTTest" time="0.0" />
+  <testcase name="indexRewriteOptions" classname="org.basex.query.ft.FTTest" time="0.009" />
+  <testcase name="mildNot" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="stemming" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="stopWords" classname="org.basex.query.ft.FTTest" time="0.001" />
+  <testcase name="wildCardMultiByte" classname="org.basex.query.ft.FTTest" time="0.012" />
+  <testcase name="thesaurusConcepts" classname="org.basex.query.ft.FTTest" time="0.038" />
+<testcase name="attributeRange" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="stopwordsDeleted(boolean)[1]" classname="org.basex.query.func.DbModuleTest" time="0.013" />
+  <testcase name="stopwordsDeleted(boolean)[2]" classname="org.basex.query.func.DbModuleTest" time="0.016" />
+  <testcase name="createIndexError" classname="org.basex.query.func.DbModuleTest" time="0.009" />
+  <testcase name="alterBackup" classname="org.basex.query.func.DbModuleTest" time="0.007" />
+  <testcase name="counts" classname="org.basex.query.func.DbModuleTest" time="0.02" />
+  <testcase name="create" classname="org.basex.query.func.DbModuleTest" time="0.124" />
+  <testcase name="delete" classname="org.basex.query.func.DbModuleTest" time="0.011" />
+  <testcase name="exists" classname="org.basex.query.func.DbModuleTest" time="0.006" />
+  <testcase name="export" classname="org.basex.query.func.DbModuleTest" time="0.007" />
+  <testcase name="getPre" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="textRange" classname="org.basex.query.func.DbModuleTest" time="0.004" />
+  <testcase name="putReplaceCount" classname="org.basex.query.func.DbModuleTest" time="0.008" />
+  <testcase name="nodeId" classname="org.basex.query.func.DbModuleTest" time="0.011" />
+  <testcase name="option" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="property" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="putBinary" classname="org.basex.query.func.DbModuleTest" time="0.012" />
+  <testcase name="rename" classname="org.basex.query.func.DbModuleTest" time="0.019" />
+  <testcase name="system" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="optimizeFullText" classname="org.basex.query.func.DbModuleTest" time="0.018" />
+  <testcase name="contentType" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="backups" classname="org.basex.query.func.DbModuleTest" time="0.008" />
+  <testcase name="putHtml" classname="org.basex.query.func.DbModuleTest" time="0.009" />
+  <testcase name="optimize" classname="org.basex.query.func.DbModuleTest" time="0.059" />
+  <testcase name="add" classname="org.basex.query.func.DbModuleTest" time="0.031" />
+  <testcase name="dir" classname="org.basex.query.func.DbModuleTest" time="0.011" />
+  <testcase name="get" classname="org.basex.query.func.DbModuleTest" time="0.004" />
+  <testcase name="put" classname="org.basex.query.func.DbModuleTest" time="0.017" />
+  <testcase name="add2" classname="org.basex.query.func.DbModuleTest" time="0.016" />
+  <testcase name="copy" classname="org.basex.query.func.DbModuleTest" time="0.011" />
+  <testcase name="drop" classname="org.basex.query.func.DbModuleTest" time="0.012" />
+  <testcase name="info" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="list" classname="org.basex.query.func.DbModuleTest" time="0.012" />
+  <testcase name="name" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="path" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="text" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="type" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="attribute" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="alter" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="flush" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="getId" classname="org.basex.query.func.DbModuleTest" time="0.007" />
+  <testcase name="token" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="getBinary" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="dropBackup" classname="org.basex.query.func.DbModuleTest" time="0.008" />
+  <testcase name="create2" classname="org.basex.query.func.DbModuleTest" time="0.006" />
+  <testcase name="create3" classname="org.basex.query.func.DbModuleTest" time="0.033" />
+  <testcase name="createBackup" classname="org.basex.query.func.DbModuleTest" time="0.008" />
+  <testcase name="restore" classname="org.basex.query.func.DbModuleTest" time="0.009" />
+  <testcase name="propertyMap" classname="org.basex.query.func.DbModuleTest" time="0.004" />
+  <testcase name="putDirectory" classname="org.basex.query.func.DbModuleTest" time="0.007" />
+  <testcase name="putValue" classname="org.basex.query.func.DbModuleTest" time="0.063" />
+  <testcase name="optionMap" classname="org.basex.query.func.DbModuleTest" time="0.006" />
+  <testcase name="listDetails" classname="org.basex.query.func.DbModuleTest" time="0.009" />
+  <testcase name="inspect" classname="org.basex.query.func.DbModuleTest" time="0.007" />
+  <testcase name="getValue" classname="org.basex.query.func.DbModuleTest" time="0.005" />
+  <testcase name="nodePre" classname="org.basex.query.func.DbModuleTest" time="0.003" />
+  <testcase name="putExactPath" classname="org.basex.query.func.DbModuleTest" time="0.013" />
+<testcase name="extract" classname="org.basex.query.func.FtModuleTest" time="0.006" />
+  <testcase name="tokenize" classname="org.basex.query.func.FtModuleTest" time="0.004" />
+  <testcase name="search" classname="org.basex.query.func.FtModuleTest" time="0.008" />
+  <testcase name="tokens" classname="org.basex.query.func.FtModuleTest" time="0.005" />
+  <testcase name="tokensFuzzy" classname="org.basex.query.func.FtModuleTest" time="0.004" />
+  <testcase name="contains" classname="org.basex.query.func.FtModuleTest" time="0.007" />
+  <testcase name="mark" classname="org.basex.query.func.FtModuleTest" time="0.013" />
+  <testcase name="count" classname="org.basex.query.func.FtModuleTest" time="0.004" />
+  <testcase name="score" classname="org.basex.query.func.FtModuleTest" time="0.003" />
+  <testcase name="thesaurus" classname="org.basex.query.func.FtModuleTest" time="0.011" />
+  <testcase name="normalize" classname="org.basex.query.func.FtModuleTest" time="0.004" />
+  <testcase name="languages" classname="org.basex.query.func.FtModuleTest" time="0.012" />
+<testcase name="functionInlining" classname="org.basex.query.index.IndexOptimizeTest" time="0.015" />
+  <testcase name="dynamicIndexDb" classname="org.basex.query.index.IndexOptimizeTest" time="0.009" />
+  <testcase name="emptyStrings" classname="org.basex.query.index.IndexOptimizeTest" time="0.006" />
+  <testcase name="optimizeLeaves" classname="org.basex.query.index.IndexOptimizeTest" time="0.006" />
+  <testcase name="selectors" classname="org.basex.query.index.IndexOptimizeTest" time="0.009" />
+  <testcase name="selectiveIndexTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.014" />
+  <testcase name="stringConversion" classname="org.basex.query.index.IndexOptimizeTest" time="0.004" />
+  <testcase name="unionTests" classname="org.basex.query.index.IndexOptimizeTest" time="0.01" />
+  <testcase name="ftTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="gh1553" classname="org.basex.query.index.IndexOptimizeTest" time="0.008" />
+  <testcase name="gh1573" classname="org.basex.query.index.IndexOptimizeTest" time="0.003" />
+  <testcase name="gh1597" classname="org.basex.query.index.IndexOptimizeTest" time="0.004" />
+  <testcase name="gh1737" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="gh1738" classname="org.basex.query.index.IndexOptimizeTest" time="0.002" />
+  <testcase name="gh1763" classname="org.basex.query.index.IndexOptimizeTest" time="0.011" />
+  <testcase name="gh1948" classname="org.basex.query.index.IndexOptimizeTest" time="0.008" />
+  <testcase name="gh2069" classname="org.basex.query.index.IndexOptimizeTest" time="0.037" />
+  <testcase name="gh2211" classname="org.basex.query.index.IndexOptimizeTest" time="0.003" />
+  <testcase name="gh2222" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="gh2442" classname="org.basex.query.index.IndexOptimizeTest" time="0.007" />
+  <testcase name="wildcardPredicates" classname="org.basex.query.index.IndexOptimizeTest" time="0.003" />
+  <testcase name="filteredIndexHit" classname="org.basex.query.index.IndexOptimizeTest" time="0.003" />
+  <testcase name="pragma" classname="org.basex.query.index.IndexOptimizeTest" time="0.008" />
+  <testcase name="multipleTerms" classname="org.basex.query.index.IndexOptimizeTest" time="0.004" />
+  <testcase name="nestedPredicates" classname="org.basex.query.index.IndexOptimizeTest" time="0.006" />
+  <testcase name="collTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.014" />
+  <testcase name="unionOperands" classname="org.basex.query.index.IndexOptimizeTest" time="0.008" />
+  <testcase name="existenceComparisons" classname="org.basex.query.index.IndexOptimizeTest" time="0.007" />
+  <testcase name="tokenTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.016" />
+  <testcase name="dbGetTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.012" />
+  <testcase name="parentSteps" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="closures" classname="org.basex.query.index.IndexOptimizeTest" time="0.066" />
+  <testcase name="ftTestCase" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="ftTestLang" classname="org.basex.query.index.IndexOptimizeTest" time="0.004" />
+  <testcase name="gh1763Mixed" classname="org.basex.query.index.IndexOptimizeTest" time="0.006" />
+  <testcase name="openDocTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.005" />
+  <testcase name="inlinedDatabase" classname="org.basex.query.index.IndexOptimizeTest" time="0.009" />
+  <testcase name="upAndDown" classname="org.basex.query.index.IndexOptimizeTest" time="0.004" />
+  <testcase name="dbGetExtTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.015" />
+  <testcase name="gh1763DefaultNs" classname="org.basex.query.index.IndexOptimizeTest" time="0.003" />
+  <testcase name="docTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.01" />
+  <testcase name="openCollTest" classname="org.basex.query.index.IndexOptimizeTest" time="0.008" />
+<testcase name="stringRange" classname="org.basex.query.index.MaxLenIndexTest" time="0.005" />
+  <testcase name="updates" classname="org.basex.query.index.MaxLenIndexTest" time="0.018" />
+  <testcase name="stringRangeLongBounds" classname="org.basex.query.index.MaxLenIndexTest" time="0.004" />
+  <testcase name="fullText" classname="org.basex.query.index.MaxLenIndexTest" time="0.006" />
+<testcase name="values" classname="org.basex.query.index.PathSummaryTest" time="0.009" />
+  <testcase name="iterativeLevels" classname="org.basex.query.index.PathSummaryTest" time="0.004" />
+  <testcase name="axes" classname="org.basex.query.index.PathSummaryTest" time="0.003" />
+  <testcase name="namespaces" classname="org.basex.query.index.PathSummaryTest" time="0.01" />
+  <testcase name="indexAccess" classname="org.basex.query.index.PathSummaryTest" time="0.006" />
+  <testcase name="nonDocumentRoots" classname="org.basex.query.index.PathSummaryTest" time="0.003" />
+<testcase name="geLe" classname="org.basex.query.index.StringRangeTest" time="0.023" />
+  <testcase name="gtLt" classname="org.basex.query.index.StringRangeTest" time="0.021" />
+  <testcase name="leGe" classname="org.basex.query.index.StringRangeTest" time="0.018" />
+  <testcase name="mainmem" classname="org.basex.query.index.StringRangeTest" time="0.002" />
+<testcase name="textUpdates(boolean)[1]" classname="org.basex.query.index.ValueIndexTest" time="0.004" />
+  <testcase name="textUpdates(boolean)[2]" classname="org.basex.query.index.ValueIndexTest" time="0.006" />
+  <testcase name="textIndex(boolean)[1]" classname="org.basex.query.index.ValueIndexTest" time="0.006" />
+  <testcase name="textIndex(boolean)[2]" classname="org.basex.query.index.ValueIndexTest" time="0.013" />
+  <testcase name="attrIndex(boolean)[1]" classname="org.basex.query.index.ValueIndexTest" time="0.004" />
+  <testcase name="attrIndex(boolean)[2]" classname="org.basex.query.index.ValueIndexTest" time="0.013" />
+  <testcase name="fulltextIndex" classname="org.basex.query.index.ValueIndexTest" time="0.014" />
+<testcase name="distanceCaching" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="updateSequence01" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence02" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence03" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence04" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence05" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="updateSequence06" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence07" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="updateSequence08" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence09" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="updateSequence10" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="updateSequence11" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="treeAwareUpdates0" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="treeAwareUpdates1" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="treeAwareUpdates2" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="treeAwareUpdates3" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="treeAwareUpdates4" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="treeAwareUpdates5" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="treeAwareUpdates6" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="lazyReplace" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+  <testcase name="mergeSequence01" classname="org.basex.query.up.AtomicUpdatesTest" time="0.002" />
+  <testcase name="textMerging" classname="org.basex.query.up.AtomicUpdatesTest" time="0.0" />
+  <testcase name="calculatePreValues" classname="org.basex.query.up.AtomicUpdatesTest" time="0.001" />
+<testcase name="replaceSingleWithBiggerTree" classname="org.basex.query.up.FastReplaceTest" time="0.033" />
+  <testcase name="replaceEqualBlocks" classname="org.basex.query.up.FastReplaceTest" time="0.036" />
+  <testcase name="replaceAttribute" classname="org.basex.query.up.FastReplaceTest" time="0.091" />
+  <testcase name="replaceEqualBlocks2" classname="org.basex.query.up.FastReplaceTest" time="0.046" />
+  <testcase name="replaceSingleWithSmallerTree" classname="org.basex.query.up.FastReplaceTest" time="0.033" />
+  <testcase name="replaceAttribute2" classname="org.basex.query.up.FastReplaceTest" time="0.041" />
+  <testcase name="replaceWithBiggerTree" classname="org.basex.query.up.FastReplaceTest" time="0.077" />
+  <testcase name="replaceWithSmallerTree" classname="org.basex.query.up.FastReplaceTest" time="0.049" />
+<testcase name="replaceValueOfElements" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="mergeUpdates" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="insertBeforeAfterError" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="insertIntoElements" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="renameErrors" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="renameAttributes" classname="org.basex.query.up.MultiUpdateTest" time="0.002" />
+  <testcase name="renameElements" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="renameElementsNS" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="renameMixed" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="replaceMixed" classname="org.basex.query.up.MultiUpdateTest" time="0.0" />
+  <testcase name="replaceElements" classname="org.basex.query.up.MultiUpdateTest" time="0.002" />
+  <testcase name="insertOthers" classname="org.basex.query.up.MultiUpdateTest" time="0.0" />
+  <testcase name="replaceErrors" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="replaceAttributes" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="insertIntoAttributes" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="replaceElementsNS" classname="org.basex.query.up.MultiUpdateTest" time="0.0" />
+  <testcase name="replaceValueOfOthers" classname="org.basex.query.up.MultiUpdateTest" time="0.0" />
+  <testcase name="renamePIs" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+  <testcase name="insertIntoErrors" classname="org.basex.query.up.MultiUpdateTest" time="0.001" />
+<testcase name="shiftInsertIntoAsFirst" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.003" />
+  <testcase name="compareOnSingleNode" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="compareOnSiblings" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="compareSiblingsComplex" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="comparatorTest" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="duplicateScore" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="compareComplexRelationships" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="compareSiblingsSimple" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="scoring01" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.003" />
+  <testcase name="scoring02" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.003" />
+  <testcase name="scoring03" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="scoring04" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="scoring05" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="scoring06" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.003" />
+  <testcase name="scoring07" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+  <testcase name="scoring08" classname="org.basex.query.up.NodeUpdateComparatorTest" time="0.002" />
+<testcase name="rapidReplace" classname="org.basex.query.up.ReplaceTest" time="0.005" />
+  <testcase name="lazyReplace" classname="org.basex.query.up.ReplaceTest" time="0.004" />
+  <testcase name="replaceWithNs" classname="org.basex.query.up.ReplaceTest" time="0.024" />
+  <testcase name="lazyReplaceNs" classname="org.basex.query.up.ReplaceTest" time="0.066" />
+  <testcase name="lazyReplacePi" classname="org.basex.query.up.ReplaceTest" time="0.005" />
+<testcase name="insertIntoAsFirst2" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceelementcontent1" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceelementcontent2" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="replaceelementcontent3" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceelementcontent4" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="replaceelementcontent5" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceelementcontent6" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="replaceelementcontent7" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="replaceelementcontent8" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceelementcontent9" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="shadowing" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="attributeInserts" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="transform2" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="transformFunc" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="writeback" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="transformCopyType" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="replaceAttribute" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delete" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="insertSequenceSharing" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="gh1430" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh1576" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="gh1693" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh1943" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh1957" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh1978" classname="org.basex.query.up.UpdateTest" time="0.009" />
+  <testcase name="gh1989" classname="org.basex.query.up.UpdateTest" time="0.01" />
+  <testcase name="gh2002" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="gh2041" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh2042" classname="org.basex.query.up.UpdateTest" time="0.187" />
+  <testcase name="gh2094" classname="org.basex.query.up.UpdateTest" time="0.076" />
+  <testcase name="gh2095" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh2148" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="gh2205" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh2206" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="gh2227" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh2246" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="modifyCheck" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="vacuousCall" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="renameAttribute" classname="org.basex.query.up.UpdateTest" time="0.006" />
+  <testcase name="generatedPrefixes" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="lazyReplace" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="outOfScope" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="copyBaseUri" classname="org.basex.query.up.UpdateTest" time="0.006" />
+  <testcase name="replaceLastNode" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="update" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="window" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="noMultipleAtomicDeletes" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="updateCheck" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="updateLastStep" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="updatingHof" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="deleteAndReplaceOnSameTarget" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="copyNamespace" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="copyNoPreserve" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="insertinto2" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="optimize" classname="org.basex.query.up.UpdateTest" time="0.008" />
+  <testcase name="setNSFlag2" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="setNSFlag3" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="put" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="gh141" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="gh752" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="dataClipBuildFail" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="vacuousErrorType" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="insertIntoAsFirst" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delayedDistanceAdjustment0" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="delayedDistanceAdjustment1" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment2" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment3" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment4" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment5" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment6" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment7" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment8" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment9" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="setNSFlag" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="replaceValue" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="delayedDistanceAdjustment00" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delayedDistanceAdjustment10" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment11" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment12" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment13" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment14" classname="org.basex.query.up.UpdateTest" time="0.006" />
+  <testcase name="delayedDistanceAdjustment15" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment16" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment17" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment18" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="delayedDistanceAdjustment19" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="delayedDistanceAdjustment20" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delayedDistanceAdjustment21" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delayedDistanceAdjustment22" classname="org.basex.query.up.UpdateTest" time="0.006" />
+  <testcase name="delayedDistanceAdjustment23" classname="org.basex.query.up.UpdateTest" time="0.004" />
+  <testcase name="delayedDistanceAdjustment24" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment25" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="delayedDistanceAdjustment26" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="updatingFunctionTests" classname="org.basex.query.up.UpdateTest" time="0.005" />
+  <testcase name="insertNoInherit" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="tryUpdates" classname="org.basex.query.up.UpdateTest" time="0.016" />
+  <testcase name="dbUpdateTransform" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="updatingFuncItems" classname="org.basex.query.up.UpdateTest" time="0.003" />
+  <testcase name="evalFItem" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="attributeDistance" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceAttribute2" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceAttribute3" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="deleteLastNode" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="vacuousDynamicCall" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceIdenticalValue" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="insertinto" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="transformNoPreserve" classname="org.basex.query.up.UpdateTest" time="0.005" />
+  <testcase name="noOptimization" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="returnType" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceSubstitution" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="namespaceSource" classname="org.basex.query.up.UpdateTest" time="0.002" />
+  <testcase name="namespaceTarget" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="duplAttribute" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="duplicateAttribute" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="delete2" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="delete3" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="delayedDistanceAdjustment000" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="transSimple" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="externalFunction" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="putMerge" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="emptyInsert1" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="emptyInsert2" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="emptyInsert3" classname="org.basex.query.up.UpdateTest" time="0.005" />
+  <testcase name="textMerging00" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="textMerging01" classname="org.basex.query.up.UpdateTest" time="0.011" />
+  <testcase name="textMerging02" classname="org.basex.query.up.UpdateTest" time="0.009" />
+  <testcase name="textMerging03" classname="org.basex.query.up.UpdateTest" time="0.008" />
+  <testcase name="textMerging04" classname="org.basex.query.up.UpdateTest" time="0.011" />
+  <testcase name="textMerging05" classname="org.basex.query.up.UpdateTest" time="0.009" />
+  <testcase name="textMerging06" classname="org.basex.query.up.UpdateTest" time="0.011" />
+  <testcase name="textMerging07" classname="org.basex.query.up.UpdateTest" time="0.009" />
+  <testcase name="textMerging08" classname="org.basex.query.up.UpdateTest" time="0.009" />
+  <testcase name="textMerging09" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="textMerging10" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="textMerging11" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="textMerging12" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="textMerging13" classname="org.basex.query.up.UpdateTest" time="0.0" />
+  <testcase name="insertSequenceMerging" classname="org.basex.query.up.UpdateTest" time="0.001" />
+  <testcase name="replaceAttributeOrder" classname="org.basex.query.up.UpdateTest" time="0.001" />
+</testsuite></testsuites>

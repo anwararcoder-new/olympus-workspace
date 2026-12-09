@@ -1,0 +1,11 @@
+Run ID: rd724yj3zekskerp529td8pfxs8kjhj2
+Solver: Orion
+Run: Orion #1 · re-eval 1
+Verdict: FAIL_UNVERIFIED
+Status: completed
+State: stale
+Sequence length: 377442.0
+Compacted: yes
+Re-eval round: 1.0
+Created: 2026-12-06 15:41 UTC
+Summary: Graded by the tests alone (Existing tests: 967 of 967 passed; New tests: 11 of 14 passed). Trial QA has not reviewed this run yet.

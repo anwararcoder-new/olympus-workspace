@@ -1,0 +1,2932 @@
+diff --git a/bundles/sirix-core/src/test/java/io/sirix/access/DropRevisionsBefore5b9e3cTest.java b/bundles/sirix-core/src/test/java/io/sirix/access/DropRevisionsBefore5b9e3cTest.java
+new file mode 100644
+index 0000000..c32acf7
+--- /dev/null
++++ b/bundles/sirix-core/src/test/java/io/sirix/access/DropRevisionsBefore5b9e3cTest.java
+@@ -0,0 +1,2213 @@
++package io.sirix.access;
++
++import io.brackit.query.atomic.QNm;
++import io.brackit.query.atomic.Str;
++import io.brackit.query.jdm.Type;
++import io.brackit.query.util.path.PathParser;
++import io.sirix.access.trx.node.HashType;
++import io.sirix.access.trx.node.IndexController;
++import io.sirix.access.trx.node.json.objectvalue.StringValue;
++import io.sirix.api.Database;
++import io.sirix.api.ResourceSession;
++import io.sirix.api.RevisionInfo;
++import io.sirix.api.json.JsonNodeReadOnlyTrx;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.api.xml.XmlNodeReadOnlyTrx;
++import io.sirix.api.xml.XmlNodeTrx;
++import io.sirix.api.xml.XmlResourceSession;
++import io.sirix.axis.AbstractTemporalAxis;
++import io.sirix.axis.IncludeSelf;
++import io.sirix.axis.temporal.AllTimeAxis;
++import io.sirix.axis.temporal.PastAxis;
++import io.sirix.axis.temporal.PrefetchedAllTimeAxis;
++import io.sirix.axis.temporal.PrefetchedPastAxis;
++import io.sirix.index.IndexDef;
++import io.sirix.index.IndexDefs;
++import io.sirix.index.IndexType;
++import io.sirix.index.SearchMode;
++import io.sirix.index.aggregate.TemporalAggregateDeclarations;
++import io.sirix.index.path.json.JsonPCRCollector;
++import io.sirix.index.path.xml.XmlPCRCollector;
++import io.sirix.index.path.summary.PathSummaryReader;
++import io.sirix.index.redblacktree.keyvalue.NodeReferences;
++import io.sirix.io.StorageType;
++import io.sirix.node.NodeKind;
++import io.sirix.service.json.BasicJsonDiff;
++import io.sirix.service.json.serialize.JsonRecordSerializer;
++import io.sirix.service.json.serialize.JsonSerializer;
++import io.sirix.service.json.shredder.JsonShredder;
++import io.sirix.service.xml.serialize.SAXSerializer;
++import io.sirix.service.xml.serialize.XmlSerializer;
++import io.sirix.settings.VersioningType;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.Arguments;
++import org.junit.jupiter.params.provider.EnumSource;
++import org.junit.jupiter.params.provider.MethodSource;
++import org.junit.jupiter.params.provider.ValueSource;
++import org.xml.sax.Attributes;
++import org.xml.sax.ContentHandler;
++import org.xml.sax.helpers.DefaultHandler;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.io.StringWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.attribute.BasicFileAttributes;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Random;
++import java.util.Set;
++import java.util.TreeSet;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.concurrent.locks.LockSupport;
++import java.util.function.BiConsumer;
++import java.util.function.Function;
++import java.util.stream.Stream;
++
++import static io.brackit.query.util.path.Path.parse;
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
++
++/**
++ * {@code Database.dropRevisionsBefore(String, int)}.
++ *
++ * <p>
++ * Every expectation about a remaining revision is what that revision read before the drop: content with
++ * node keys and hashes, commit timestamp, message, author, path summary, secondary indexes and diffs.
++ * The resources hold values large enough to live in overflow pages and edits spread over many record
++ * pages, so remaining revisions depend on page fragments the removed revisions wrote.
++ * </p>
++ */
++final class DropRevisionsBefore5b9e3cTest {
++
++  private static final int LAST = 30;
++
++  private static final int KEEP = 25;
++
++  private static final Instant FIRST_COMMIT = Instant.parse("2020-01-01T00:00:00Z");
++
++  @TempDir
++  Path directory;
++
++  // ===================================================================== fixtures
++
++  private static String random(final Random random, final int length) {
++    final String alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
++    final StringBuilder sb = new StringBuilder(length);
++    for (int i = 0; i < length; i++) {
++      sb.append(alphabet.charAt(random.nextInt(alphabet.length())));
++    }
++    return sb.toString();
++  }
++
++  /** Commit time of {@code revision} in the built histories, a second apart so instants between them exist. */
++  private static Instant commitTime(final int revision) {
++    return FIRST_COMMIT.plusSeconds(revision);
++  }
++
++  private static ResourceConfiguration.Builder config(final String name, final VersioningType type) {
++    return ResourceConfiguration.newBuilder(name)
++                                .versioningApproach(type)
++                                .maxNumberOfRevisionsToRestore(3)
++                                .customCommitTimestamps(true);
++  }
++
++  /**
++   * Revision 1 holds an array: one long string, then {@code members - 1} short strings. Every later
++   * revision rewrites the long string, rewrites a seventh of the short strings and every fourth revision
++   * inserts a number behind the long string.
++   */
++  private static void buildJson(final Database<JsonResourceSession> db, final ResourceConfiguration config,
++      final int members, final int revisions, final int longLength) {
++    db.createResource(config);
++    final Random random = new Random(11);
++    try (final JsonResourceSession session = db.beginResourceSession(config.getName());
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertArrayAsFirstChild();
++      wtx.insertStringValueAsFirstChild(random(random, longLength));
++      for (int i = 1; i < members; i++) {
++        wtx.insertStringValueAsRightSibling("m" + i);
++      }
++      wtx.commit("c1", commitTime(1));
++      final int stride = Math.max(1, members / 7);
++      for (int revision = 2; revision <= revisions; revision++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        wtx.setStringValue(random(random, longLength));
++        int index = 0;
++        while (wtx.moveToRightSibling()) {
++          index++;
++          if (wtx.getKind() == NodeKind.STRING_VALUE && index % stride == revision % stride) {
++            wtx.setStringValue("m" + index + "r" + revision);
++          }
++        }
++        if (revision % 4 == 0) {
++          wtx.moveToParent();
++          wtx.moveToFirstChild();
++          wtx.insertNumberValueAsRightSibling(revision);
++        }
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  private static Database<JsonResourceSession> jsonDatabase(final Path path) {
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    return Databases.openJsonDatabase(path);
++  }
++
++  // ===================================================================== fingerprints
++
++  private static String content(final JsonNodeReadOnlyTrx rtx) {
++    final StringBuilder sb = new StringBuilder();
++    rtx.moveToDocumentRoot();
++    sb.append("hash=").append(rtx.getHash()).append(' ');
++    content(rtx, sb);
++    return sb.toString();
++  }
++
++  private static void content(final JsonNodeReadOnlyTrx rtx, final StringBuilder sb) {
++    content(rtx, sb, true);
++  }
++
++  /** The values and structure of the revision, without node keys, hashes and Dewey IDs. */
++  private static String values(final JsonNodeReadOnlyTrx rtx) {
++    final StringBuilder sb = new StringBuilder();
++    rtx.moveToDocumentRoot();
++    content(rtx, sb, false);
++    return sb.toString();
++  }
++
++  private static void content(final JsonNodeReadOnlyTrx rtx, final StringBuilder sb, final boolean identity) {
++    if (identity) {
++      sb.append(rtx.getNodeKey()).append(':');
++    }
++    sb.append(rtx.getKind());
++    if (identity) {
++      sb.append('#').append(rtx.getHash());
++      if (rtx.getResourceSession().getResourceConfig().areDeweyIDsStored) {
++        sb.append('@').append(rtx.getDeweyID());
++      }
++    }
++    describeValue(rtx, sb);
++    sb.append(' ');
++    if (rtx.moveToFirstChild()) {
++      do {
++        content(rtx, sb, identity);
++      } while (rtx.moveToRightSibling());
++      rtx.moveToParent();
++    }
++  }
++
++  /** Appends the name of an object field and the value of a value node the cursor is on. */
++  private static void describeValue(final JsonNodeReadOnlyTrx rtx, final StringBuilder sb) {
++    final String kind = rtx.getKind().name();
++    if (kind.startsWith("OBJECT_NAMED_") || kind.equals("OBJECT_KEY")) {
++      sb.append(" \"").append(rtx.getName().getLocalName()).append('"');
++    }
++    if (kind.contains("STRING") || kind.contains("NUMBER")) {
++      sb.append('=').append(rtx.getValue());
++    } else if (kind.contains("BOOLEAN")) {
++      sb.append('=').append(rtx.getBooleanValue());
++    }
++  }
++
++  private static String commit(final JsonResourceSession session, final int revision) {
++    for (final RevisionInfo info : session.getHistory()) {
++      if (info.getRevision() == revision) {
++        return revision + "@" + info.getRevisionTimestamp().toEpochMilli() + "/" + info.getCommitMessage().orElse("-")
++            + "/" + info.getUser().getName();
++      }
++    }
++    return revision + " missing from the history";
++  }
++
++  private static String pathSummary(final ResourceSession<?, ?> session, final int revision) {
++    if (!session.getResourceConfig().withPathSummary) {
++      return "";
++    }
++    final StringBuilder sb = new StringBuilder();
++    try (final PathSummaryReader reader = session.openPathSummary(revision)) {
++      for (long key = 1; key <= reader.getMaxNodeKey(); key++) {
++        if (reader.moveTo(key)) {
++          sb.append(key).append(':').append(reader.getReferences()).append(',');
++        }
++      }
++    }
++    return sb.toString();
++  }
++
++  private static List<String> fingerprints(final JsonResourceSession session, final int from, final int to) {
++    final List<String> fingerprints = new ArrayList<>();
++    for (int revision = from; revision <= to; revision++) {
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++        fingerprints.add(commit(session, revision) + " " + content(rtx) + " paths=" + pathSummary(session, revision));
++      }
++    }
++    return fingerprints;
++  }
++
++  private static List<Integer> history(final JsonResourceSession session) {
++    return revisionsOf(session.getHistory());
++  }
++
++  private static List<Integer> revisionsOf(final List<RevisionInfo> history) {
++    final List<Integer> revisions = new ArrayList<>(history.size());
++    for (final RevisionInfo info : history) {
++      revisions.add(info.getRevision());
++    }
++    return revisions;
++  }
++
++  private static List<Integer> descending(final int from, final int to) {
++    final List<Integer> revisions = new ArrayList<>();
++    for (int revision = to; revision >= from; revision--) {
++      revisions.add(revision);
++    }
++    return revisions;
++  }
++
++  private static long fileCount(final Path path) throws IOException {
++    try (Stream<Path> files = Files.walk(path)) {
++      return files.filter(Files::isRegularFile).count();
++    }
++  }
++
++  private static long size(final Path path) throws IOException {
++    try (Stream<Path> files = Files.walk(path)) {
++      return files.filter(Files::isRegularFile).mapToLong(file -> file.toFile().length()).sum();
++    }
++  }
++
++  private static void assertRemoved(final JsonResourceSession session, final int revision) {
++    assertThrows(IllegalArgumentException.class, () -> {
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++        fail("revision " + revision + " still opens as " + rtx.getRevisionNumber());
++      }
++    }, "revision " + revision);
++  }
++
++  private static Instant timestamp(final ResourceSession<?, ?> session, final int revision) {
++    for (final RevisionInfo info : session.getHistory()) {
++      if (info.getRevision() == revision) {
++        return info.getRevisionTimestamp();
++      }
++    }
++    throw new IllegalStateException("no revision " + revision);
++  }
++
++  // ===================================================================== remaining revisions
++
++  /** Remaining revisions keep their content, node keys, hashes and path summary. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void remainingRevisionsReadExactlyAsBefore(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    final String diffBefore;
++    final String diffFromOldestBefore;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 40, LAST, 10_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, KEEP, LAST);
++        diffBefore = new BasicJsonDiff("db").generateDiff(session, 26, LAST);
++        diffFromOldestBefore = new BasicJsonDiff("db").generateDiff(session, KEEP, 27);
++      }
++      assertSame(db, db.dropRevisionsBefore("r", KEEP), "returns the database it was called on");
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(before, fingerprints(session, KEEP, LAST), "in the open database");
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(LAST, session.getMostRecentRevisionNumber());
++      assertEquals(before, fingerprints(session, KEEP, LAST), "after reopening");
++      assertEquals(diffBefore, new BasicJsonDiff("db").generateDiff(session, 26, LAST));
++      assertEquals(diffFromOldestBefore, new BasicJsonDiff("db").generateDiff(session, KEEP, 27));
++    }
++  }
++
++  /** Dropped revisions can be opened neither by revision number nor by an instant before the oldest revision. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void removedRevisionsAreGone(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final Instant justBeforeOldest;
++    final List<Instant> removedCommits = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 20, 12, 3_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        justBeforeOldest = timestamp(session, 8).minusMillis(1);
++        for (int revision = 1; revision < 8; revision++) {
++          removedCommits.add(timestamp(session, revision));
++        }
++      }
++      db.dropRevisionsBefore("r", 8);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      for (int revision = 0; revision < 8; revision++) {
++        assertRemoved(session, revision);
++      }
++      final List<Instant> instants = new ArrayList<>(removedCommits);
++      instants.add(justBeforeOldest);
++      instants.add(Instant.MIN);
++      for (final Instant instant : instants) {
++        assertThrows(IllegalArgumentException.class, () -> {
++          try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(instant)) {
++            fail("the instant " + instant + " before the oldest remaining revision opened " + rtx.getRevisionNumber());
++          }
++        });
++      }
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(timestamp(session, 8))) {
++        assertEquals(8, rtx.getRevisionNumber());
++      }
++      assertEquals(descending(8, 12), history(session));
++    }
++  }
++
++  /** Dropping every revision before the newest keeps exactly the newest one. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void keepingOnlyTheNewestRevision(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 40, 12, 9_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, 12, 12);
++      }
++      db.dropRevisionsBefore("r", 12);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(before, fingerprints(session, 12, 12));
++      assertEquals(List.of(12), history(session));
++      for (int revision = 0; revision < 12; revision++) {
++        assertRemoved(session, revision);
++      }
++    }
++  }
++
++  /** Remaining revisions of a document spanning many record pages read as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(value = VersioningType.class, names = {"INCREMENTAL", "DIFFERENTIAL", "SLIDING_SNAPSHOT"})
++  void documentsSpanningManyPages(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 3_000, 14, 200);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, 9, 14);
++      }
++      db.dropRevisionsBefore("r", 9);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(before, fingerprints(session, 9, 14));
++    }
++  }
++
++  static Stream<ResourceConfiguration> configurations() {
++    return Stream.of(
++        config("dewey", VersioningType.SLIDING_SNAPSHOT).useDeweyIDs(true).hashKind(HashType.POSTORDER).storeDiffs(false)
++                                                        .build(),
++        config("plain", VersioningType.INCREMENTAL).buildPathSummary(false).hashKind(HashType.NONE).build(),
++        config("mappedFull", VersioningType.FULL).storageType(StorageType.MEMORY_MAPPED).build(),
++        config("mapped", VersioningType.DIFFERENTIAL).storageType(StorageType.MEMORY_MAPPED).build(),
++        config("mappedIncremental", VersioningType.INCREMENTAL).storageType(StorageType.MEMORY_MAPPED).build(),
++        config("mappedSliding", VersioningType.SLIDING_SNAPSHOT).storageType(StorageType.MEMORY_MAPPED).build(),
++        ResourceConfiguration.newBuilder("window5")
++                             .versioningApproach(VersioningType.INCREMENTAL)
++                             .maxNumberOfRevisionsToRestore(5)
++                             .customCommitTimestamps(true)
++                             .build(),
++        ResourceConfiguration.newBuilder("window2")
++                             .maxNumberOfRevisionsToRestore(2)
++                             .customCommitTimestamps(true)
++                             .build());
++  }
++
++  /** Remaining revisions read as before with Dewey IDs, without a path summary, memory-mapped or with other windows. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("configurations")
++  void otherResourceConfigurations(final ResourceConfiguration config) {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config, 30, 16, 5_000);
++      try (final JsonResourceSession session = db.beginResourceSession(config.getName())) {
++        before = fingerprints(session, 9, 16);
++      }
++      db.dropRevisionsBefore(config.getName(), 9);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession(config.getName())) {
++      assertEquals(before, fingerprints(session, 9, 16));
++      assertRemoved(session, 8);
++    }
++  }
++
++  /** Dropping the revisions before revision 1 removes the bootstrap revision 0 and keeps every other one. */
++  @Test
++  void droppingOnlyRevisionZero() {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 20, 6, 2_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, 1, 6);
++      }
++      db.dropRevisionsBefore("r", 1);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(before, fingerprints(session, 1, 6));
++      assertRemoved(session, 0);
++      assertEquals(descending(1, 6), history(session));
++    }
++  }
++
++  private static List<Integer> revisions(final AbstractTemporalAxis<JsonNodeReadOnlyTrx, JsonNodeTrx> axis) {
++    try (axis) {
++      final List<Integer> revisions = new ArrayList<>();
++      while (axis.hasNext()) {
++        revisions.add(axis.next().getRevisionNumber());
++      }
++      return revisions;
++    }
++  }
++
++  private static void assertNodeHistory(final JsonResourceSession session, final long nodeKey,
++      final boolean nodeHistory, final List<Integer> revisions, final List<String> runs) {
++    if (nodeHistory) {
++      assertEquals(revisions, Arrays.stream(session.getRecordChangeRevisions(nodeKey)).boxed().toList());
++    }
++    final List<Integer> visited = new ArrayList<>();
++    session.scanRecordHistory(nodeKey, (revision, record) -> visited.add(revision));
++    assertEquals(revisions, visited);
++    final List<String> visitedRuns = new ArrayList<>();
++    session.scanValueRuns(nodeKey, (from, to, record) -> visitedRuns.add(from + "-" + to));
++    assertEquals(runs, visitedRuns);
++  }
++
++  /** Record histories and temporal axes start at the oldest remaining revision. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @ValueSource(booleans = {true, false})
++  void nodeHistoriesStartAtTheOldestRevision(final boolean nodeHistory) {
++    final Path path = directory.resolve("db");
++    final long changed;
++    final long unchanged;
++    final long removed;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      db.createResource(config("r", VersioningType.SLIDING_SNAPSHOT).storeNodeHistory(nodeHistory).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("v", new StringValue("v1"));
++        changed = wtx.getNodeKey();
++        wtx.moveToParent();
++        wtx.insertObjectRecordAsLastChild("u", new StringValue("u1"));
++        unchanged = wtx.getNodeKey();
++        wtx.moveToParent();
++        wtx.insertObjectRecordAsLastChild("g", new StringValue("g1"));
++        removed = wtx.getNodeKey();
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= 10; revision++) {
++          if (revision == 2) {
++            // g only exists in revision 1, which is dropped.
++            wtx.moveTo(removed);
++            wtx.remove();
++          }
++          if (revision == 4 || revision == 8) {
++            wtx.moveTo(changed);
++            wtx.setStringValue("v" + revision);
++          } else {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.insertObjectRecordAsLastChild("x" + revision, new StringValue("x"));
++          }
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++      }
++      db.dropRevisionsBefore("r", 6);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<Integer> remaining = List.of(6, 7, 8, 9, 10);
++      final List<String> everyRevision = List.of("6-6", "7-7", "8-8", "9-9", "10-10");
++      // The value set in revision 4 is still current in revision 6, so the history starts there.
++      assertNodeHistory(session, changed, nodeHistory, nodeHistory ? List.of(6, 8) : remaining,
++          nodeHistory ? List.of("6-7", "8-10") : everyRevision);
++      assertNodeHistory(session, unchanged, nodeHistory, nodeHistory ? List.of(6) : remaining,
++          nodeHistory ? List.of("6-10") : everyRevision);
++      // A node removed before the oldest remaining revision has no history left.
++      assertNodeHistory(session, removed, nodeHistory, List.of(), List.of());
++      for (final long nodeKey : new long[] {changed, unchanged}) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(8)) {
++          assertTrue(rtx.moveTo(nodeKey));
++          assertEquals(remaining, revisions(new AllTimeAxis<>(session, rtx)));
++          assertEquals(remaining, revisions(new PrefetchedAllTimeAxis<>(session, rtx)));
++          assertEquals(List.of(8, 7, 6), revisions(new PastAxis<>(session, rtx, IncludeSelf.YES)));
++          assertEquals(List.of(8, 7, 6), revisions(new PrefetchedPastAxis<>(session, rtx, IncludeSelf.YES)));
++        }
++      }
++    }
++  }
++
++  // ===================================================================== the resource keeps working
++
++  /** Commits, reverts and truncation keep working after a drop and only reach remaining revisions. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void commitRevertAndTruncateAfterADrop(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final String revision26;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 40, LAST, 9_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(26)) {
++        revision26 = values(rtx);
++      }
++      db.dropRevisionsBefore("r", KEEP);
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.insertStringValueAsFirstChild("new");
++        wtx.commit("c31");
++        assertThrows(Exception.class, () -> wtx.revertTo(KEEP - 1));
++        wtx.revertTo(26);
++        wtx.commit("c32");
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(32, session.getMostRecentRevisionNumber());
++      assertEquals(descending(KEEP, 32), history(session));
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(31)) {
++        rtx.moveToDocumentRoot();
++        rtx.moveToFirstChild();
++        rtx.moveToFirstChild();
++        assertEquals("new", rtx.getValue());
++      }
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(32)) {
++        assertEquals(revision26, values(rtx));
++      }
++      try (final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        assertThrows(Exception.class, () -> wtx.truncateTo(KEEP - 1));
++        wtx.truncateTo(30);
++      }
++      assertEquals(30, session.getMostRecentRevisionNumber());
++    }
++  }
++
++  /** A node a revert brought back can still be changed after the drop. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void aNodeARevertBroughtBackCanStillBeChanged(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final long restored;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      db.createResource(config("r", type).storeNodeHistory(true).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("kept");
++        wtx.insertStringValueAsRightSibling("removed");
++        restored = wtx.getNodeKey();
++        wtx.commit("c1", commitTime(1));
++        wtx.moveTo(restored);
++        wtx.remove();
++        wtx.commit("c2", commitTime(2));
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        wtx.setStringValue("changed");
++        wtx.commit("c3", commitTime(3));
++        wtx.revertTo(1);
++        wtx.commit("c4", commitTime(4));
++      }
++      db.dropRevisionsBefore("r", 3);
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.moveTo(restored);
++        wtx.setStringValue("after the drop");
++        wtx.commit("c5", commitTime(5));
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(4)) {
++        rtx.moveTo(restored);
++        assertEquals("removed", rtx.getValue());
++      }
++      try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(5)) {
++        rtx.moveTo(restored);
++        assertEquals("after the drop", rtx.getValue());
++      }
++    }
++  }
++
++  /** A second drop after a commit keeps the revisions from its own cutoff on, and a lower one changes nothing. */
++  @Test
++  void droppingTwiceWithACommitInBetween() {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.INCREMENTAL).build(), 30, 15, 4_000);
++      db.dropRevisionsBefore("r", 8);
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.insertStringValueAsFirstChild("after-the-first-drop");
++        wtx.commit("c16");
++      }
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, 12, 16);
++      }
++      db.dropRevisionsBefore("r", 12);
++      db.dropRevisionsBefore("r", 10);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      assertEquals(before, fingerprints(session, 12, 16));
++      assertEquals(descending(12, 16), history(session));
++      assertRemoved(session, 11);
++    }
++  }
++
++  /** Serializing all revisions writes exactly the remaining ones. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void serializingAllRevisionsWritesTheRemainingOnes(final VersioningType type) throws Exception {
++    final Path jsonPath = directory.resolve("json");
++    try (final Database<JsonResourceSession> db = jsonDatabase(jsonPath)) {
++      buildJson(db, config("r", type).build(), 10, 10, 100);
++      db.dropRevisionsBefore("r", 6);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(jsonPath);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final StringWriter all = new StringWriter();
++      JsonSerializer.newBuilder(session, all, -1).build().call();
++      final StringWriter remaining = new StringWriter();
++      JsonSerializer.newBuilder(session, remaining, 6, 7, 8, 9, 10).build().call();
++      assertEquals(remaining.toString(), all.toString());
++    }
++
++    final Path xmlPath = directory.resolve("xml");
++    Databases.createXmlDatabase(new DatabaseConfiguration(xmlPath));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath)) {
++      buildXmlHistory(db, "x", type, StorageType.FILE_CHANNEL);
++      db.dropRevisionsBefore("x", 6);
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath);
++        final XmlResourceSession session = db.beginResourceSession("x")) {
++      final ByteArrayOutputStream all = new ByteArrayOutputStream();
++      XmlSerializer.newBuilder(session, all, -1).build().call();
++      final ByteArrayOutputStream remaining = new ByteArrayOutputStream();
++      XmlSerializer.newBuilder(session, remaining, 6, 7, 8, 9, 10, 11).build().call();
++      assertEquals(remaining.toString(StandardCharsets.UTF_8), all.toString(StandardCharsets.UTF_8));
++      assertEquals(saxEvents(session, 6, 7, 8, 9, 10, 11), saxEvents(session, -1));
++    }
++  }
++
++  /** Serializing all revisions when only one remains writes it like a resource that only ever had one revision. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void serializingAllRevisionsWhenOnlyOneRemains(final VersioningType type) throws Exception {
++    final Path jsonPath = directory.resolve("json");
++    try (final Database<JsonResourceSession> db = jsonDatabase(jsonPath)) {
++      buildJson(db, config("r", type).build(), 10, 10, 100);
++      db.dropRevisionsBefore("r", 10);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(jsonPath);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final StringWriter all = new StringWriter();
++      JsonSerializer.newBuilder(session, all, -1).build().call();
++      final StringWriter remaining = new StringWriter();
++      JsonSerializer.newBuilder(session, remaining, 10).build().call();
++      assertEquals(remaining.toString(), all.toString());
++
++      final StringWriter records = new StringWriter();
++      JsonRecordSerializer.newBuilder(session, 10, records, -1).build().call();
++      final StringWriter recordsRemaining = new StringWriter();
++      JsonRecordSerializer.newBuilder(session, 10, recordsRemaining, 10).build().call();
++      assertEquals(recordsRemaining.toString(), records.toString());
++    }
++
++    final Path xmlPath = directory.resolve("xml");
++    Databases.createXmlDatabase(new DatabaseConfiguration(xmlPath));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath)) {
++      buildXmlHistory(db, "x", type, StorageType.FILE_CHANNEL);
++      db.dropRevisionsBefore("x", 11);
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath);
++        final XmlResourceSession session = db.beginResourceSession("x")) {
++      final ByteArrayOutputStream all = new ByteArrayOutputStream();
++      XmlSerializer.newBuilder(session, all, -1).build().call();
++      final ByteArrayOutputStream remaining = new ByteArrayOutputStream();
++      XmlSerializer.newBuilder(session, remaining, 11).build().call();
++      assertEquals(remaining.toString(StandardCharsets.UTF_8), all.toString(StandardCharsets.UTF_8));
++      assertEquals(saxEvents(session, 11), saxEvents(session, -1));
++    }
++  }
++
++  /** The elements a SAX serialization of the given revisions starts and ends, in order. */
++  private static List<String> saxEvents(final XmlResourceSession session, final int revision, final int... revisions)
++      throws Exception {
++    final List<String> events = new ArrayList<>();
++    final ContentHandler handler = new DefaultHandler() {
++      @Override
++      public void startElement(final String uri, final String localName, final String qName,
++          final Attributes attributes) {
++        events.add("<" + qName);
++      }
++
++      @Override
++      public void endElement(final String uri, final String localName, final String qName) {
++        events.add("</" + qName);
++      }
++    };
++    new SAXSerializer(session, handler, revision, revisions).call();
++    return events;
++  }
++
++  /** The limited and record JSON serializers write exactly the remaining revisions for all revisions. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void limitedAndRecordSerializationOfAllRevisionsWritesTheRemainingOnes(final VersioningType type) throws Exception {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 10, 10, 100);
++      db.dropRevisionsBefore("r", 6);
++    }
++    final int[] remainingRevisions = {6, 7, 8, 9, 10};
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final StringWriter limited = new StringWriter();
++      JsonSerializer.newBuilder(session, limited).revisions(new int[] {-1}).maxLevel(3).build().call();
++      final StringWriter limitedRemaining = new StringWriter();
++      JsonSerializer.newBuilder(session, limitedRemaining).revisions(remainingRevisions).maxLevel(3).build().call();
++      assertEquals(limitedRemaining.toString(), limited.toString());
++
++      final StringWriter records = new StringWriter();
++      JsonRecordSerializer.newBuilder(session, 10, records, -1).build().call();
++      final StringWriter recordsRemaining = new StringWriter();
++      JsonRecordSerializer.newBuilder(session, 10, recordsRemaining, remainingRevisions).build().call();
++      assertEquals(recordsRemaining.toString(), records.toString());
++    }
++  }
++
++  // ===================================================================== space
++
++  /** Dropping all but the newest of many revisions leaves the resource at least 3 times smaller. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void droppingAllButTheNewestGivesTheSpaceBack(final VersioningType type) throws IOException {
++    // {array members, revisions, length of the value rewritten in every revision}
++    final int[][] workloads = {{10, LAST, 10_000}, {400, 40, 1_000}, {2_000, 20, 5_000}};
++    for (final StorageType storage : new StorageType[] {StorageType.FILE_CHANNEL, StorageType.MEMORY_MAPPED}) {
++      for (final int[] workload : workloads) {
++        final String label = storage + " " + Arrays.toString(workload);
++        final Path path = directory.resolve("db-" + storage + "-" + workload[0]);
++        try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++          buildJson(db, config("r", type).storageType(storage).build(), workload[0], workload[1], workload[2]);
++          final Path resource;
++          try (final JsonResourceSession session = db.beginResourceSession("r")) {
++            resource = session.getResourceConfig().getResource();
++          }
++          final long before = size(resource);
++          db.dropRevisionsBefore("r", workload[1]);
++          final long after = size(resource);
++          assertTrue(after * 3 <= before, label + ": before " + before + " bytes, after " + after + " bytes");
++        }
++      }
++    }
++  }
++
++  /**
++   * Field {@code v} holds {@code large} only in revision 10 of 12: revision 11 replaces it with "small" or
++   * deletes the field. Field {@code n} changes in every other revision.
++   */
++  private static void buildLargeOnlyInRevisionTen(final Database<JsonResourceSession> db, final String name,
++      final VersioningType type, final String large, final boolean deleted) {
++    db.createResource(config(name, type).build());
++    try (final JsonResourceSession session = db.beginResourceSession(name);
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertObjectAsFirstChild();
++      wtx.insertObjectRecordAsFirstChild("v", new StringValue("v1"));
++      wtx.moveToParent();
++      wtx.insertObjectRecordAsLastChild("n", new StringValue("n1"));
++      wtx.commit();
++      for (int revision = 2; revision <= 12; revision++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        if (revision == 10) {
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue(large);
++        } else if (revision == 11 && deleted) {
++          wtx.moveToFirstChild();
++          wtx.remove();
++        } else if (revision == 11) {
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("small");
++        } else {
++          wtx.moveToLastChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("n" + revision);
++        }
++        wtx.commit();
++      }
++    }
++  }
++
++  /** Dropping all but the newest of many revisions leaves an Xml resource at least 3 times smaller too. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void droppingAllButTheNewestGivesXmlSpaceBackToo(final VersioningType type) throws IOException {
++    for (final StorageType storage : new StorageType[] {StorageType.FILE_CHANNEL, StorageType.MEMORY_MAPPED}) {
++      xmlSpaceBack(type, storage);
++    }
++  }
++
++  private void xmlSpaceBack(final VersioningType type, final StorageType storage) throws IOException {
++    final Path path = directory.resolve("xml-" + storage);
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      db.createResource(config("x", type).storageType(storage).build());
++      final Random random = new Random(17);
++      final Path resource;
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        resource = session.getResourceConfig().getResource();
++        wtx.insertElementAsFirstChild(new QNm("root"));
++        for (int i = 0; i < 20; i++) {
++          wtx.insertElementAsFirstChild(new QNm("e" + i));
++          wtx.insertTextAsFirstChild(random(random, 2_000));
++          wtx.moveToParent();
++          wtx.moveToParent();
++        }
++        wtx.commit();
++        for (int revision = 2; revision <= 30; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          do {
++            wtx.moveToFirstChild();
++            wtx.setValue(random(random, 2_000));
++            wtx.moveToParent();
++          } while (wtx.moveToRightSibling());
++          wtx.commit();
++        }
++      }
++      final long before = size(resource);
++      db.dropRevisionsBefore("x", 30);
++      final long after = size(resource);
++      assertTrue(after * 3 <= before, storage + ": before " + before + " bytes, after " + after + " bytes");
++    }
++  }
++
++  /**
++   * A large value that only removed revisions held takes no space once they are dropped: the value is
++   * most of the resource, which shrinks to at most a third of its size.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("versioningTypesAndRemoval")
++  void aValueOnlyRemovedRevisionsHeldTakesNoSpace(final VersioningType type, final boolean deleted, final int length)
++      throws IOException {
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildLargeOnlyInRevisionTen(db, "r", type, random(new Random(23), length), deleted);
++      final Path resource;
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        resource = session.getResourceConfig().getResource();
++      }
++      final long before = size(resource);
++      db.dropRevisionsBefore("r", 12);
++      final long after = size(resource);
++      assertTrue(after * 3 <= before, "revision 10 alone held a " + length + " character value; before "
++          + before + " bytes, after keeping only revision 12 " + after + " bytes");
++    }
++  }
++
++  /**
++   * Every versioning approach, with the value replaced or its field deleted in revision 11, for a value
++   * of 400,000 and of 60,000 characters.
++   */
++  static Stream<Arguments> versioningTypesAndRemoval() {
++    return Stream.of(VersioningType.values())
++                 .flatMap(type -> Stream.of(Arguments.of(type, false, 400_000), Arguments.of(type, true, 400_000),
++                     Arguments.of(type, false, 60_000), Arguments.of(type, true, 60_000)));
++  }
++
++  /**
++   * Writes {@code revisions} revisions of a 1,500 item JSON array or XML element in which each revision
++   * changes the items whose index is congruent to the revision modulo {@code every}, drops the
++   * revisions before {@code cut}, and returns the resource's size.
++   */
++  private long sizeAfterDropping(final String name, final VersioningType type, final boolean xml,
++      final int revisions, final int cut, final int every) throws IOException {
++    final Path path = directory.resolve(name);
++    final Path resource;
++    if (xml) {
++      Databases.createXmlDatabase(new DatabaseConfiguration(path));
++      try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++        db.createResource(config("r", type).build());
++        try (final XmlResourceSession session = db.beginResourceSession("r");
++            final XmlNodeTrx wtx = session.beginNodeTrx()) {
++          resource = session.getResourceConfig().getResource();
++          wtx.insertElementAsFirstChild(new QNm("root"));
++          wtx.insertElementAsFirstChild(new QNm("e"));
++          wtx.insertTextAsFirstChild("t0");
++          for (int i = 1; i < 1_500; i++) {
++            wtx.moveToParent();
++            wtx.insertElementAsRightSibling(new QNm("e"));
++            wtx.insertTextAsFirstChild("t" + i);
++          }
++          wtx.commit();
++          for (int revision = 2; revision <= revisions; revision++) {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.moveToFirstChild();
++            int index = 0;
++            do {
++              if (index % every == revision % every) {
++                wtx.moveToFirstChild();
++                wtx.setValue("t" + index + "r" + revision);
++                wtx.moveToParent();
++              }
++              index++;
++            } while (wtx.moveToRightSibling());
++            wtx.commit();
++          }
++        }
++        db.dropRevisionsBefore("r", cut);
++      }
++    } else {
++      try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++        db.createResource(config("r", type).build());
++        try (final JsonResourceSession session = db.beginResourceSession("r");
++            final JsonNodeTrx wtx = session.beginNodeTrx()) {
++          resource = session.getResourceConfig().getResource();
++          wtx.insertArrayAsFirstChild();
++          wtx.insertStringValueAsFirstChild("m0");
++          for (int i = 1; i < 1_500; i++) {
++            wtx.insertStringValueAsRightSibling("m" + i);
++          }
++          wtx.commit();
++          for (int revision = 2; revision <= revisions; revision++) {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.moveToFirstChild();
++            int index = 0;
++            do {
++              if (index % every == revision % every) {
++                wtx.setStringValue("m" + index + "r" + revision);
++              }
++              index++;
++            } while (wtx.moveToRightSibling());
++            wtx.commit();
++          }
++        }
++        db.dropRevisionsBefore("r", cut);
++      }
++    }
++    return size(resource);
++  }
++
++  /**
++   * With many revisions left, incremental and sliding-snapshot versioning still take up less disk space
++   * than full versioning after the drop.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(value = VersioningType.class, names = {"INCREMENTAL", "SLIDING_SNAPSHOT"})
++  void remainingRevisionsKeepWhatTheirVersioningSaves(final VersioningType type) throws IOException {
++    // {revisions, oldest remaining revision, every how many items one changes}
++    final int[][] workloads = {{20, 5, 97}, {30, 10, 61}};
++    for (final int[] workload : workloads) {
++      for (final boolean xml : new boolean[] {false, true}) {
++        final String format = xml ? "XML" : "JSON";
++        final String name = format + "-" + workload[0];
++        final long versioned =
++            sizeAfterDropping(name + "-" + type, type, xml, workload[0], workload[1], workload[2]);
++        final long full =
++            sizeAfterDropping(name + "-FULL", VersioningType.FULL, xml, workload[0], workload[1], workload[2]);
++        assertTrue(versioned < full, format + " revisions " + workload[1] + " to " + workload[0] + " take "
++            + versioned + " bytes with " + type + " versioning and " + full + " bytes with FULL versioning");
++      }
++    }
++  }
++
++  // ===================================================================== refusals
++
++  /**
++   * Revisions outside 1 to the most recent one, and revision 1 of a resource without commits, are
++   * refused with an IllegalArgumentException.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void revisionsOutsideTheHistoryAreRefused(final VersioningType type) {
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildJson(db, config("r", type).build(), 10, 6, 1_000);
++      for (final int revision : new int[] {Integer.MIN_VALUE, -1, 0, 7, Integer.MAX_VALUE}) {
++        assertThrows(IllegalArgumentException.class, () -> db.dropRevisionsBefore("r", revision),
++            "revision " + revision);
++      }
++      db.createResource(config("empty", type).build());
++      assertThrows(IllegalArgumentException.class, () -> db.dropRevisionsBefore("empty", 1),
++          "revision 1 of a resource without commits");
++    }
++  }
++
++  /** A call while the resource is open in a session is refused and changes nothing. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void anOpenSessionIsRefusedAndNothingChanges(final VersioningType type) {
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildJson(db, config("r", type).build(), 10, 6, 1_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        final List<String> before = fingerprints(session, 1, 6);
++        assertThrows(IllegalStateException.class, () -> db.dropRevisionsBefore("r", 4));
++        assertEquals(before, fingerprints(session, 1, 6));
++        assertEquals(descending(1, 6), history(session));
++      }
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(2)) {
++        assertEquals(2, rtx.getRevisionNumber());
++      }
++    }
++  }
++
++  /** A session opened on the resource through another database handle is refused too. */
++  @Test
++  void aSessionOnAnotherHandleIsRefusedToo() {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 10, 6, 1_000);
++      try (final Database<JsonResourceSession> other = Databases.openJsonDatabase(path);
++          final JsonResourceSession session = other.beginResourceSession("r")) {
++        assertThrows(IllegalStateException.class, () -> db.dropRevisionsBefore("r", 4));
++        assertEquals(descending(1, 6), history(session));
++      }
++    }
++  }
++
++  /** How long a drop may take before the test gives up on it. */
++  private static final long DROP_TIMEOUT_SECONDS = 120;
++
++  /** How long to wait between two looks at a running drop's files. */
++  private static final long POLL_NANOS = TimeUnit.MICROSECONDS.toNanos(50);
++
++  /**
++   * A session asked for on another thread while a drop is changing the resource's files may be
++   * refused or wait for the drop, but a session it gets only shows the remaining revisions once the
++   * drop has finished. The session is asked for once the drop's first change shows up in the
++   * database directory, so the drop has already found the resource not open in any session.
++   */
++  @Test
++  void aSessionAskedForWhileADropRunsOnlyShowsTheRemainingRevisions() throws InterruptedException {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.INCREMENTAL).build(), 30, 40, 4_000);
++      final List<String> newest;
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        newest = fingerprints(session, 40, 40);
++      }
++      final AtomicReference<RuntimeException> dropFailure = new AtomicReference<>();
++      final Thread dropping = new Thread(() -> {
++        try {
++          db.dropRevisionsBefore("r", 40);
++        } catch (final RuntimeException e) {
++          dropFailure.set(e);
++        }
++      }, "drop");
++      final List<String> untouched = directoryState(path);
++      dropping.start();
++      awaitFirstChange(path, untouched, dropping);
++      final long giveUpBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(DROP_TIMEOUT_SECONDS);
++      JsonResourceSession session = null;
++      while (session == null) {
++        try {
++          session = db.beginResourceSession("r");
++        } catch (final RuntimeException refused) {
++          if (System.nanoTime() > giveUpBy) {
++            throw new AssertionError("the resource still can not be opened after the drop", refused);
++          }
++          LockSupport.parkNanos(POLL_NANOS);
++        }
++      }
++      try {
++        dropping.join(TimeUnit.SECONDS.toMillis(DROP_TIMEOUT_SECONDS));
++        assertFalse(dropping.isAlive(), "the drop did not finish");
++        assertNull(dropFailure.get(), () -> "the drop failed: " + dropFailure.get());
++        assertEquals(List.of(40), history(session));
++        assertRemoved(session, 5);
++        assertEquals(newest, fingerprints(session, 40, 40));
++      } finally {
++        session.close();
++      }
++    }
++  }
++
++  /**
++   * Waits until the files below {@code root} differ from {@code untouched} or {@code thread} has
++   * ended.
++   */
++  private static void awaitFirstChange(final Path root, final List<String> untouched, final Thread thread) {
++    while (thread.isAlive() && directoryState(root).equals(untouched)) {
++      LockSupport.parkNanos(POLL_NANOS);
++    }
++  }
++
++  /** Every file and directory below {@code root} with its identity, size and modification time. */
++  private static List<String> directoryState(final Path root) {
++    try (Stream<Path> paths = Files.walk(root)) {
++      return paths.map(file -> root.relativize(file) + ":" + attributes(file)).toList();
++    } catch (final IOException | UncheckedIOException e) {
++      return List.of("changed while being listed: " + e);
++    }
++  }
++
++  private static String attributes(final Path file) {
++    try {
++      final BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
++      return attributes.fileKey() + "/" + attributes.size() + "/"
++          + attributes.lastModifiedTime().to(TimeUnit.NANOSECONDS);
++    } catch (final IOException e) {
++      return "missing";
++    }
++  }
++
++  // ============================== content, metadata and recorded changes of remaining revisions
++
++  /**
++   * Build a resource with {@link #buildJson} ({@code members}, {@code revisions}, {@code longLength}), drop the
++   * revisions before {@code keep} and check that the content, node keys and hashes of the remaining revisions
++   * stay the same.
++   */
++  private void contentAfterDrop(final ResourceConfiguration config, final int members, final int revisions,
++      final int longLength, final int keep) {
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config, members, revisions, longLength);
++      try (final JsonResourceSession session = db.beginResourceSession(config.getName())) {
++        for (int revision = keep; revision <= revisions; revision++) {
++          try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            before.add(content(rtx));
++          }
++        }
++      }
++      db.dropRevisionsBefore(config.getName(), keep);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession(config.getName())) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = keep; revision <= revisions; revision++) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          after.add(content(rtx));
++        }
++      }
++      assertEquals(before, after);
++    }
++  }
++
++  /** Remaining revisions keep their content when every value fits inline in its record page. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void smallValuesOnly(final VersioningType type) {
++    contentAfterDrop(config("r", type).build(), 40, 12, 20, 7);
++  }
++
++  /** Remaining revisions keep their content when values are too large for a record page. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void valuesTooLargeForARecordPage(final VersioningType type) {
++    contentAfterDrop(config("r", type).build(), 8, 12, 20_000, 7);
++  }
++
++  /** Remaining revisions keep their commit timestamps, messages and authors, and the history lists only them. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void commitTimestampsMessagesAndAuthorsStay(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    final long[] timestampsBefore;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 10, 10, 100);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        for (int revision = 6; revision <= 10; revision++) {
++          before.add(commit(session, revision));
++        }
++        timestampsBefore = Arrays.copyOf(session.getHistoryTimestamps(), 5);
++      }
++      db.dropRevisionsBefore("r", 6);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 6; revision <= 10; revision++) {
++        after.add(commit(session, revision));
++      }
++      assertEquals(before, after);
++      assertArrayEquals(timestampsBefore, session.getHistoryTimestamps());
++      // The most recent n revisions, clamped to the oldest remaining one like before to the first one.
++      assertEquals(descending(8, 10), revisionsOf(session.getHistory(3)));
++      for (final int count : new int[] {5, 6, 7, 9, 10, 20}) {
++        assertEquals(descending(6, 10), revisionsOf(session.getHistory(count)), "getHistory(" + count + ")");
++      }
++    }
++  }
++
++  /** The recorded changes of every remaining revision, the oldest one included, stay. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void recordedChangesOfTheRemainingRevisionsStay(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", type).build(), 20, 10, 100);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        for (int revision = 6; revision <= 10; revision++) {
++          try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            before.add(rtx.getUpdateOperations().toString());
++          }
++        }
++      }
++      db.dropRevisionsBefore("r", 6);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 6; revision <= 10; revision++) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          after.add(rtx.getUpdateOperations().toString());
++        }
++      }
++      assertEquals(before, after);
++    }
++  }
++
++  /** Every versioning approach, for an oldest revision committed after a revert and one stored without diffs. */
++  static Stream<Arguments> oldestRevisionsWithoutAChangeFile() {
++    return Stream.of(VersioningType.values())
++                 .flatMap(type -> Stream.of(Arguments.of(type, "revert"), Arguments.of(type, "no stored diffs")));
++  }
++
++  /**
++   * The changes made in the oldest remaining revision stay accessible even when they were never stored
++   * (they are then computed from the revision before it).
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("oldestRevisionsWithoutAChangeFile")
++  void changesOfAnOldestRevisionWithoutAChangeFileStay(final VersioningType type, final String kind) {
++    final boolean revert = kind.equals("revert");
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      db.createResource(config("r", type).storeDiffs(revert).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("v", new StringValue("v1"));
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= 8; revision++) {
++          if (revert && revision == 6) {
++            wtx.revertTo(3);
++          } else {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.moveToFirstChild();
++            wtx.moveToFirstChild();
++            wtx.setStringValue("v" + revision);
++          }
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++      }
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        for (int revision = 6; revision <= 8; revision++) {
++          try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            before.add(rtx.getUpdateOperations().toString());
++          }
++        }
++      }
++      assertNotEquals("[]", before.get(0), "the oldest remaining revision changed something");
++      db.dropRevisionsBefore("r", 6);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 6; revision <= 8; revision++) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          after.add(rtx.getUpdateOperations().toString());
++        }
++      }
++      assertEquals(before, after);
++    }
++  }
++
++  /** Dropping on a freshly opened database leaves the remaining revisions as they were. */
++  @Test
++  void droppingRightAfterTheDatabaseIsOpened() {
++    final Path path = directory.resolve("db");
++    final List<String> before;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 30, 12, 4_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        before = fingerprints(session, 8, 12);
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.dropRevisionsBefore("r", 8);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(before, fingerprints(session, 8, 12));
++        assertEquals(descending(8, 12), history(session));
++      }
++    }
++  }
++
++  /** Other resources of the database keep every revision. */
++  @Test
++  void otherResourcesOfTheDatabaseAreUntouched() {
++    final Path path = directory.resolve("db");
++    final List<String> other;
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 20, 10, 3_000);
++      buildJson(db, config("other", VersioningType.SLIDING_SNAPSHOT).build(), 20, 10, 3_000);
++      try (final JsonResourceSession session = db.beginResourceSession("other")) {
++        other = fingerprints(session, 1, 10);
++      }
++      db.dropRevisionsBefore("r", 8);
++      try (final JsonResourceSession session = db.beginResourceSession("other")) {
++        assertEquals(other, fingerprints(session, 1, 10));
++        assertEquals(descending(1, 10), history(session));
++      }
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("other")) {
++      assertEquals(other, fingerprints(session, 1, 10));
++    }
++  }
++
++  /** A resource removed and created again under the same name starts with all of its revisions. */
++  @Test
++  void aResourceRecreatedUnderTheSameNameStartsFresh() {
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 20, 10, 3_000);
++      db.dropRevisionsBefore("r", 8);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(descending(8, 10), history(session));
++      }
++      db.removeResource("r");
++      buildJson(db, config("r", VersioningType.SLIDING_SNAPSHOT).build(), 20, 4, 3_000);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(descending(1, 4), history(session));
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(1)) {
++          assertEquals(1, rtx.getRevisionNumber());
++        }
++      }
++    }
++  }
++
++  /** Dropping again at or below the current oldest revision changes nothing. */
++  @Test
++  void droppingTheSameRevisionAgainChangesNothing() {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildJson(db, config("r", VersioningType.INCREMENTAL).build(), 20, 10, 3_000);
++      db.dropRevisionsBefore("r", 7);
++      final List<String> once;
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        once = fingerprints(session, 7, 10);
++      }
++      db.dropRevisionsBefore("r", 7);
++      db.dropRevisionsBefore("r", 3);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(once, fingerprints(session, 7, 10));
++        assertEquals(descending(7, 10), history(session));
++      }
++    }
++  }
++
++  /** XML path, name and CAS indexes of the remaining revisions answer as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void xmlPathAndNameIndexes(final VersioningType type) {
++    final Path path = directory.resolve("xml");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    final List<String> before = new ArrayList<>();
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      db.createResource(config("x", type).build());
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        session.getWtxIndexController(wtx.getRevisionNumber())
++               .createIndexes(Set.of(IndexDefs.createPathIdxDef(Set.of(), 0, IndexDef.DbType.XML),
++                   IndexDefs.createNameIdxDef(1, IndexDef.DbType.XML),
++                   IndexDefs.createCASIdxDef(false, Type.STR, Set.of(), 2, IndexDef.DbType.XML)), wtx);
++        wtx.insertElementAsFirstChild(new QNm("root"));
++        wtx.commit();
++        for (int revision = 2; revision <= 10; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.insertElementAsFirstChild(new QNm(revision % 2 == 0 ? "even" : "odd"));
++          wtx.insertTextAsFirstChild("t" + revision);
++          if (revision % 4 == 0) {
++            wtx.moveToDocumentRoot();
++            wtx.moveToFirstChild();
++            wtx.moveToLastChild();
++            wtx.remove();
++          }
++          wtx.commit();
++        }
++        for (int revision = 6; revision <= 10; revision++) {
++          before.add(xmlIndexes(session, revision));
++        }
++      }
++      db.dropRevisionsBefore("x", 6);
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path);
++        final XmlResourceSession session = db.beginResourceSession("x")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 6; revision <= 10; revision++) {
++        after.add(xmlIndexes(session, revision));
++      }
++      assertEquals(before, after);
++    }
++  }
++
++  private static String xmlIndexes(final XmlResourceSession session, final int revision) {
++    try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++      final var controller = session.getRtxIndexController(revision);
++      final var storage = rtx.getStorageEngineReader();
++      final StringBuilder sb = new StringBuilder(revision + ": path=");
++      sb.append(keys(controller.openPathIndex(storage, controller.getIndexes().getIndexDef(0, IndexType.PATH),
++            controller.createPathFilter(Set.of(), rtx))))
++        .append(" name=")
++        .append(keys(controller.openNameIndex(storage,
++            controller.getIndexes()
++                      .getIndexDef(IndexDefs.createNameIdxDef(1, IndexDef.DbType.XML).getID(), IndexType.NAME),
++            controller.createNameFilter(Set.of()))));
++      final IndexDef casDef = controller.getIndexes().getIndexDef(2, IndexType.CAS);
++      sb.append(" cas=")
++        .append(keys(controller.openCASIndex(storage, casDef,
++            controller.createCASFilter(Set.of(), null, SearchMode.EQUAL, new XmlPCRCollector(rtx)))));
++      for (final String value : List.of("t2", "t5", "t6", "t9", "t10", "nothing")) {
++        sb.append(' ')
++          .append(value)
++          .append('=')
++          .append(keys(controller.openCASIndex(storage, casDef,
++              controller.createCASFilter(Set.of(), new Str(value), SearchMode.EQUAL, new XmlPCRCollector(rtx)))));
++      }
++      return sb.toString();
++    }
++  }
++
++  // ===================================================================== secondary indexes
++
++  private static String keys(final Iterator<NodeReferences> references) {
++    return keySet(references).toString();
++  }
++
++  private static TreeSet<Long> keySet(final Iterator<NodeReferences> references) {
++    final TreeSet<Long> keys = new TreeSet<>();
++    while (references.hasNext()) {
++      final var iterator = references.next().getNodeKeys().getLongIterator();
++      while (iterator.hasNext()) {
++        keys.add(iterator.next());
++      }
++    }
++    return keys;
++  }
++
++  /** The nodes an index answer references, described by kind, name and value and sorted, not by key. */
++  private static String nodes(final Iterator<NodeReferences> references, final JsonNodeReadOnlyTrx rtx) {
++    final List<String> nodes = new ArrayList<>();
++    for (final long key : keySet(references)) {
++      final StringBuilder sb = new StringBuilder();
++      if (rtx.moveTo(key)) {
++        sb.append(rtx.getKind());
++        describeValue(rtx, sb);
++      } else {
++        sb.append("missing");
++      }
++      nodes.add(sb.toString());
++    }
++    nodes.sort(null);
++    return nodes.toString();
++  }
++
++  private static final List<String> PROBED_VALUES = List.of("v3", "v7", "v12", "same", "x", "nothing");
++
++  private static String indexes(final JsonResourceSession session, final int revision) {
++    return indexes(session, revision, false);
++  }
++
++  /**
++   * The answers of the path, name and CAS indexes at {@code revision}, as node keys or, with
++   * {@code byNode}, as the nodes they reference.
++   */
++  private static String indexes(final JsonResourceSession session, final int revision, final boolean byNode) {
++    try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision);
++        final JsonNodeReadOnlyTrx describer = session.beginNodeReadOnlyTrx(revision)) {
++      final Function<Iterator<NodeReferences>, String> answer = references -> byNode
++          ? nodes(references, describer)
++          : keys(references);
++      final var controller = session.getRtxIndexController(revision);
++      final var storage = rtx.getStorageEngineReader();
++      final StringBuilder sb = new StringBuilder(revision + ":");
++      final IndexDef pathDef = controller.getIndexes().getIndexDef(0, IndexType.PATH);
++      if (pathDef != null) {
++        sb.append(" path=")
++          .append(answer.apply(controller.openPathIndex(storage, pathDef, controller.createPathFilter(Set.of(), rtx))));
++      }
++      final IndexDef nameDef = controller.getIndexes()
++                                         .getIndexDef(IndexDefs.createNameIdxDef(1, IndexDef.DbType.JSON).getID(),
++                                             IndexType.NAME);
++      if (nameDef != null) {
++        sb.append(" name=").append(answer.apply(controller.openNameIndex(storage, nameDef, controller.createNameFilter(Set.of()))));
++      }
++      final IndexDef casDef = controller.getIndexes().getIndexDef(2, IndexType.CAS);
++      if (casDef != null) {
++        sb.append(" cas=")
++          .append(answer.apply(controller.openCASIndex(storage, casDef,
++              controller.createCASFilter(Set.of(), null, SearchMode.EQUAL, new JsonPCRCollector(rtx)))));
++        for (final String value : PROBED_VALUES) {
++          sb.append(' ')
++            .append(value)
++            .append('=')
++            .append(answer.apply(controller.openCASIndex(storage, casDef,
++                controller.createCASFilter(Set.of(), new Str(value), SearchMode.EQUAL, new JsonPCRCollector(rtx)))));
++        }
++      }
++      return sb.toString();
++    }
++  }
++
++  private static void createIndexes(final JsonResourceSession session, final JsonNodeTrx wtx) {
++    session.getWtxIndexController(wtx.getRevisionNumber())
++           .createIndexes(Set.of(IndexDefs.createPathIdxDef(Set.of(), 0, IndexDef.DbType.JSON),
++               IndexDefs.createNameIdxDef(1, IndexDef.DbType.JSON),
++               IndexDefs.createCASIdxDef(false, Type.STR, Set.of(), 2, IndexDef.DbType.JSON)), wtx);
++  }
++
++  /**
++   * An array of objects: each revision prepends an object with a new value, every fifth removes the last
++   * object, and {@code shared} objects carry the value {@code same}, giving that CAS key a long posting
++   * list. The indexes are created in {@code indexedFrom}.
++   */
++  private static void buildIndexed(final Database<JsonResourceSession> db, final VersioningType type,
++      final int indexedFrom, final int shared) {
++    db.createResource(config("r", type).build());
++    try (final JsonResourceSession session = db.beginResourceSession("r");
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      if (indexedFrom == 1) {
++        createIndexes(session, wtx);
++      }
++      wtx.insertArrayAsFirstChild();
++      wtx.insertObjectAsFirstChild();
++      wtx.insertObjectRecordAsFirstChild("k", new StringValue("v1"));
++      for (int i = 0; i < shared; i++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("s", new StringValue("same"));
++      }
++      wtx.commit("c1", commitTime(1));
++      for (int revision = 2; revision <= 14; revision++) {
++        if (revision == indexedFrom) {
++          createIndexes(session, wtx);
++        }
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild(revision % 2 == 0 ? "k" : "j", new StringValue("v" + revision));
++        if (revision % 5 == 0) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToLastChild();
++          wtx.remove();
++        }
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  private void assertIndexesSurvive(final VersioningType type, final int indexedFrom, final int shared) {
++    assertIndexesSurvive(type, indexedFrom, shared, 9);
++  }
++
++  private void assertIndexesSurvive(final VersioningType type, final int indexedFrom, final int shared,
++      final int keep) {
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildIndexed(db, type, indexedFrom, shared);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        for (int revision = keep; revision <= 14; revision++) {
++          before.add(indexes(session, revision));
++        }
++      }
++      db.dropRevisionsBefore("r", keep);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = keep; revision <= 14; revision++) {
++        after.add(indexes(session, revision));
++      }
++      assertEquals(before, after);
++      try (final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("k", new StringValue("x"));
++        wtx.commit("c15");
++      }
++      final String latest = indexes(session, 15);
++      assertTrue(!latest.contains(" x=[] "), "the index is not maintained after the drop: " + latest);
++      final List<String> again = new ArrayList<>();
++      for (int revision = keep; revision <= 14; revision++) {
++        again.add(indexes(session, revision));
++      }
++      assertEquals(after, again);
++    }
++  }
++
++  /** An array that grows by 100 strings in each of 30 revisions, with every index created up front. */
++  private static void buildGrowing(final Database<JsonResourceSession> db, final VersioningType type) {
++    db.createResource(config("r", type).build());
++    final Random random = new Random(7);
++    try (final JsonResourceSession session = db.beginResourceSession("r");
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      createIndexes(session, wtx);
++      wtx.insertArrayAsFirstChild();
++      wtx.insertStringValueAsFirstChild(random(random, 12));
++      for (int i = 1; i < 100; i++) {
++        wtx.insertStringValueAsRightSibling(random(random, 12));
++      }
++      wtx.commit("c1", commitTime(1));
++      for (int revision = 2; revision <= 30; revision++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        for (int i = 0; i < 100; i++) {
++          wtx.insertStringValueAsRightSibling(random(random, 12));
++        }
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  /** Path, CAS and name indexes that grew inner pages over the history keep answering as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void indexesThatGrewThroughTheHistoryKeepAnswering(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    final List<String> before = new ArrayList<>();
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildGrowing(db, type);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        for (int revision = 20; revision <= 30; revision++) {
++          before.add(indexes(session, revision));
++        }
++      }
++      db.dropRevisionsBefore("r", 20);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final JsonResourceSession session = db.beginResourceSession("r")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 20; revision <= 30; revision++) {
++        after.add(indexes(session, revision));
++      }
++      assertEquals(before, after);
++    }
++  }
++
++  /** Path, CAS and name indexes created in the first revision keep answering as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void indexesKeepAnswering(final VersioningType type) {
++    assertIndexesSurvive(type, 1, 0);
++  }
++
++  /** Indexes created part-way through the history keep answering as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void indexesCreatedPartWayThroughTheHistory(final VersioningType type) {
++    assertIndexesSurvive(type, 6, 0);
++  }
++
++  /**
++   * Index definitions only dropped revisions used leave nothing behind: two rounds that each add an
++   * index and then drop every revision but the newest leave the resource with the same number of
++   * files.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void indexDefinitionsOnlyDroppedRevisionsUsedLeaveNothingBehind(final VersioningType type) throws IOException {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      db.createResource(config("r", type).build());
++      final Path resource = path.resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile()).resolve("r");
++      addAnIndexAndDropTheRevisionsBefore(db, Set.of(IndexDefs.createPathIdxDef(Set.of(), 0, IndexDef.DbType.JSON)), 1);
++      final long filesAfterTheFirstRound = fileCount(resource);
++      final int newest =
++          addAnIndexAndDropTheRevisionsBefore(db, Set.of(IndexDefs.createNameIdxDef(1, IndexDef.DbType.JSON)), 4);
++      try (final JsonResourceSession session = db.beginResourceSession("r")) {
++        assertEquals(descending(newest, newest), history(session));
++      }
++      assertEquals(filesAfterTheFirstRound, fileCount(resource),
++          "files after a second round that added an index and dropped every revision but the newest");
++    }
++  }
++
++  /**
++   * Commit three revisions starting at {@code firstRevision}, the first of which adds
++   * {@code indexes}, then drop every revision before the newest.
++   *
++   * @return the newest revision
++   */
++  private static int addAnIndexAndDropTheRevisionsBefore(final Database<JsonResourceSession> db,
++      final Set<IndexDef> indexes, final int firstRevision) {
++    final int newest = firstRevision + 2;
++    try (final JsonResourceSession session = db.beginResourceSession("r");
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      session.getWtxIndexController(wtx.getRevisionNumber()).createIndexes(indexes, wtx);
++      for (int revision = firstRevision; revision <= newest; revision++) {
++        wtx.moveToDocumentRoot();
++        if (wtx.hasFirstChild()) {
++          wtx.moveToFirstChild();
++        } else {
++          wtx.insertArrayAsFirstChild();
++        }
++        wtx.insertStringValueAsFirstChild("v" + revision);
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++    db.dropRevisionsBefore("r", newest);
++    return newest;
++  }
++
++  static Stream<Arguments> longPostingLists() {
++    return Stream.of(VersioningType.INCREMENTAL, VersioningType.DIFFERENTIAL, VersioningType.SLIDING_SNAPSHOT)
++                 .flatMap(type -> Stream.of(Arguments.of(type, 2), Arguments.of(type, 4), Arguments.of(type, 9)));
++  }
++
++  /** Path, CAS and name indexes with a long posting list keep answering as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("longPostingLists")
++  void indexesWithALongPostingList(final VersioningType type, final int keep) {
++    assertIndexesSurvive(type, 1, 3_000, keep);
++  }
++
++  /**
++   * Commits on top of the remaining revisions read and are indexed like the same commits on an untouched
++   * twin. Node keys and hashes of the new nodes are not compared.
++   */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(value = VersioningType.class, names = {"INCREMENTAL", "DIFFERENTIAL", "SLIDING_SNAPSHOT"})
++  void aDroppedResourceKeepsBehavingLikeItsUntouchedTwin(final VersioningType type) {
++    final Path path = directory.resolve("db");
++    try (final Database<JsonResourceSession> db = jsonDatabase(path)) {
++      buildIndexed(db, type, 1, 300);
++      db.dropRevisionsBefore("r", 9);
++    }
++    final Path twinPath = directory.resolve("twin");
++    try (final Database<JsonResourceSession> twin = jsonDatabase(twinPath)) {
++      buildIndexed(twin, type, 1, 300);
++    }
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path);
++        final Database<JsonResourceSession> twin = Databases.openJsonDatabase(twinPath);
++        final JsonResourceSession session = db.beginResourceSession("r");
++        final JsonResourceSession twinSession = twin.beginResourceSession("r");
++        final JsonNodeTrx wtx = session.beginNodeTrx();
++        final JsonNodeTrx twinWtx = twinSession.beginNodeTrx()) {
++      for (int revision = 15; revision <= 22; revision++) {
++        for (final JsonNodeTrx writer : List.of(wtx, twinWtx)) {
++          writer.moveToDocumentRoot();
++          writer.moveToFirstChild();
++          writer.insertObjectAsFirstChild();
++          writer.insertObjectRecordAsFirstChild(revision % 3 == 0 ? "same" : "k", new StringValue(
++              revision % 3 == 0 ? "same" : "v" + (revision % 7)));
++          if (revision % 4 == 0) {
++            writer.moveToDocumentRoot();
++            writer.moveToFirstChild();
++            writer.moveToLastChild();
++            writer.remove();
++          }
++          writer.commit("c" + revision);
++        }
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision);
++            final JsonNodeReadOnlyTrx twinRtx = twinSession.beginNodeReadOnlyTrx(revision)) {
++          assertEquals(values(twinRtx), values(rtx), "content of revision " + revision);
++        }
++        assertEquals(indexes(twinSession, revision, true), indexes(session, revision, true),
++            "indexes of revision " + revision);
++      }
++    }
++  }
++
++  // ===================================================================== XML
++
++  private static String xmlContent(final XmlNodeReadOnlyTrx rtx) {
++    final StringBuilder sb = new StringBuilder();
++    rtx.moveToDocumentRoot();
++    sb.append("hash=").append(rtx.getHash()).append(' ');
++    xmlContent(rtx, sb);
++    return sb.toString();
++  }
++
++  private static void xmlContent(final XmlNodeReadOnlyTrx rtx, final StringBuilder sb) {
++    xmlContent(rtx, sb, true);
++  }
++
++  /** The values and structure of the XML revision, without node keys, hashes and Dewey IDs. */
++  private static String xmlValues(final XmlNodeReadOnlyTrx rtx) {
++    final StringBuilder sb = new StringBuilder();
++    rtx.moveToDocumentRoot();
++    xmlContent(rtx, sb, false);
++    return sb.toString();
++  }
++
++  private static void xmlContent(final XmlNodeReadOnlyTrx rtx, final StringBuilder sb, final boolean identity) {
++    if (identity) {
++      sb.append(rtx.getNodeKey()).append(':');
++    }
++    sb.append(rtx.getKind());
++    if (identity) {
++      sb.append('#').append(rtx.getHash());
++      if (rtx.getResourceSession().getResourceConfig().areDeweyIDsStored) {
++        sb.append('@').append(rtx.getDeweyID());
++      }
++    }
++    if (rtx.getKind() == NodeKind.ELEMENT) {
++      sb.append('=').append(rtx.getName().getLocalName());
++      for (int i = 0, count = rtx.getAttributeCount(); i < count; i++) {
++        rtx.moveToAttribute(i);
++        sb.append(" @").append(rtx.getName().getLocalName()).append('=').append(rtx.getValue());
++        rtx.moveToParent();
++      }
++    } else if (rtx.getKind() == NodeKind.TEXT) {
++      sb.append('=').append(rtx.getValue());
++    }
++    sb.append(' ');
++    if (rtx.moveToFirstChild()) {
++      do {
++        xmlContent(rtx, sb, identity);
++      } while (rtx.moveToRightSibling());
++      rtx.moveToParent();
++    }
++  }
++
++  /**
++   * Writes revisions 1 to 11 of 50 elements with an attribute and a text each into {@code name}; the
++   * same arguments always write the same content.
++   */
++  private static void buildXmlHistory(final Database<XmlResourceSession> db, final String name,
++      final VersioningType type, final StorageType storage) {
++    db.createResource(config(name, type).storageType(storage).build());
++    final Random random = new Random(5);
++    try (final XmlResourceSession session = db.beginResourceSession(name);
++        final XmlNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertElementAsFirstChild(new QNm("root"));
++      for (int i = 0; i < 50; i++) {
++        wtx.insertElementAsFirstChild(new QNm("e" + i));
++        wtx.insertAttribute(new QNm("n"), Integer.toString(i));
++        wtx.moveToParent();
++        wtx.insertTextAsFirstChild(random(random, i == 0 ? 8_000 : 20));
++        wtx.moveToParent();
++        wtx.moveToParent();
++      }
++      wtx.commit("x1", commitTime(1));
++      for (int revision = 2; revision <= 11; revision++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        int index = 0;
++        do {
++          if (index % 5 == revision % 5) {
++            wtx.moveToFirstChild();
++            wtx.setValue(random(random, index == 49 ? 8_000 : 20));
++            wtx.moveToParent();
++          }
++          index++;
++        } while (wtx.moveToRightSibling());
++        wtx.commit("x" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  /** Commits the same change to the first element's text of {@code name}. */
++  private static void writeOnTop(final Database<XmlResourceSession> db, final String name) {
++    try (final XmlResourceSession session = db.beginResourceSession(name);
++        final XmlNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.moveToDocumentRoot();
++      wtx.moveToFirstChild();
++      wtx.moveToFirstChild();
++      wtx.moveToFirstChild();
++      wtx.setValue("written after the drop");
++      wtx.commit("x12");
++    }
++  }
++
++  /** Every versioning approach on both in-scope storage types. */
++  static Stream<Arguments> versioningTypesAndStorage() {
++    return Stream.of(VersioningType.values())
++                 .flatMap(type -> Stream.of(Arguments.of(type, StorageType.FILE_CHANNEL),
++                     Arguments.of(type, StorageType.MEMORY_MAPPED)));
++  }
++
++  /** Remaining revisions of Xml resources read as before. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("versioningTypesAndStorage")
++  void xmlResources(final VersioningType type, final StorageType storage) {
++    final Path path = directory.resolve("xml");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    final List<String> before = new ArrayList<>();
++    final Instant removedCommit;
++    final Instant oldestCommit;
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      buildXmlHistory(db, "x", type, storage);
++      buildXmlHistory(db, "twin", type, storage);
++      try (final XmlResourceSession session = db.beginResourceSession("x")) {
++        removedCommit = timestamp(session, 7);
++        oldestCommit = timestamp(session, 8);
++        for (int revision = 8; revision <= 11; revision++) {
++          try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            before.add(xmlContent(rtx) + " paths=" + pathSummary(session, revision));
++          }
++        }
++      }
++      db.dropRevisionsBefore("x", 8);
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path);
++        final XmlResourceSession session = db.beginResourceSession("x")) {
++      final List<String> after = new ArrayList<>();
++      for (int revision = 8; revision <= 11; revision++) {
++        try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          after.add(xmlContent(rtx) + " paths=" + pathSummary(session, revision));
++        }
++      }
++      assertEquals(before, after);
++      assertEquals(8, session.getHistory().get(session.getHistory().size() - 1).getRevision());
++      for (int revision = 0; revision < 8; revision++) {
++        final int removed = revision;
++        assertThrows(IllegalArgumentException.class, () -> {
++          try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(removed)) {
++            fail("revision " + removed + " still opens");
++          }
++        });
++      }
++      for (final Instant instant : List.of(removedCommit, oldestCommit.minusMillis(1))) {
++        assertThrows(IllegalArgumentException.class, () -> {
++          try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(instant)) {
++            fail("the instant " + instant + " before the oldest remaining revision opened " + rtx.getRevisionNumber());
++          }
++        });
++      }
++      try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(oldestCommit)) {
++        assertEquals(8, rtx.getRevisionNumber());
++      }
++      final Function<Integer, String> messages = revision -> session.getHistory()
++                                                                     .stream()
++                                                                     .filter(info -> info.getRevision() == revision)
++                                                                     .findFirst()
++                                                                     .orElseThrow()
++                                                                     .getCommitMessage()
++                                                                     .orElse("-");
++      assertEquals("x8", messages.apply(8));
++      assertEquals("x11", messages.apply(11));
++    }
++
++    // Revision 12 is written on top of the remaining revisions; the untouched twin gets the same change. Its
++    // new version is compared by what reads, not by the keys and hashes the new nodes get.
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      writeOnTop(db, "x");
++      writeOnTop(db, "twin");
++    }
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path);
++        final XmlResourceSession session = db.beginResourceSession("x");
++        final XmlResourceSession twin = db.beginResourceSession("twin")) {
++      assertEquals(12, session.getMostRecentRevisionNumber());
++      try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(12);
++          final XmlNodeReadOnlyTrx twinRtx = twin.beginNodeReadOnlyTrx(12)) {
++        assertEquals(xmlValues(twinRtx), xmlValues(rtx));
++      }
++      final List<String> after = new ArrayList<>();
++      for (int revision = 8; revision <= 11; revision++) {
++        try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          after.add(xmlContent(rtx) + " paths=" + pathSummary(session, revision));
++        }
++      }
++      assertEquals(before, after);
++      assertEquals(List.of(12, 11, 10, 9, 8), session.getHistory().stream().map(RevisionInfo::getRevision).toList());
++    }
++  }
++
++  /** Xml resources refuse revisions outside their history and calls while open in a session, and nothing changes. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @EnumSource(VersioningType.class)
++  void xmlRefusalsChangeNothing(final VersioningType type) {
++    final Path path = directory.resolve("xml");
++    Databases.createXmlDatabase(new DatabaseConfiguration(path));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(path)) {
++      buildXmlHistory(db, "x", type, StorageType.FILE_CHANNEL);
++      for (final int revision : new int[] {Integer.MIN_VALUE, -1, 0, 12, Integer.MAX_VALUE}) {
++        assertThrows(IllegalArgumentException.class, () -> db.dropRevisionsBefore("x", revision),
++            "revision " + revision);
++      }
++      try (final XmlResourceSession session = db.beginResourceSession("x")) {
++        final List<String> before = new ArrayList<>();
++        for (int revision = 1; revision <= 11; revision++) {
++          try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            before.add(xmlContent(rtx));
++          }
++        }
++        assertThrows(IllegalStateException.class, () -> db.dropRevisionsBefore("x", 6));
++        final List<String> after = new ArrayList<>();
++        for (int revision = 1; revision <= 11; revision++) {
++          try (final XmlNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++            after.add(xmlContent(rtx));
++          }
++        }
++        assertEquals(before, after);
++        assertEquals(descending(1, 11), session.getHistory().stream().map(RevisionInfo::getRevision).toList());
++      }
++    }
++  }
++
++  // ===================================================================== resources it does not apply to
++
++  /** An array of two rows; revision 1 writes them and every later revision changes the first row's number. */
++  private static void buildRows(final Database<JsonResourceSession> db, final ResourceConfiguration config,
++      final BiConsumer<JsonResourceSession, JsonNodeTrx> declare) {
++    db.createResource(config);
++    try (final JsonResourceSession session = db.beginResourceSession(config.getName());
++        final JsonNodeTrx wtx = session.beginNodeTrx()) {
++      wtx.insertSubtreeAsFirstChild(JsonShredder.createStringReader("""
++          [{"g":1,"n":1,"lo":"2024-01-01T00:00:00Z","hi":"2025-01-01T00:00:00Z"},
++           {"g":2,"n":2,"lo":"2024-01-01T00:00:00Z","hi":"2025-01-01T00:00:00Z"}]"""), JsonNodeTrx.Commit.NO);
++      declare.accept(session, wtx);
++      wtx.commit("c1", commitTime(1));
++      for (int revision = 2; revision <= 5; revision++) {
++        wtx.moveToDocumentRoot();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        wtx.moveToFirstChild();
++        wtx.moveToRightSibling();
++        wtx.moveToFirstChild();
++        wtx.setNumberValue(revision);
++        wtx.commit("c" + revision, commitTime(revision));
++      }
++    }
++  }
++
++  private static void createProjection(final JsonResourceSession session, final JsonNodeTrx wtx) {
++    session.getWtxIndexController(wtx.getRevisionNumber())
++           .createIndexes(Set.of(IndexDefs.createProjectionIdxDef(parse("/[]", PathParser.Type.JSON),
++               List.of(parse("/[]/g", PathParser.Type.JSON), parse("/[]/n", PathParser.Type.JSON),
++                   parse("/[]/lo", PathParser.Type.JSON), parse("/[]/hi", PathParser.Type.JSON)),
++               List.of(Type.LON, Type.LON, Type.STR, Type.STR), 0, IndexDef.DbType.JSON)), wtx);
++  }
++
++  private static List<String> everyRevision(final Database<JsonResourceSession> db, final String name,
++      final int revisions) {
++    final List<String> contents = new ArrayList<>();
++    try (final JsonResourceSession session = db.beginResourceSession(name)) {
++      for (int revision = 0; revision <= revisions; revision++) {
++        try (final JsonNodeReadOnlyTrx rtx = session.beginNodeReadOnlyTrx(revision)) {
++          contents.add(content(rtx));
++        }
++      }
++    }
++    return contents;
++  }
++
++  /** The feature does not apply, so the call may refuse or do nothing, but every revision stays readable as it was. */
++  private static void assertEveryRevisionStays(final Database<JsonResourceSession> db, final String name,
++      final int revisions) {
++    assertEveryRevisionStays(db, name, revisions, revisions);
++  }
++
++  private static void assertEveryRevisionStays(final Database<JsonResourceSession> db, final String name,
++      final int revisions, final int cutoff) {
++    final List<String> before = everyRevision(db, name, revisions);
++    try {
++      db.dropRevisionsBefore(name, cutoff);
++    } catch (final NullPointerException | ClassCastException | IndexOutOfBoundsException | ArithmeticException e) {
++      // A crash is not a refusal.
++      throw e;
++    } catch (final RuntimeException e) {
++      // dropRevisionsBefore may refuse a resource it does not apply to with any runtime exception.
++    }
++    assertEquals(before, everyRevision(db, name, revisions));
++  }
++
++  private static void createValidTimeIndex(final JsonResourceSession session, final JsonNodeTrx wtx) {
++    session.getWtxIndexController(wtx.getRevisionNumber())
++           .createIndexes(Set.of(IndexDefs.createValidTimeIdxDef(
++               Set.of(parse("/[]/lo", PathParser.Type.JSON), parse("/[]/hi", PathParser.Type.JSON)), 0,
++               IndexDef.DbType.JSON)), wtx);
++  }
++
++  /** A resource with an index other than path, CAS and name keeps every revision. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @ValueSource(strings = {"projection", "valid time", "projection dropped later"})
++  void anotherKindOfIndexKeepsEveryRevision(final String kind) {
++    final boolean projection = !kind.equals("valid time");
++    final ResourceConfiguration.Builder config = config("r", VersioningType.SLIDING_SNAPSHOT);
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildRows(db, projection ? config.build() : config.validTimePaths("lo", "hi").build(),
++          projection ? DropRevisionsBefore5b9e3cTest::createProjection
++              : DropRevisionsBefore5b9e3cTest::createValidTimeIndex);
++      if (kind.equals("projection dropped later")) {
++        // Revision 6 no longer has the projection, but the retained revisions 3 to 5 still do.
++        try (final JsonResourceSession session = db.beginResourceSession("r");
++            final JsonNodeTrx wtx = session.beginNodeTrx()) {
++          final IndexController<JsonNodeReadOnlyTrx, JsonNodeTrx> indexes =
++              session.getWtxIndexController(wtx.getRevisionNumber());
++          indexes.dropIndexes(Set.copyOf(indexes.getIndexes().getIndexDefs()), wtx);
++          wtx.commit("c6", commitTime(6));
++        }
++        assertEveryRevisionStays(db, "r", 6, 3);
++      } else {
++        assertEveryRevisionStays(db, "r", 5);
++      }
++    }
++  }
++
++  /** A resource with temporal aggregates keeps every revision. */
++  @Test
++  void temporalAggregatesKeepEveryRevision() {
++    try (final Database<JsonResourceSession> db = jsonDatabase(directory.resolve("db"))) {
++      buildRows(db, config("r", VersioningType.SLIDING_SNAPSHOT).validTimePaths("lo", "hi").storeDiffs(false).build(),
++          (session, wtx) -> {
++            createProjection(session, wtx);
++            TemporalAggregateDeclarations.declare(session.getWtxIndexController(wtx.getRevisionNumber()), wtx, "/[]",
++                List.of("g"), List.of("sum(n)"));
++          });
++      assertEveryRevisionStays(db, "r", 5);
++    }
++  }
++}
+diff --git a/bundles/sirix-mcp/src/test/java/io/sirix/mcp/DroppedRevisionResourceInfo5b9e3cTest.java b/bundles/sirix-mcp/src/test/java/io/sirix/mcp/DroppedRevisionResourceInfo5b9e3cTest.java
+new file mode 100644
+index 0000000..3fff529
+--- /dev/null
++++ b/bundles/sirix-mcp/src/test/java/io/sirix/mcp/DroppedRevisionResourceInfo5b9e3cTest.java
+@@ -0,0 +1,77 @@
++package io.sirix.mcp;
++
++import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
++import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
++import io.modelcontextprotocol.spec.McpSchema.TextContent;
++import io.sirix.access.DatabaseConfiguration;
++import io.sirix.access.Databases;
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.api.Database;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++import tools.jackson.databind.JsonNode;
++import tools.jackson.databind.json.JsonMapper;
++
++import java.io.IOException;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++
++/**
++ * The resource-info tool on a resource whose older revisions were dropped with
++ * {@code Database.dropRevisionsBefore(String, int)}.
++ */
++final class DroppedRevisionResourceInfo5b9e3cTest {
++
++  private static final Instant FIRST_COMMIT = Instant.parse("2020-01-01T00:00:00Z");
++
++  @TempDir
++  Path directory;
++
++  private static Instant commitTime(final int revision) {
++    return FIRST_COMMIT.plusSeconds(revision);
++  }
++
++  /** Resource info reports the oldest remaining revision's commit time as "created". */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @ValueSource(ints = {3, 5})
++  void createdIsTheOldestRemainingRevision(final int oldest) throws IOException {
++    final Path path = directory.resolve("db");
++    Databases.createJsonDatabase(new DatabaseConfiguration(path));
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(path)) {
++      db.createResource(ResourceConfiguration.newBuilder("r").customCommitTimestamps(true).build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("v1");
++        wtx.commit("c1", commitTime(1));
++        for (int revision = 2; revision <= 5; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("v" + revision);
++          wtx.commit("c" + revision, commitTime(revision));
++        }
++      }
++      db.dropRevisionsBefore("r", oldest);
++    }
++
++    final McpServerConfig config = McpServerConfig.defaults(directory);
++    final ToolHandlers handlers = new ToolHandlers(config, new AccessControl(config), new OutputSanitizer(config),
++        new SnapshotRegistry(directory), AuditLog.create(config));
++    final CallToolResult result =
++        handlers.resourceInfo(null, new CallToolRequest("test", Map.of("database", "db", "resource", "r")));
++    final String text = ((TextContent) result.content().getFirst()).text();
++    assertFalse(result.isError(), text);
++    final JsonNode info = JsonMapper.builder().build().readTree(text);
++    assertEquals(5, info.get("latestRevision").asInt(), text);
++    assertEquals(commitTime(oldest).toString(), info.get("created").asString(), text);
++    assertEquals(commitTime(5).toString(), info.get("lastModified").asString(), text);
++  }
++}
+diff --git a/bundles/sirix-query/src/test/java/io/sirix/query/DroppedRevisionHistories5b9e3cTest.java b/bundles/sirix-query/src/test/java/io/sirix/query/DroppedRevisionHistories5b9e3cTest.java
+new file mode 100644
+index 0000000..56a24a4
+--- /dev/null
++++ b/bundles/sirix-query/src/test/java/io/sirix/query/DroppedRevisionHistories5b9e3cTest.java
+@@ -0,0 +1,315 @@
++package io.sirix.query;
++
++import io.brackit.query.Query;
++import io.brackit.query.atomic.QNm;
++import io.brackit.query.jdm.Item;
++import io.brackit.query.jdm.Iter;
++import io.brackit.query.jdm.Sequence;
++import io.brackit.query.jdm.json.TemporalJsonItem;
++import io.sirix.access.DatabaseConfiguration;
++import io.sirix.access.Databases;
++import io.sirix.access.ResourceConfiguration;
++import io.sirix.access.trx.node.json.objectvalue.StringValue;
++import io.sirix.api.Database;
++import io.sirix.api.json.JsonNodeTrx;
++import io.sirix.api.json.JsonResourceSession;
++import io.sirix.api.xml.XmlNodeTrx;
++import io.sirix.api.xml.XmlResourceSession;
++import io.sirix.query.json.BasicJsonDBStore;
++import io.sirix.query.json.JsonDBArray;
++import io.sirix.query.json.JsonDBObject;
++import io.sirix.query.node.BasicXmlDBStore;
++import io.sirix.query.node.XmlDBNode;
++import io.sirix.settings.VersioningType;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.Arguments;
++import org.junit.jupiter.params.provider.MethodSource;
++
++import java.io.ByteArrayOutputStream;
++import java.io.PrintStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.stream.Stream;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/**
++ * Temporal navigation and item histories after {@code Database.dropRevisionsBefore(String, int)} only
++ * reach remaining revisions.
++ *
++ * <p>
++ * The object's field {@code v} changes in revisions 1, 4 and 8 of ten, field {@code u} is only written
++ * in revision 1, field {@code w} changes in every other revision, and revisions before 6 are dropped.
++ * </p>
++ */
++final class DroppedRevisionHistories5b9e3cTest {
++
++  @TempDir
++  Path directory;
++
++  private static String run(final SirixCompileChain chain, final SirixQueryContext ctx, final String query) {
++    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++    try (final PrintStream print = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
++      new Query(chain, query).serialize(ctx, print);
++    }
++    return bytes.toString(StandardCharsets.UTF_8).trim();
++  }
++
++  private static List<Integer> numbers(final String serialized) {
++    final List<Integer> numbers = new ArrayList<>();
++    for (final String token : serialized.split("\\s+")) {
++      if (!token.isEmpty()) {
++        numbers.add(Integer.parseInt(token));
++      }
++    }
++    return numbers;
++  }
++
++  private static List<String> strings(final String serialized) {
++    final List<String> strings = new ArrayList<>();
++    for (final String token : serialized.split("\\s+")) {
++      if (!token.isEmpty()) {
++        strings.add(token.replace("\"", ""));
++      }
++    }
++    return strings;
++  }
++
++  private void dropBeforeSix() {
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(directory.resolve("db"))) {
++      db.dropRevisionsBefore("r", 6);
++    }
++  }
++
++  private void build(final VersioningType type, final boolean nodeHistory) {
++    create(type, nodeHistory);
++    dropBeforeSix();
++  }
++
++  /** Every versioning approach, with and without node history. */
++  static Stream<Arguments> configurations() {
++    return Stream.of(VersioningType.values())
++                 .flatMap(type -> Stream.of(Arguments.of(type, true), Arguments.of(type, false)));
++  }
++
++  private void create(final VersioningType type, final boolean nodeHistory) {
++    final Path dbPath = directory.resolve("db");
++    Databases.createJsonDatabase(new DatabaseConfiguration(dbPath));
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(dbPath)) {
++      db.createResource(ResourceConfiguration.newBuilder("r")
++                                           .versioningApproach(type)
++                                           .storeNodeHistory(nodeHistory)
++                                           .build());
++      try (final JsonResourceSession session = db.beginResourceSession("r");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertObjectAsFirstChild();
++        wtx.insertObjectRecordAsFirstChild("v", new StringValue("v1"));
++        wtx.moveToParent();
++        wtx.insertObjectRecordAsLastChild("u", new StringValue("u1"));
++        wtx.moveToParent();
++        wtx.insertObjectRecordAsLastChild("w", new StringValue("w1"));
++        wtx.commit();
++        for (int revision = 2; revision <= 10; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          if (revision == 4 || revision == 8) {
++            wtx.moveToFirstChild();
++            wtx.moveToFirstChild();
++            wtx.setStringValue("v" + revision);
++          } else {
++            wtx.moveToLastChild();
++            wtx.moveToFirstChild();
++            wtx.setStringValue("w" + revision);
++          }
++          wtx.commit();
++        }
++      }
++    }
++  }
++
++  /** Temporal navigation only reaches remaining revisions. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("configurations")
++  void temporalNavigationOnlyReachesRemainingRevisions(final VersioningType type, final boolean nodeHistory) {
++    build(type, nodeHistory);
++    try (final BasicJsonDBStore store = BasicJsonDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithJsonStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithJsonStore(store)) {
++      assertEquals(List.of(6, 7, 8, 9, 10),
++          numbers(run(chain, ctx, "for $i in jn:all-times(jn:doc('db','r')) return sdb:revision($i)")));
++      assertEquals(List.of(6), numbers(run(chain, ctx, "sdb:revision(jn:first(jn:doc('db','r',9)))")));
++      assertEquals(List.of(10), numbers(run(chain, ctx, "sdb:revision(jn:last(jn:doc('db','r',6)))")));
++      assertEquals(List.of(0), numbers(run(chain, ctx, "count(jn:previous(jn:doc('db','r',6)))")));
++      assertEquals(List.of(7), numbers(run(chain, ctx, "sdb:revision(jn:next(jn:doc('db','r',6)))")));
++      final List<Integer> past =
++          numbers(run(chain, ctx, "for $i in jn:past(jn:doc('db','r',8)) return sdb:revision($i)"));
++      past.sort(null);
++      assertEquals(List.of(6, 7), past);
++      assertEquals(List.of(6), numbers(run(chain, ctx, "sdb:revision(jn:first-existing(jn:doc('db','r').v))")));
++      assertEquals(List.of(10), numbers(run(chain, ctx, "sdb:revision(jn:last-existing(jn:doc('db','r',6).v))")));
++      // u was last written in revision 1, which was dropped, and still exists in revision 10.
++      assertEquals(List.of(10), numbers(run(chain, ctx, "sdb:revision(jn:last-existing(jn:doc('db','r',6).u))")));
++      assertEquals(List.of(6), numbers(run(chain, ctx, "sdb:revision(jn:first-existing(jn:doc('db','r',9).w))")));
++    }
++  }
++
++  /** Item histories only reach remaining revisions and start at the oldest one. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("configurations")
++  void itemHistoriesOnlyReachRemainingRevisions(final VersioningType type, final boolean nodeHistory) {
++    build(type, nodeHistory);
++    try (final BasicJsonDBStore store = BasicJsonDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithJsonStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithJsonStore(store)) {
++      final List<Integer> v =
++          numbers(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','r').v) return sdb:revision($i)"));
++      assertEquals(6, v.get(0), v::toString);
++      assertTrue(v.stream().allMatch(revision -> revision >= 6), v::toString);
++      assertEquals(List.of("v4", "v8"),
++          strings(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','r').v) return $i")));
++      final List<Integer> w =
++          numbers(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','r').w) return sdb:revision($i)"));
++      assertEquals(6, w.get(0), w::toString);
++      assertTrue(w.stream().allMatch(revision -> revision >= 6), w::toString);
++      assertEquals(List.of("w6", "w7", "w9", "w10"),
++          strings(run(chain, ctx, "for $i in sdb:item-history(jn:doc('db','r').w) return $i")));
++    }
++  }
++
++  /** The same histories on an Xml resource: {@code <o><v>..</v><w>..</w></o>}. */
++  @ParameterizedTest(name = "{displayName} [{index}] {argumentsWithNames}")
++  @MethodSource("configurations")
++  void xmlItemHistoriesOnlyReachRemainingRevisions(final VersioningType type, final boolean nodeHistory) {
++    final Path xmlPath = directory.resolve("xdb");
++    Databases.createXmlDatabase(new DatabaseConfiguration(xmlPath));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath)) {
++      db.createResource(ResourceConfiguration.newBuilder("x")
++                                           .versioningApproach(type)
++                                           .storeNodeHistory(nodeHistory)
++                                           .build());
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("o"));
++        wtx.insertElementAsFirstChild(new QNm("v"));
++        wtx.insertTextAsFirstChild("v1");
++        wtx.moveToParent();
++        wtx.insertElementAsRightSibling(new QNm("w"));
++        wtx.insertTextAsFirstChild("w1");
++        wtx.commit();
++        for (int revision = 2; revision <= 10; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          if (revision != 4 && revision != 8) {
++            wtx.moveToRightSibling();
++          }
++          wtx.moveToFirstChild();
++          wtx.setValue((revision == 4 || revision == 8 ? "v" : "w") + revision);
++          wtx.commit();
++        }
++      }
++      db.dropRevisionsBefore("x", 6);
++    }
++    try (final BasicXmlDBStore store = BasicXmlDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithNodeStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithNodeStore(store)) {
++      final List<Integer> v = numbers(
++          run(chain, ctx, "for $i in sdb:item-history(xn:doc('xdb','x')/o/v/text()) return sdb:revision($i)"));
++      assertEquals(6, v.get(0), v::toString);
++      assertTrue(v.stream().allMatch(revision -> revision >= 6), v::toString);
++      assertEquals(List.of("v4", "v8"),
++          strings(run(chain, ctx, "for $i in sdb:item-history(xn:doc('xdb','x')/o/v/text()) return string($i)")));
++      final List<Integer> w = numbers(
++          run(chain, ctx, "for $i in sdb:item-history(xn:doc('xdb','x')/o/w/text()) return sdb:revision($i)"));
++      assertEquals(6, w.get(0), w::toString);
++      assertTrue(w.stream().allMatch(revision -> revision >= 6), w::toString);
++      assertEquals(List.of("w6", "w7", "w9", "w10"),
++          strings(run(chain, ctx, "for $i in sdb:item-history(xn:doc('xdb','x')/o/w/text()) return string($i)")));
++    }
++  }
++
++  private static Item item(final SirixCompileChain chain, final SirixQueryContext ctx, final String query) {
++    final Sequence result = new Query(chain, query).execute(ctx);
++    if (result instanceof Item item) {
++      // An array is a sequence of its members; a single item is the result itself.
++      return item;
++    }
++    try (final Iter items = result.iterate()) {
++      return items.next();
++    }
++  }
++
++  /** The oldest remaining revision of an item is its first one, the same one its first revision leads to. */
++  private static <E extends TemporalJsonItem<E>> void assertOldestIsFirst(final E oldest, final E later) {
++    assertTrue(later.isFirstOf(oldest), "the oldest remaining revision is the first one");
++    assertFalse(oldest.isFirstOf(later), "a later revision is not the first one");
++    assertTrue(later.isFirstOf(later.getFirst()), "the first revision is the first one");
++  }
++
++  /** The oldest remaining revision counts as an item's first revision. */
++  @Test
++  void theOldestRemainingRevisionIsTheFirstOne() {
++    create(VersioningType.SLIDING_SNAPSHOT, false);
++    try (final Database<JsonResourceSession> db = Databases.openJsonDatabase(directory.resolve("db"))) {
++      db.createResource(ResourceConfiguration.newBuilder("a").build());
++      try (final JsonResourceSession session = db.beginResourceSession("a");
++          final JsonNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertArrayAsFirstChild();
++        wtx.insertStringValueAsFirstChild("a1");
++        wtx.commit();
++        for (int revision = 2; revision <= 10; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setStringValue("a" + revision);
++          wtx.commit();
++        }
++      }
++      db.dropRevisionsBefore("r", 6);
++      db.dropRevisionsBefore("a", 6);
++    }
++    final Path xmlPath = directory.resolve("xdb");
++    Databases.createXmlDatabase(new DatabaseConfiguration(xmlPath));
++    try (final Database<XmlResourceSession> db = Databases.openXmlDatabase(xmlPath)) {
++      db.createResource(ResourceConfiguration.newBuilder("x").build());
++      try (final XmlResourceSession session = db.beginResourceSession("x");
++          final XmlNodeTrx wtx = session.beginNodeTrx()) {
++        wtx.insertElementAsFirstChild(new QNm("e"));
++        wtx.insertTextAsFirstChild("x1");
++        wtx.commit();
++        for (int revision = 2; revision <= 10; revision++) {
++          wtx.moveToDocumentRoot();
++          wtx.moveToFirstChild();
++          wtx.moveToFirstChild();
++          wtx.setValue("x" + revision);
++          wtx.commit();
++        }
++      }
++      db.dropRevisionsBefore("x", 6);
++    }
++
++    try (final BasicJsonDBStore store = BasicJsonDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithJsonStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithJsonStore(store)) {
++      assertOldestIsFirst((JsonDBObject) item(chain, ctx, "jn:doc('db','r',6)"),
++          (JsonDBObject) item(chain, ctx, "jn:doc('db','r',9)"));
++      assertOldestIsFirst((JsonDBArray) item(chain, ctx, "jn:doc('db','a',6)"),
++          (JsonDBArray) item(chain, ctx, "jn:doc('db','a',9)"));
++    }
++    try (final BasicXmlDBStore store = BasicXmlDBStore.newBuilder().location(directory).build();
++        final SirixQueryContext ctx = SirixQueryContext.createWithNodeStore(store);
++        final SirixCompileChain chain = SirixCompileChain.createWithNodeStore(store)) {
++      final XmlDBNode oldest = (XmlDBNode) item(chain, ctx, "xn:doc('xdb','x',6)");
++      final XmlDBNode later = (XmlDBNode) item(chain, ctx, "xn:doc('xdb','x',9)");
++      assertTrue(later.isFirstOf(oldest), "the oldest remaining revision is the first one");
++      assertFalse(oldest.isFirstOf(later), "a later revision is not the first one");
++      assertTrue(later.isFirstOf(later.getFirst()), "the first revision is the first one");
++    }
++  }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..4d3d0a2
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,303 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++# Hidden tests of this change, one per module.
++NEW_TEST_FILES="bundles/sirix-core/src/test/java/io/sirix/access/DropRevisionsBefore5b9e3cTest.java
++bundles/sirix-query/src/test/java/io/sirix/query/DroppedRevisionHistories5b9e3cTest.java
++bundles/sirix-mcp/src/test/java/io/sirix/mcp/DroppedRevisionResourceInfo5b9e3cTest.java"
++NEW_CORE_CLASS="io.sirix.access.DropRevisionsBefore5b9e3cTest"
++NEW_QUERY_CLASS="io.sirix.query.DroppedRevisionHistories5b9e3cTest"
++NEW_MCP_CLASS="io.sirix.mcp.DroppedRevisionResourceInfo5b9e3cTest"
++
++# The baseline: the packages the change reaches, plus the work-budget suites (docs/VERIFICATION.md).
++BASE_CORE_SELECTION=(--tests "io.sirix.access.*" --tests "io.sirix.axis.temporal.*" --tests "io.sirix.io.*"
++  --tests "io.sirix.page.*" --tests "io.sirix.budget.*" --tests "io.sirix.service.SerializerIOExceptionPropagationTest"
++  --tests "io.sirix.service.json.serialize.*" --tests "io.sirix.service.xml.serialize.*"
++  --tests "io.sirix.service.json.BasicJsonDiffTest" --tests "io.sirix.service.json.JsonDiffEdgeCaseTest")
++BASE_QUERY_SELECTION=(--tests "io.sirix.query.function.jn.temporal.*" --tests "io.sirix.query.function.sdb.*"
++  --tests "io.sirix.query.json.*" --tests "io.sirix.query.node.*")
++BASE_MCP_SELECTION=(--tests "io.sirix.mcp.ToolHandlersIntegrationTest")
++
++# A selection that stops matching still exits zero, so check counts and named roots, not the status.
++MIN_CASES_BASE=1000
++NEW_REQUIRED_ROOTS="DropRevisionsBefore5b9e3cTest,DroppedRevisionHistories5b9e3cTest,DroppedRevisionResourceInfo5b9e3cTest"
++BASE_REQUIRED_ROOTS="io.sirix.access.,io.sirix.axis.temporal.,io.sirix.io.,io.sirix.budget.,io.sirix.service.json.serialize.,io.sirix.service.xml.serialize.,io.sirix.query.function.jn.temporal.,io.sirix.query.json.,io.sirix.query.node.,io.sirix.mcp."
++
++usage() {
++  echo "usage: test.sh --output_path <junitxml> {base|new}" >&2
++  exit 2
++}
++
++OUTPUT_PATH=""
++MODE=""
++MODE_COUNT=0
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path | --output-path)
++      [ $# -ge 2 ] || usage
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    --output_path=* | --output-path=*)
++      OUTPUT_PATH="${1#*=}"
++      shift
++      ;;
++    base | new)
++      MODE="$1"
++      MODE_COUNT=$((MODE_COUNT + 1))
++      shift
++      ;;
++    *)
++      usage
++      ;;
++  esac
++done
++[ -n "$OUTPUT_PATH" ] || usage
++[ "$MODE_COUNT" -eq 1 ] || usage
++
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$REPO_ROOT"
++
++export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
++
++escape_xml() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++LOG="$(mktemp)"
++STASHED=""
++
++restore_stashed() {
++  if [ -n "$STASHED" ]; then
++    for source in $NEW_TEST_FILES; do
++      [ -f "$source.stashed" ] && mv "$source.stashed" "$source"
++    done
++    STASHED=""
++  fi
++}
++trap restore_stashed EXIT
++
++rm -rf bundles/sirix-core/build/test-results/test bundles/sirix-query/build/test-results/test \
++  bundles/sirix-mcp/build/test-results/test
++
++GRADLE=(./gradlew --no-daemon --offline --continue -q -PexcludeHeavyTests=true)
++
++if [ "$MODE" = "new" ]; then
++  "${GRADLE[@]}" :sirix-core:test --tests "$NEW_CORE_CLASS" :sirix-query:test --tests "$NEW_QUERY_CLASS" \
++    :sirix-mcp:test --tests "$NEW_MCP_CLASS" >>"$LOG" 2>&1 </dev/null
++  GRADLE_STATUS=$?
++else
++  # The hidden sources name an API the baseline lacks and are compiled before anything is selected,
++  # so set them aside for the baseline run.
++  for source in $NEW_TEST_FILES; do
++    if [ -f "$source" ]; then
++      mv "$source" "$source.stashed"
++      STASHED="yes"
++    fi
++  done
++  # JsonIdentityGraphGeneratedTest alone is ~40% of the baseline's time (generated identity-graph cases
++  # that never drop revisions) and fails when the wall clock steps backwards; leave it out so the
++  # baseline stays well inside the runner's time limit. The two SirixLZ77Codec micro-benchmarks assert a
++  # wall-clock throughput and fail on a busy runner, so they are left out as well. XmlPathSummaryParallelQueryTest
++  # parks one query on a ForkJoin worker while a second one has to run, so it times out on a runner with fewer
++  # than three cores; it is left out too.
++  EXCLUDE_INIT="$(mktemp --suffix=.gradle)"
++  printf '%s\n' 'allprojects {' '  tasks.withType(Test).configureEach {' '    filter {' \
++    '      excludeTestsMatching "io.sirix.access.trx.node.json.JsonIdentityGraphGeneratedTest"' \
++    '      excludeTestsMatching "io.sirix.page.SirixLZ77CodecTest.decodeSpeedMicrobench"' \
++    '      excludeTestsMatching "io.sirix.page.SirixLZ77CodecTest.encodeSpeedMicrobench"' \
++    '      excludeTestsMatching "io.sirix.query.node.XmlPathSummaryParallelQueryTest"' \
++    '    }' '  }' '}' \
++    >"$EXCLUDE_INIT"
++  "${GRADLE[@]}" -I "$EXCLUDE_INIT" :sirix-core:test "${BASE_CORE_SELECTION[@]}" \
++    :sirix-query:test "${BASE_QUERY_SELECTION[@]}" :sirix-mcp:test "${BASE_MCP_SELECTION[@]}" >>"$LOG" 2>&1 </dev/null
++  GRADLE_STATUS=$?
++  rm -f "$EXCLUDE_INIT"
++  restore_stashed
++fi
++cat "$LOG"
++# The end of the build output, attached to the failures this script reports for a run that broke off.
++TAIL_TEXT="$(tail -c 3000 "$LOG" | escape_xml)"
++# Tasks that failed for another reason than failing tests: a build, test collection or test worker failure.
++BROKEN_TASKS="$(python3 - "$LOG" <<'PY'
++import re
++import sys
++
++with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
++    text = log.read()
++broken = set()
++for match in re.finditer(r"Execution failed for task '([^']+)'\.\s*\n>\s*([^\n]*)", text):
++    if not match.group(2).startswith("There were failing tests"):
++        broken.add(match.group(1))
++print(" ".join(sorted(broken)))
++PY
++)"
++# A module whose test task wrote no report did not build or collect its tests.
++for module in sirix-core sirix-query sirix-mcp; do
++  compgen -G "bundles/$module/build/test-results/test/TEST-*.xml" >/dev/null || BROKEN_TASKS="$BROKEN_TASKS :$module:test"
++done
++read -r -a BROKEN_LIST <<<"$BROKEN_TASKS"
++BROKEN_TASKS="${BROKEN_LIST[*]}"
++
++# Merge every report the run produced.
++{
++  echo '<?xml version="1.0" encoding="UTF-8"?>'
++  echo '<testsuites>'
++  for report in bundles/sirix-core/build/test-results/test/TEST-*.xml bundles/sirix-query/build/test-results/test/TEST-*.xml \
++    bundles/sirix-mcp/build/test-results/test/TEST-*.xml; do
++    [ -f "$report" ] || continue
++    sed -e '/^<?xml/d' "$report"
++  done
++} >"$OUTPUT_PATH.tmp"
++
++# Some parameterized tests show object identities (FileChannelStorage@286cd3ad) in their display names,
++# which change on every run. Drop the identity hash so the same case has the same name in every run;
++# cases that then share a name are numbered in execution order, which JUnit keeps stable.
++python3 - "$OUTPUT_PATH.tmp" <<'PY'
++import re
++import sys
++
++path = sys.argv[1]
++with open(path, encoding="utf-8") as report:
++    text = report.read()
++identity = re.compile(r"@[0-9a-f]{4,}")
++name_attribute = re.compile(r'\bname="([^"]*)"')
++class_attribute = re.compile(r'\bclassname="([^"]*)"')
++seen = {}
++
++
++def stable(match):
++    tag = match.group(0)
++    name = name_attribute.search(tag)
++    if name is None or identity.search(name.group(1)) is None:
++        return tag
++    classname = class_attribute.search(tag)
++    base = identity.sub("", name.group(1))
++    key = (classname.group(1) if classname else "", base)
++    seen[key] = seen.get(key, 0) + 1
++    replacement = base if seen[key] == 1 else "%s #%d" % (base, seen[key])
++    return tag[:name.start(1)] + replacement + tag[name.end(1):]
++
++
++with open(path, "w", encoding="utf-8") as report:
++    report.write(re.sub(r"<testcase\b[^>]*>", stable, text))
++PY
++
++# A hidden class without a report did not compile or did not run: fail each of its test methods so the
++# run reports what was not verified instead of reading as an empty pass.
++if [ "$MODE" = "new" ]; then
++  for source in $NEW_TEST_FILES; do
++    [ -f "$source" ] || continue
++    simple="$(basename "$source" .java)"
++    package="$(sed -n 's/^package \(.*\);/\1/p' "$source" | head -1)"
++    fqn="$package.$simple"
++    [ -f "$(dirname "$source" | sed 's#src/test/java.*##')build/test-results/test/TEST-$fqn.xml" ] && continue
++    names="$(grep -A2 -E '^\s*@(Test|ParameterizedTest)' "$source" | grep -oE 'void [A-Za-z0-9_]+\(' | sed -e 's/^void //' -e 's/($//')"
++    count="$(printf '%s\n' "$names" | grep -c .)"
++    {
++      echo "<testsuite name=\"$fqn\" tests=\"$count\" failures=\"$count\" errors=\"0\" skipped=\"0\">"
++      while IFS= read -r name; do
++        [ -n "$name" ] || continue
++        echo "<testcase name=\"$name\" classname=\"$fqn\"><failure message=\"$simple did not compile or run\">$TAIL_TEXT</failure></testcase>"
++      done <<<"$names"
++      echo '</testsuite>'
++    } >>"$OUTPUT_PATH.tmp"
++  done
++fi
++echo '</testsuites>' >>"$OUTPUT_PATH.tmp"
++
++# Report each hidden test method once, under its method name, whether it ran (its parameterized cases
++# are named "<method>(<types>) [<index>] ...") or did not compile (the entries above), so every run names
++# the same cases. A method fails if any of its cases failed.
++python3 - "$OUTPUT_PATH.tmp" "$NEW_CORE_CLASS" "$NEW_QUERY_CLASS" "$NEW_MCP_CLASS" <<'PY'
++import sys
++import xml.etree.ElementTree as ET
++
++path = sys.argv[1]
++hidden = set(sys.argv[2:])
++tree = ET.parse(path)
++for suite in tree.getroot().iter("testsuite"):
++    if suite.get("name") not in hidden:
++        continue
++    methods = {}
++    for case in suite.findall("testcase"):
++        methods.setdefault(case.get("name", "").split("(", 1)[0].strip(), []).append(case)
++        suite.remove(case)
++    failed = skipped = 0
++    for method, cases in methods.items():
++        seconds = sum(float(case.get("time") or 0) for case in cases)
++        merged = ET.SubElement(suite, "testcase",
++                               {"name": method, "classname": suite.get("name"), "time": "%.3f" % seconds})
++        problems = [(case, child) for case in cases for child in case if child.tag in ("failure", "error")]
++        if problems:
++            failed += 1
++            failing = "; ".join(case.get("name", "") for case, _ in problems)
++            failure = ET.SubElement(merged, "failure",
++                                    {"message": "%d of %d case(s) failed: %s" % (len(problems), len(cases), failing)})
++            # Every failing case keeps its name and message; only each stack trace is bounded.
++            failure.text = "\n\n".join("%s: %s\n%s" % (case.get("name"), child.get("message") or "",
++                                                       (child.text or "")[:4000])
++                                       for case, child in problems)
++        elif all(any(child.tag == "skipped" for child in case) for case in cases):
++            skipped += 1
++            ET.SubElement(merged, "skipped")
++    suite.set("tests", str(len(methods)))
++    suite.set("failures", str(failed))
++    suite.set("errors", "0")
++    suite.set("skipped", str(skipped))
++tree.write(path, encoding="utf-8", xml_declaration=True)
++PY
++mv "$OUTPUT_PATH.tmp" "$OUTPUT_PATH"
++rm -f "$LOG"
++
++append_harness_failure() {
++  local name="$1" message="$2" details="${3:-}"
++  sed -i -e '$ d' "$OUTPUT_PATH"
++  {
++    echo '<testsuite name="test_runner" tests="1" failures="1" errors="0" skipped="0">'
++    echo "<testcase name=\"$name\" classname=\"test_runner\"><failure message=\"$(printf '%s' "$message" | escape_xml)\">$details</failure></testcase>"
++    echo '</testsuite>'
++    echo '</testsuites>'
++  } >>"$OUTPUT_PATH"
++}
++
++if [ "$MODE" = "new" ]; then
++  FLOOR=0
++  ROOTS="$NEW_REQUIRED_ROOTS"
++else
++  FLOOR="$MIN_CASES_BASE"
++  ROOTS="$BASE_REQUIRED_ROOTS"
++  # A failing baseline test already reports itself. A nonzero status without one, or a task that broke off
++  # for another reason, means the build, test collection or a test worker failed; report it as well, even
++  # if some reports or test failures were written before it did.
++  if [ "$GRADLE_STATUS" -ne 0 ] && { [ -n "$BROKEN_TASKS" ] || ! grep -q '<failure\|<error' "$OUTPUT_PATH"; }; then
++    append_harness_failure "baseline_completed" \
++      "the baseline run ended with status $GRADLE_STATUS${BROKEN_TASKS:+, broken off in $BROKEN_TASKS}" "$TAIL_TEXT"
++    exit 1
++  fi
++fi
++COLLECTED="$(grep -c '<testcase' "$OUTPUT_PATH" || true)"
++if [ "$MODE" = "base" ] && [ "$COLLECTED" -lt "$FLOOR" ]; then
++  append_harness_failure "collected_every_case" "$MODE collected $COLLECTED case(s), fewer than $FLOOR"
++  exit 1
++fi
++MISSING=""
++IFS=',' read -r -a ROOT_LIST <<<"$ROOTS"
++for root in "${ROOT_LIST[@]}"; do
++  grep -q "$root" "$OUTPUT_PATH" || MISSING="$MISSING $root"
++done
++if [ -n "$MISSING" ]; then
++  append_harness_failure "reached_every_required_root" "$MODE has nothing from:$MISSING"
++  exit 1
++fi
++
++if grep -q '<failure\|<error' "$OUTPUT_PATH"; then
++  exit 1
++fi
++exit 0

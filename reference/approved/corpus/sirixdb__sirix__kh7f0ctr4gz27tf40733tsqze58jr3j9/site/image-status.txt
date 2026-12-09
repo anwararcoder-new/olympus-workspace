@@ -1,0 +1,8 @@
+  Image for v1
+
+  Image:
+    olympus-submissions:kh7f0ctr4gz27tf40733tsqze58jr3j9-8a7a4ea8f2f0b2dc  3.2 GB
+    Build  ✓ completed  Completed
+    Rebuild check  ? verified
+
+  Build: shipd image build kh7f0ctr4gz27tf40733tsqze58jr3j9   Cancel: shipd image cancel kh7f0ctr4gz27tf40733tsqze58jr3j9

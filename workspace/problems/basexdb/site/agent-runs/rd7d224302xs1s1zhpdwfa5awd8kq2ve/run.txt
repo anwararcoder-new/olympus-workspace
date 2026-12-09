@@ -1,0 +1,11 @@
+Run ID: rd7d224302xs1s1zhpdwfa5awd8kq2ve
+Solver: Orion
+Run: Orion #1
+Verdict: FAIL_REGRESSION
+Status: completed
+State: stale
+Sequence length: 422749.0
+Compacted: yes
+Re-eval round: 
+Created: 2026-12-08 21:01 UTC
+Summary: The agent implemented substantial in-memory full-text and resource support and passed all 967 graded baseline tests, but passed only 12 of 14 new tests. Both failures expose a regression: shared error normalization changes established disk-database errors instead of reproducing those errors in memory. An incomplete Maven cache separately prevented downstream API-module compilation during the agent's validation.

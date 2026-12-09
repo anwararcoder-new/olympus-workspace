@@ -1,0 +1,36 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites tests="14" failures="3" errors="0" skipped="0"><testsuite name="new" tests="14" failures="3" errors="0" skipped="0"><testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.847" />
+  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.136" />
+  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.093" />
+  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.136" />
+  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.281" />
+  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.043">
+    <failure message="expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/a.bin -&gt; failed: b&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/a.bin -&gt; failed: b&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1199)
+	at org.basex.core.MainMemDatabaseef072fTest.failed(MainMemDatabaseef072fTest.java:771)
+	at org.basex.core.MainMemDatabaseef072fTest.resourceErrors(MainMemDatabaseef072fTest.java:687)
+</failure>
+  </testcase>
+  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.024" />
+  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.081" />
+  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.047" />
+  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.082" />
+  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.107">
+    <failure message="Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.&#10;1 resource(s) renamed.&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: 
+Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.
+1 resource(s) renamed.&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.basex.core.MainMemDatabaseef072fTest.compare(MainMemDatabaseef072fTest.java:757)
+	at org.basex.core.MainMemDatabaseef072fTest.binaryResources(MainMemDatabaseef072fTest.java:434)
+</failure>
+  </testcase>
+  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.065">
+    <failure message="expected: &lt;ADD TO y/z/ /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/dir/sub -&gt; failed: raw/y/z: Not a directory&gt; but was: &lt;ADD TO y/z/ /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/dir/sub -&gt; failed: y&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;ADD TO y/z/ /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/dir/sub -&gt; failed: raw/y/z: Not a directory&gt; but was: &lt;ADD TO y/z/ /tmp/repo-tests.x0ZvmG/tmp/Sandbox-38400/input-ef072f/dir/sub -&gt; failed: y&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1199)
+	at org.basex.core.MainMemDatabaseef072fTest.failed(MainMemDatabaseef072fTest.java:771)
+	at org.basex.core.MainMemDatabaseef072fTest.rawResources(MainMemDatabaseef072fTest.java:498)
+</failure>
+  </testcase>
+  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.098" />
+  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.315" />
+</testsuite></testsuites>

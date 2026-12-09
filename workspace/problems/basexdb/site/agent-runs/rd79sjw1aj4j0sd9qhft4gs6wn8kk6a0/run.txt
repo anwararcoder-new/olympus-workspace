@@ -1,0 +1,11 @@
+Run ID: rd79sjw1aj4j0sd9qhft4gs6wn8kk6a0
+Solver: Vega
+Run: Vega #4
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 866425.0
+Compacted: no
+Re-eval round: 
+Created: 2026-12-06 15:44 UTC
+Summary: The agent implemented substantial in-memory full-text and resource support and passed all 967 graded baseline tests, but passed only 12 of 14 new tests. Both failures come from reporting a generic parent-path error instead of the disk database's 'Not a directory' error when a binary resource blocks an ancestor path.

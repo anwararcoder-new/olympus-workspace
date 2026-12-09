@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-09 14:06",
+  "source": "fetch-info",
+  "site_version": 6.0,
+  "fingerprint": "536a0f86d2a73821",
+  "files": {
+    "Title.txt": "dedcc1680926c019d21a46b1f66b104aaea3c304f95dbbf72494b5c57311740a",
+    "Category.txt": "84dec3f4aa2c68dec1a4f4074d4c001828c7cb8405f4c0fc0d814b3adb8d3b03",
+    "meta.md": "b6ae4377f4696e65da574d113fc7a8af9c6fb9378d8e27ca5bcbf69570c82b32",
+    "test.patch": "3f3ad7907df4519e0e62e6783968ae0875eaf72e19bb6faba8c5404f5be86cdd",
+    "solution.patch": "f93925d47439c6b35887bf71772513680435de9894e8636107154de2c36b4924",
+    "Dockerfile": "08ba8dfc64ba732191e9c1bcaf3c4e867c2353611cadb266e17e4c5d843e474f",
+    "Base Commit.txt": "2957ba144860dc08d8b304827aef2408357a7165c798e0b721fbb659e8cfc310"
+  }
+}

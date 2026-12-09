@@ -1,0 +1,32 @@
+  Agent runs on v1
+
+  Run                               Agent       Status                Verdict                         Flags             Started            Finished
+  ────────────────────────────────  ──────────  ────────────────────  ──────────────────────────────  ────────────────  ─────────────────  ─────────────────
+  rd77htyjke749z6bebdt1me6fd8jxy6e  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:43
+  rd74tqr24xmvz93y5297p30ny58jxxn6  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:45
+  rd76dv8kxmn5tmc9v8e70q4fds8jw0w2  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:44
+  rd70cp7e8nwhm81tg4q5491zhd8jxzaw  Orion       ✓ completed           PASS_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:45
+  rd7c6d01scb50p3pnw266yx3398jxnc2  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:45
+  rd7ba81nkq8b4dcqtabyy8ad6s8jx0ag  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:43
+  rd7c4qr206btg4pyjfjwbeb0wx8jw857  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:45
+  rd71kvngemkfkc2cavhb0c0zrd8jxmc1  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-25 22:36   2026-11-25 22:45
+  rd76kpat8hddnezmm2r6h57qr98jwp0s  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 15:09   2026-11-25 18:21
+  rd73v16mh460xfmdg61tr9yd7x8jxxnh  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 15:09   2026-11-25 16:51
+  rd74ba459nv9maqrn2wtbb2fg18jw0pj  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 15:09   2026-11-25 18:25
+  rd78jsq86zt7sb9nx75nsa0pp18jwvp9  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 15:09   2026-11-25 18:25
+  rd76zvn8b4kxy77c52fkn1d8h98jxd74  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 14:55   2026-11-25 15:05
+  rd791p3bhnwhv04z05p2va6nbh8jw64v  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 14:55   2026-11-25 15:05
+  rd79dkf04ph2c8m7n85jz4xy0n8jx8s2  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-25 14:55   2026-11-25 15:04
+  rd792kfdcnnfze0kn1skk2qn8x8jw3hw  Orion       ✓ completed           PASS_VERIFIED                   stale             2026-11-25 14:55   2026-11-25 15:05
+  rd7fjwejm9vkkkjegq25g7rv798jwkxk  Orion       ✓ completed           PASS_LEGITIMATE                 stale             2026-11-25 08:03   2026-11-25 09:37
+  rd79q8t41b14pdhysqvcqd9h6h8jwhck  Orion       ✓ completed           FAIL_TEST_MISMATCH              stale             2026-11-25 08:03   2026-11-25 09:05
+  rd78e1fz3tey0n8zfhx50vkzmd8jw03d  Orion       ✓ completed           FAIL_REGRESSION                 stale             2026-11-25 08:03   2026-11-25 09:29
+  rd708sb1482q6189gsr27y88z98jw5mm  Orion       ✓ completed           PASS_LEGITIMATE                 stale             2026-11-25 08:03   2026-11-25 09:14
+  rd736586b2ap2sq8044af8jkj18jvbm5  Orion       ✓ completed           PASS_LEGITIMATE                 stale             2026-11-24 14:05   2026-11-24 15:45
+  rd73xadnbczdzscqah1e1ngdr98jtegk  Orion       ✓ completed           PASS_LEGITIMATE                 stale             2026-11-24 14:05   2026-11-24 15:07
+  rd7b6w5rhrfrxjgb5m56z16n998jvgww  Orion       ✓ completed           FAIL_REGRESSION                 stale             2026-11-24 14:05   2026-11-24 15:51
+  rd7555hwsw51ddf2gt0f9qnm7n8jt0gv  Orion       ✓ completed           PASS_LEGITIMATE                 stale             2026-11-24 13:03   2026-11-24 14:03
+  rd7ctgcfgpsnr6f8h2k1yvw6kn8jv87x  Orion       ✗ failed                                              stale             2026-11-24 12:18   2026-11-24 13:02
+  rd7ctgcfgpsnr6f8h2k1yvw6kn8jv87x: Check could not complete. Please retry.
+
+  Download: shipd runs download kh7f0ctr4gz27tf40733tsqze58jr3j9 --run <Run> [--artifact trajectory|workspaceDiff|solutionPatch|testLog|junitBaselineXml|junitNewXml|evalResult] -d <dir>

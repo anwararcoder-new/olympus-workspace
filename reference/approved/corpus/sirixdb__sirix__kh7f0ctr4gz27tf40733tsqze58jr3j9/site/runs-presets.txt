@@ -1,0 +1,12 @@
+  Rollout presets for v1
+
+  Preset  Name              Runs                            Evaluator   Cost
+  ──────  ────────────────  ──────────────────────────────  ──────────  ──────────
+  quick   Quick Check       1 Orion                         Orion       16 tokens
+  full    Full Evaluation   4 Orion + 4 Vega                Orion       104 tokens
+  custom  Custom            1 Orion                         Orion       16 tokens
+
+  Solvers you can run: Vega (10 tokens each), Orion (16 tokens each)
+  Evaluators: Orion
+
+  Start: shipd runs start kh7f0ctr4gz27tf40733tsqze58jr3j9 --preset full   or   --mix "Nova:4,Orion:4"

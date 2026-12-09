@@ -1,0 +1,1638 @@
+diff --git a/sortlimit_5d2e_test.go b/sortlimit_5d2e_test.go
+new file mode 100644
+index 00000000..2ae8ae0f
+--- /dev/null
++++ b/sortlimit_5d2e_test.go
+@@ -0,0 +1,1407 @@
++//go:build sortlimit5d2e
++
++package ferret_test
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	goruntime "runtime"
++	"strings"
++	"testing"
++	"time"
++	"weak"
++
++	"github.com/MontFerret/ferret/v2/pkg/asm"
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/bytecode/artifact"
++	"github.com/MontFerret/ferret/v2/pkg/compiler"
++	"github.com/MontFerret/ferret/v2/pkg/diagnostics"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/source"
++	"github.com/MontFerret/ferret/v2/pkg/vm"
++	"github.com/MontFerret/ferret/v2/test/spec"
++)
++
++// A SORT that a LIMIT follows only has to keep the rows that LIMIT can still
++// read. Every test here compiles the same query at None, Basic and Full, and
++// checks two things at once:
++//   - shape: only Full bounds its sorts, and the disassembly shows each bounded
++//     sort as one DSETLIM instruction;
++//   - behaviour: every level returns the same rows, fails the same way and
++//     calls the host in the same number and order.
++
++var sl5d2eLevels = []compiler.OptimizationLevel{compiler.None, compiler.Basic, compiler.Full}
++
++// sl5d2eOutcome is what one run of a program shows to its host.
++type sl5d2eOutcome struct {
++	result  string
++	failure string
++	calls   []string
++}
++
++// sl5d2eRank is a host value ordered by its rank. It refuses to compare with
++// anything that is not a rank.
++type sl5d2eRank struct {
++	rank int
++}
++
++func (r *sl5d2eRank) String() string      { return fmt.Sprintf("rank(%d)", r.rank) }
++func (r *sl5d2eRank) Hash() uint64        { return uint64(r.rank) + 7 }
++func (r *sl5d2eRank) Copy() runtime.Value { return r }
++
++func (r *sl5d2eRank) Compare(_ context.Context, other runtime.Value) (runtime.Ordering, error) {
++	o, ok := other.(*sl5d2eRank)
++	if !ok {
++		return runtime.Equal, errors.New("a rank compares only with another rank")
++	}
++
++	switch {
++	case r.rank < o.rank:
++		return runtime.Less, nil
++	case r.rank > o.rank:
++		return runtime.Greater, nil
++	default:
++		return runtime.Equal, nil
++	}
++}
++
++func sl5d2eCompile(t *testing.T, query string, opts ...compiler.Option) *bytecode.Program {
++	t.Helper()
++
++	c, err := compiler.New(opts...)
++	if err != nil {
++		t.Fatalf("compiler: %v", err)
++	}
++
++	program, err := c.Compile(context.Background(), source.New("sortlimit.fql", query))
++	if err != nil {
++		t.Fatalf("compile %q: %v", query, err)
++	}
++
++	return program
++}
++
++// sl5d2eCompileFailure compiles query at level and renders the error the
++// compiler reports: its text, which counts the diagnostics, and the first one.
++// It returns "" when the query compiles.
++func sl5d2eCompileFailure(t *testing.T, query string, level compiler.OptimizationLevel) string {
++	t.Helper()
++
++	c, err := compiler.New(compiler.WithOptimizationLevel(level))
++	if err != nil {
++		t.Fatalf("compiler: %v", err)
++	}
++
++	if _, failure := c.Compile(context.Background(), source.New("sortlimit.fql", query)); failure != nil {
++		return failure.Error() + "; " + sl5d2eFailure(failure)
++	}
++
++	return ""
++}
++
++// sl5d2eBounds counts the DSETLIM instructions in the program's disassembly.
++func sl5d2eBounds(t *testing.T, program *bytecode.Program) int {
++	t.Helper()
++
++	text, err := asm.Disassemble(program)
++	if err != nil {
++		t.Fatalf("disassemble: %v", err)
++	}
++
++	count := 0
++
++	for _, line := range strings.Split(text, "\n") {
++		fields := strings.Fields(line)
++		if len(fields) >= 2 && fields[1] == "DSETLIM" {
++			count++
++		}
++	}
++
++	return count
++}
++
++// sl5d2eFailure renders a failed run: message, note and source spans. A note
++// about two keys that cannot be compared keeps only its fixed opening, because
++// which two keys a sort happens to compare first is not part of the result.
++func sl5d2eFailure(err error) string {
++	if err == nil {
++		return ""
++	}
++
++	var diag *diagnostics.Diagnostic
++	if !errors.As(err, &diag) {
++		return "error: " + err.Error()
++	}
++
++	note := diag.Note
++	if strings.HasPrefix(note, "comparison cannot be applied to") {
++		note = "comparison cannot be applied to"
++	}
++
++	spans := make([]string, 0, len(diag.Spans))
++	for _, span := range diag.Spans {
++		spans = append(spans, fmt.Sprintf("%s@%d:%d", span.Label, span.Span.Start, span.Span.End))
++	}
++
++	return fmt.Sprintf("message=%q note=%q spans=%v", diag.Message, note, spans)
++}
++
++// sl5d2eValueMakers are the host functions that build values a query cannot
++// write itself: SL_SECS builds a Duration of n seconds, SL_RANK a host rank.
++func sl5d2eValueMakers() []vm.EnvironmentOption {
++	return []vm.EnvironmentOption{
++		vm.WithFunction("SL_SECS", func(ctx context.Context, args ...runtime.Value) (runtime.Value, error) {
++			return runtime.NewDuration(time.Duration(runtime.ToIntSafe(ctx, args[0])) * time.Second), nil
++		}),
++		vm.WithFunction("SL_RANK", func(ctx context.Context, args ...runtime.Value) (runtime.Value, error) {
++			return &sl5d2eRank{rank: int(runtime.ToIntSafe(ctx, args[0]))}, nil
++		}),
++		vm.WithFunction("SL_TIME", func(ctx context.Context, args ...runtime.Value) (runtime.Value, error) {
++			return runtime.NewDateTime(time.Unix(int64(runtime.ToIntSafe(ctx, args[0])), 0).UTC()), nil
++		}),
++	}
++}
++
++// sl5d2eRun executes a program with the host functions the queries use:
++// SL_NOTE logs its argument and returns it, the value makers, and the
++// standard library, as a host registers it.
++func sl5d2eRun(t *testing.T, program *bytecode.Program, params map[string]runtime.Value) sl5d2eOutcome {
++	t.Helper()
++
++	var calls []string
++
++	opts := append([]vm.EnvironmentOption{
++		vm.WithFunction("SL_NOTE", func(_ context.Context, args ...runtime.Value) (runtime.Value, error) {
++			if len(args) == 0 {
++				calls = append(calls, "()")
++				return runtime.None, nil
++			}
++
++			calls = append(calls, args[0].String())
++
++			return args[0], nil
++		}),
++	}, sl5d2eValueMakers()...)
++	opts = append(opts, vm.WithNamespace(spec.Stdlib()))
++
++	if params != nil {
++		opts = append(opts, vm.WithParams(params))
++	}
++
++	out, err := sl5d2eWithin(t, func() ([]byte, error) { return spec.Run(program, opts...) })
++
++	return sl5d2eOutcome{result: sl5d2eCanonical(out), failure: sl5d2eFailure(err), calls: calls}
++}
++
++// sl5d2eQueryBudget is far more than any query here needs. It only keeps a
++// query that never ends from taking the rest of the run with it.
++const sl5d2eQueryBudget = 60 * time.Second
++
++// sl5d2eWithin runs one query and fails the test when the query does not end.
++func sl5d2eWithin(t *testing.T, run func() ([]byte, error)) ([]byte, error) {
++	t.Helper()
++
++	type answer struct {
++		out []byte
++		err error
++	}
++
++	done := make(chan answer, 1)
++
++	go func() {
++		out, err := run()
++		done <- answer{out: out, err: err}
++	}()
++
++	select {
++	case got := <-done:
++		return got.out, got.err
++	case <-time.After(sl5d2eQueryBudget):
++		t.Fatalf("the query did not end within %s", sl5d2eQueryBudget)
++
++		return nil, nil
++	}
++}
++
++// sl5d2eCanonical rewrites a JSON result with object keys in sorted order, so
++// two results compare by content: the encoder does not promise a key order.
++func sl5d2eCanonical(out []byte) string {
++	if len(out) == 0 {
++		return ""
++	}
++
++	dec := json.NewDecoder(bytes.NewReader(out))
++	dec.UseNumber()
++
++	var value any
++	if err := dec.Decode(&value); err != nil {
++		return string(out)
++	}
++
++	canonical, err := json.Marshal(value)
++	if err != nil {
++		return string(out)
++	}
++
++	return string(canonical)
++}
++
++func sl5d2eSame(a, b sl5d2eOutcome) bool {
++	return a.result == b.result && a.failure == b.failure && strings.Join(a.calls, ",") == strings.Join(b.calls, ",")
++}
++
++// sl5d2eCheck compiles query at every level, checks that only Full bounds and
++// that it bounds exactly `bounded` sorts, and that every level behaves alike.
++// A negative `bounded` leaves the count at Full unchecked. It returns the Basic
++// outcome.
++func sl5d2eCheck(t *testing.T, query string, params map[string]runtime.Value, bounded int) sl5d2eOutcome {
++	t.Helper()
++
++	outcomes := make([]sl5d2eOutcome, len(sl5d2eLevels))
++
++	for i, level := range sl5d2eLevels {
++		program := sl5d2eCompile(t, query, compiler.WithOptimizationLevel(level))
++
++		want := 0
++		if level == compiler.Full {
++			want = bounded
++		}
++
++		if got := sl5d2eBounds(t, program); want >= 0 && got != want {
++			t.Errorf("level %v: %d DSETLIM instructions, want %d\nquery: %s", level, got, want, query)
++		}
++
++		outcomes[i] = sl5d2eRun(t, program, params)
++	}
++
++	basic := outcomes[1]
++
++	for i, level := range sl5d2eLevels {
++		if !sl5d2eSame(outcomes[i], basic) {
++			t.Errorf("level %v differs from Basic (rows, their order, failures and host calls must stay those of Basic)\nquery: %s\n got: result=%s failure=%s calls=%v\nwant: result=%s failure=%s calls=%v",
++				level, query, outcomes[i].result, outcomes[i].failure, outcomes[i].calls, basic.result, basic.failure, basic.calls)
++		}
++	}
++
++	return basic
++}
++
++// sl5d2eExpect is sl5d2eCheck plus the exact rows and host calls every level
++// must produce.
++func sl5d2eExpect(t *testing.T, query string, params map[string]runtime.Value, bounded int, result string, calls ...string) {
++	t.Helper()
++
++	basic := sl5d2eCheck(t, query, params, bounded)
++
++	if basic.failure != "" {
++		t.Fatalf("query failed: %s\nquery: %s", basic.failure, query)
++	}
++
++	if basic.result != result {
++		t.Errorf("result %s, want %s\nquery: %s", basic.result, result, query)
++	}
++
++	if calls != nil && strings.Join(basic.calls, ",") != strings.Join(calls, ",") {
++		t.Errorf("host calls %v, want %v\nquery: %s", basic.calls, calls, query)
++	}
++}
++
++func sl5d2eParams(pairs ...any) map[string]runtime.Value {
++	params := make(map[string]runtime.Value, len(pairs)/2)
++
++	for i := 0; i+1 < len(pairs); i += 2 {
++		params[pairs[i].(string)] = pairs[i+1].(runtime.Value)
++	}
++
++	return params
++}
++
++// --- the bound keeps the row that makes LIMIT stop ---
++
++// Statements between SORT and LIMIT run once for every row LIMIT reaches,
++// including the row that makes it stop.
++func TestSortLimit5d2eStatementsBetweenRunForEveryReachedRow(t *testing.T) {
++	// Two rows pass and a third reaches the LET before LIMIT stops.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 2 RETURN y", nil, 1,
++		"[1,2]", "1", "2", "3")
++	// One row passes; the second still runs the LET.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 1 RETURN y", nil, 1,
++		"[1]", "1", "2")
++	// The same in descending order.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x DESC LET y = SL_NOTE(x) LIMIT 3 RETURN y", nil, 1,
++		"[5,4,3]", "5", "4", "3", "2")
++}
++
++// An offset adds its rows: they reach the statements before LIMIT skips them.
++func TestSortLimit5d2eOffsetRowsAlsoReachTheStatements(t *testing.T) {
++	// Offset 1, count 2: four rows reach the LET.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 1, 2 RETURN y", nil, 1,
++		"[2,3]", "1", "2", "3", "4")
++	// Offset 3, count 1: all five rows reach it.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 3, 1 RETURN y", nil, 1,
++		"[4]", "1", "2", "3", "4", "5")
++	// Count 0 after an offset: the offset rows and the stopping row.
++	sl5d2eExpect(t, "RETURN FOR x IN [9,8,7,6,5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 2, 0 RETURN y", nil, 1,
++		"[]", "1", "2", "3")
++}
++
++// LIMIT 0 still lets one row reach the statements before it stops.
++func TestSortLimit5d2eLimitZeroStillReachesOneRow(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3] SORT x LET y = SL_NOTE(x) LIMIT 0 RETURN y", nil, 1,
++		"[]", "3")
++	// No rows at all: nothing runs, so the host is never called.
++	sl5d2eExpect(t, "RETURN FOR x IN [] SORT x LET y = SL_NOTE(x) LIMIT 0 RETURN y", nil, 1, "[]", []string{}...)
++}
++
++// Fewer rows than the bound: every row is read, nothing is dropped.
++func TestSortLimit5d2eInputShorterThanTheBound(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1] SORT x LET y = SL_NOTE(x) LIMIT 5 RETURN y", nil, 1,
++		"[1,3]", "1", "3")
++	// Exactly the bound: three rows, all reach the LET.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT x LET y = SL_NOTE(x) LIMIT 2 RETURN y", nil, 1,
++		"[1,2]", "1", "2", "3")
++	// One more than the bound: the largest row never reaches it.
++	sl5d2eExpect(t, "RETURN FOR x IN [4,3,1,2] SORT x LET y = SL_NOTE(x) LIMIT 2 RETURN y", nil, 1,
++		"[1,2]", "1", "2", "3")
++}
++
++// Several kinds of statement between SORT and LIMIT: two LETs, a bare call and
++// a nested FOR whose result is dropped.
++func TestSortLimit5d2eEveryStatementKindBetweenSortAndLimit(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LET z = SL_NOTE(y * 10) LIMIT 1, 1 RETURN z", nil, 1,
++		"[20]", "1", "10", "2", "20", "3", "30")
++	// A bare call as a statement.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x SL_NOTE(x) LIMIT 2 RETURN x", nil, 1,
++		"[1,2]", "1", "2", "3")
++	// A nested FOR whose rows are dropped.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x FOR y IN [x] RETURN SL_NOTE(y) LIMIT 2 RETURN x", nil, 1,
++		"[1,2]", "1", "2", "3")
++	// An assignment to an outer VAR between SORT and LIMIT.
++	sl5d2eCheck(t, "VAR seen = 0\nRETURN FOR x IN [5,4,3,2,1] SORT x seen = seen + 1 LIMIT 2 RETURN [x, seen]", nil, 1)
++}
++
++// The loop body before SORT and the sort keys run for every row; RETURN runs
++// only for the rows LIMIT lets through.
++func TestSortLimit5d2eWorkBeforeSortAndInReturn(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] LET a = SL_NOTE(x) SORT a LIMIT 1 RETURN SL_NOTE(a * 100)", nil, 1,
++		"[100]", "3", "1", "2", "100")
++	// The key itself calls the host once per row.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT SL_NOTE(x) DESC LIMIT 2 RETURN x", nil, 1,
++		"[3,2]", "3", "1", "2")
++}
++
++// A long input with many equal keys: the kept rows, their order and the calls
++// all match.
++func TestSortLimit5d2eLongInputWithRepeatedKeys(t *testing.T) {
++	sl5d2eCheck(t, "RETURN FOR i IN 1..400 LET k = (i * 37) % 11 SORT k LET n = SL_NOTE(i) LIMIT 3, 7 RETURN [k, i]", nil, 1)
++	// Two keys over many ties.
++	sl5d2eCheck(t, "RETURN FOR i IN 1..300 LET k = (i * 13) % 5 SORT k DESC, i LIMIT 25 RETURN i", nil, 1)
++	sl5d2eCheck(t, "RETURN FOR i IN 1..250 SORT i % 3, i % 7 DESC LET n = SL_NOTE(i) LIMIT 40, 9 RETURN i", nil, 1)
++	// Descending keys over the same ties.
++	sl5d2eCheck(t, "RETURN FOR i IN 1..400 LET k = (i * 37) % 11 SORT k DESC LET n = SL_NOTE(i) LIMIT 3, 7 RETURN [k, i]", nil, 1)
++	sl5d2eCheck(t, "RETURN FOR i IN 1..250 SORT i % 3 DESC, i % 7 DESC LET n = SL_NOTE(i) LIMIT 40, 9 RETURN i", nil, 1)
++}
++
++// --- which LIMIT values let a sort be bounded ---
++
++// An integer literal bounds the sort.
++func TestSortLimit5d2eLiteralLimitIsBounded(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [5,3,9,1,7,3,8] SORT x LIMIT 3 RETURN x", nil, 1, "[1,3,3]")
++	sl5d2eExpect(t, "RETURN FOR x IN [5,3,9,1,7,3,8] SORT x DESC LIMIT 1, 2 RETURN x", nil, 1, "[8,7]")
++}
++
++// Parameters bound the sort, for the count and for the offset.
++func TestSortLimit5d2eParameterLimitIsBounded(t *testing.T) {
++	params := sl5d2eParams("n", runtime.NewInt(2), "o", runtime.NewInt(1))
++
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2,0] SORT x LIMIT @n RETURN x", params, 1, "[0,1]")
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2,0] SORT x LIMIT @o, @n RETURN x", params, 1, "[1,2]")
++	// A parameter offset beside a literal count.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2,0] SORT x LIMIT @o, 2 RETURN x", params, 1, "[1,2]")
++	// Both parameters count towards the rows that reach the LET.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT @o, @n RETURN y",
++		sl5d2eParams("o", runtime.NewInt(2), "n", runtime.NewInt(1)), 1, "[3]", "1", "2", "3", "4")
++}
++
++// A LET declared before the loop bounds the sort.
++func TestSortLimit5d2eOuterLetLimitIsBounded(t *testing.T) {
++	// n is a LET at the top of the program.
++	sl5d2eExpect(t, "LET n = 2\nRETURN FOR x IN 1..10 SORT x DESC LIMIT n RETURN x", nil, 1, "[10,9]")
++	sl5d2eExpect(t, "LET o = 1\nLET n = 2\nRETURN FOR x IN [5,4,3,2,1] SORT x LIMIT o, n RETURN x", nil, 1, "[2,3]")
++	// A LET in the body of an outer loop is fixed while the inner loop runs.
++	sl5d2eExpect(t, "RETURN FOR a IN [2,1] LET m = a FOR x IN [9,8,7] SORT x LIMIT m RETURN x", nil, 1, "[7,8,7]")
++	// A name beside a literal, as the offset and as the count: the row that makes
++	// LIMIT stop still reaches the LET.
++	sl5d2eExpect(t, "LET o = 2\nRETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT o, 1 RETURN y", nil, 1,
++		"[3]", "1", "2", "3", "4")
++	sl5d2eExpect(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 2, n RETURN y", nil, 1,
++		"[3]", "1", "2", "3", "4")
++	// A VAR the loop sets from another name can change that name, never n: the
++	// loop's own variable, or another LET, even when the VAR is assigned.
++	sl5d2eExpect(t, "LET n = 2\nLET r = (FOR x IN [3,1,2,5,4] VAR y = x SORT x LIMIT n RETURN x)\nRETURN r", nil, 1, "[1,2]")
++	sl5d2eExpect(t, "LET n = 2\nLET m = 7\nRETURN FOR x IN [3,1,2,5,4] VAR y = m y = y + 1 SORT x LIMIT n RETURN x", nil, 1, "[1,2]")
++	// A VAR set from n that nothing assigns while the loop runs leaves n as it is,
++	// in the loop or before it.
++	sl5d2eExpect(t, "LET n = 2\nRETURN FOR x IN [3,1,2,5,4] SORT x VAR v = n LIMIT n RETURN x", nil, 1, "[1,2]")
++	sl5d2eExpect(t, "LET n = 2\nVAR v = n\nRETURN FOR x IN [3,1,2,5,4] SORT x LIMIT n RETURN x", nil, 1, "[1,2]")
++}
++
++// A function parameter, and a LET a function captures from outside, bound the
++// sort inside the function body.
++func TestSortLimit5d2eFunctionBindingsBoundTheSort(t *testing.T) {
++	sl5d2eExpect(t, "FUNC top(xs, n) => (FOR x IN xs SORT x LIMIT n RETURN x)\nRETURN top([3,1,2], 2)", nil, 1, "[1,2]")
++	sl5d2eExpect(t, "LET n = 2\nFUNC top(xs) => (FOR x IN xs SORT x LIMIT n RETURN x)\nRETURN top([3,1,2])", nil, 1, "[1,2]")
++	// A LET in the function body, before the loop.
++	sl5d2eExpect(t, "FUNC top(xs) {\nLET n = 2\nRETURN (FOR x IN xs SORT x LIMIT n RETURN x)\n}\nRETURN top([3,1,2])", nil, 1, "[1,2]")
++}
++
++// The variable of an outer loop is fixed while an inner loop runs, so it bounds
++// the inner sort, run by run.
++func TestSortLimit5d2eOuterLoopVariableBoundsTheInnerSort(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR a IN [2,1,3] RETURN (FOR x IN [9,8,7] SORT x LET y = SL_NOTE(x) LIMIT a RETURN y)", nil, 1,
++		"[[7,8],[7],[7,8,9]]", "7", "8", "9", "7", "8", "7", "8", "9")
++	// A later run needs more rows than an earlier one.
++	sl5d2eExpect(t, "RETURN FOR a IN [1,3] RETURN (FOR x IN [9,8,7,6,5] SORT x LET y = SL_NOTE(x) LIMIT a RETURN y)", nil, 1,
++		"[[5],[5,6,7]]", "5", "6", "5", "6", "7", "8")
++	sl5d2eExpect(t, "RETURN FOR a IN [0,2] RETURN (FOR x IN [9,8,7,6,5] SORT x, x DESC LIMIT a, 2 RETURN x)", nil, 1, "[[5,6],[7,8]]")
++}
++
++// A VAR can change while the loop runs: that sort keeps every row. The second
++// subquery is bounded, so exactly one bound shows.
++func TestSortLimit5d2eVarLimitKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "VAR n = 2\nLET a = (FOR x IN [3,1,2] SORT x LIMIT n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 1 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1]]")
++	// One VAR among two values is enough, as the offset or as the count.
++	sl5d2eExpect(t, "VAR o = 1\nLET a = (FOR x IN [5,4,3,2,1] SORT x LIMIT o, 2 RETURN x)\nLET b = (FOR x IN [5,4,3,2,1] SORT x LIMIT 1, 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[2,3],[2,3]]")
++	sl5d2eExpect(t, "VAR n = 2\nLET a = (FOR x IN [5,4,3,2,1] SORT x LIMIT 1, n RETURN x)\nLET b = (FOR x IN [5,4,3,2,1] SORT x LIMIT 1, 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[2,3],[2,3]]")
++	// Here n varies while the loop runs, as Basic shows: after VAR v = n, an
++	// assignment to v changes n too (LET n = 1 VAR v = n v = 5 RETURN n gives 5).
++	// So the rows must stay those of Basic wherever v is declared; whether the
++	// sort is bounded is left open.
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR v = n v = v + 1 LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] VAR v = n v = v + 1 SORT x LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x LIMIT n VAR v = n v = v + 1 RETURN x", nil, -1)
++	// The name may be written in parentheses, at any depth, and the VAR may sit
++	// in a subquery of the loop.
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR v = (n) v = v + 1 LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR v = ((n)) v = v + 1 LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x LET z = (FOR y IN [1] VAR v = n v = v + 1 RETURN v) LIMIT n RETURN x", nil, -1)
++	// The same when n and a VAR become one variable before the loop: a VAR
++	// declared from n, or n declared from a VAR.
++	sl5d2eCheck(t, "LET n = 1\nVAR v = n\nRETURN FOR x IN [5,4,3,2,1] v = v + 1 SORT x LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "VAR m = 1\nLET n = m\nRETURN FOR x IN [5,4,3,2,1] m = m + 1 SORT x LIMIT n RETURN x", nil, -1)
++	// The other names a VAR can be declared from, with the same effect: a
++	// function parameter, an outer loop's variable, a LET of the loop that copies n.
++	sl5d2eCheck(t, "FUNC f(n) {\nVAR v = n\nRETURN (FOR x IN [5,4,3,2,1] v = v + 1 SORT x LIMIT n RETURN x)\n}\nRETURN f(1)", nil, -1)
++	sl5d2eCheck(t, "RETURN FOR oa IN [1] VAR ov = oa RETURN (FOR x IN [5,4,3,2,1] ov = ov + 1 SORT x LIMIT oa RETURN x)", nil, -1)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x LET k = n VAR v = k v = v + 1 LIMIT n RETURN x", nil, -1)
++	// A VAR of the loop declared from a LET before the loop that copies n, or
++	// that n copies.
++	sl5d2eCheck(t, "LET n = 1\nLET k = n\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR v = k v = v + 1 LIMIT n RETURN x", nil, -1)
++	sl5d2eCheck(t, "LET m = 1\nLET n = m\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR v = m v = v + 1 LIMIT n RETURN x", nil, -1)
++	// Here LIMIT reads the VAR n, as Basic shows: after SORT, RETURN n gives 3 in
++	// both loops (without SORT it gives 1). SORT declares that VAR again and it
++	// hides the nearer n, so the sort is not bounded and the rows stay those of
++	// Basic.
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR n IN [1] FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	// The same holds for every other name such a VAR can hide (an outer loop's
++	// index, a destructured LET, a COLLECT variable), for a VAR of an enclosing
++	// loop or function, inside a subquery, after COLLECT and for the offset.
++	sl5d2eCheck(t, "VAR o = 3\nRETURN FOR a IN [1] LET o = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT o, 2 RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR v, n IN [7] FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] LET [n] = [1] FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] COLLECT n = a FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "RETURN FOR a IN [1] VAR n = 3 FOR b IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "FUNC f() {\nVAR n = 3\nRETURN (FOR a IN [1] LET n = 1 RETURN (FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x))\n}\nRETURN f()", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nLET r = (FOR a IN [1] LET n = 1 RETURN (FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x))\nRETURN r", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] COLLECT g = x SORT g LIMIT n RETURN g", nil, 0)
++	// After a first SORT the name already reads the VAR, so a second SORT is not
++	// bounded either; the first one, whose LIMIT is a constant, is.
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT 4 SORT x DESC LIMIT n RETURN x", nil, 1)
++	// The count after an offset, a VAR declared by destructuring, and a VAR that a
++	// function assigns (the function shares it, so SORT inside the function
++	// declares it again too) hide the nearer n in the same way.
++	sl5d2eCheck(t, "VAR n = 3\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT 1, n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR [n] = [3]\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR {n} = {n: 3}\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 0)
++	sl5d2eCheck(t, "VAR n = 3\nFUNC f() {\nn = 4\nRETURN (FOR a IN [1] LET n = 1 RETURN (FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x))\n}\nRETURN f()", nil, 0)
++	// Inside the function the parameter n hides the VAR, so SORT there has no VAR
++	// n to declare again: the argument stays fixed and the sort is bounded.
++	sl5d2eExpect(t, "VAR n = 3\nFUNC f(n) {\nRETURN (FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x)\n}\nRETURN f(1)", nil, 1,
++		"[1]")
++	// Only a VAR hides the name: a LET of the same name around the loop does not,
++	// and neither does a VAR declared after the loop.
++	sl5d2eExpect(t, "LET n = 3\nRETURN FOR a IN [1] LET n = 1 FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x", nil, 1,
++		"[1]")
++	sl5d2eExpect(t, "LET r = (FOR a IN [1] LET n = 1 RETURN (FOR x IN [5,4,3,2,1] SORT x LIMIT n RETURN x))\nVAR n = 3\nRETURN r", nil, 1,
++		"[[1]]")
++}
++
++// A member expression keeps the full sort.
++func TestSortLimit5d2eMemberLimitKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET cfg = {n: 2}\nLET a = (FOR x IN [3,1,2] SORT x LIMIT cfg.n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1,2]]")
++	// One member expression among two values is enough, in either position.
++	sl5d2eExpect(t, "LET cfg = {o: 1, n: 2}\nLET a = (FOR x IN [5,4,3,2,1] SORT x LIMIT cfg.o, 2 RETURN x)\nLET b = (FOR x IN [5,4,3,2,1] SORT x LIMIT 1, cfg.n RETURN x)\nLET c = (FOR x IN [5,4,3,2,1] SORT x LIMIT 1, 2 RETURN x)\nRETURN [a, b, c]", nil, 1,
++		"[[2,3],[2,3],[2,3]]")
++}
++
++// A call keeps the full sort, whether a built-in or a host function.
++func TestSortLimit5d2eCallLimitKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] SORT x LIMIT LENGTH([1,2]) RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1,2]]")
++	// The host call in LIMIT runs once per row LIMIT checks.
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] SORT x LIMIT SL_NOTE(2) RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1,2]]", "2", "2", "2")
++}
++
++// Names the loop itself declares keep the full sort: its own variable, a LET in
++// its body before SORT, and a LET between SORT and LIMIT.
++func TestSortLimit5d2eLoopScopedLimitKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] LET n = 2 SORT x LIMIT n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1,2]]")
++	// A LET between SORT and LIMIT is declared by the loop too.
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] SORT x LET n = 2 LIMIT n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2],[1,2]]")
++	// The loop variable changes with every row.
++	sl5d2eExpect(t, "LET a = (FOR x IN [2,1,3] SORT x LIMIT x RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2,3],[1,2]]")
++	// The loop variable as one of two values: the other one being fixed changes
++	// nothing.
++	sl5d2eCheck(t, "RETURN FOR x IN [0,3,3,3,1] SORT x LIMIT x, 2 RETURN x", nil, 0)
++	sl5d2eCheck(t, "RETURN FOR x IN [2,3,3,3,1] SORT x LIMIT 1, x RETURN x", nil, 0)
++	// A name declared between SORT and LIMIT belongs to the loop even when a name
++	// outside it is spelled the same: LIMIT reads the inner one.
++	sl5d2eExpect(t, "LET n = 1\nLET a = (FOR x IN [5,4,3,2,1] SORT x LET n = 3 LIMIT n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2,3],[1,2]]")
++	sl5d2eExpect(t, "LET o = 0\nLET a = (FOR x IN [3,1,2] SORT x LET o = 2 LIMIT o, 1 RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[3],[1,2]]")
++	sl5d2eExpect(t, "FUNC top(xs, n) => (FOR x IN xs SORT x LET n = 3 LIMIT n RETURN x)\nRETURN [top([5,4,3,2,1], 1), (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)]", nil, 1,
++		"[[1,2,3],[1,2]]")
++	// A pattern declares its names the same way.
++	sl5d2eExpect(t, "LET n = 1\nLET a = (FOR x IN [5,4,3,2,1] SORT x LET [n] = [3] LIMIT n RETURN x)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1,2,3],[1,2]]")
++}
++
++// The loop declares more names than its variable and its LETs: its counter, the
++// names a pattern takes out of each row, and the names COLLECT makes. None of
++// them is set outside the loop, so each keeps the full sort.
++func TestSortLimit5d2eOtherNamesOfTheLoopKeepTheFullSort(t *testing.T) {
++	// The second subquery is bounded, so exactly one bound shows in each program.
++	second := "\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b]"
++
++	// The counter of the loop.
++	sl5d2eExpect(t, "LET a = (FOR v, k IN [3,1,2] SORT v LIMIT k RETURN v)"+second, nil, 1, "[[1,2],[1,2]]")
++	// A pattern, in the head of the loop and in a LET of its body.
++	sl5d2eExpect(t, "LET a = (FOR [p, q] IN [[9,0],[1,3],[2,3],[3,3]] SORT p LIMIT q RETURN p)"+second, nil, 1, "[[1,2,3],[1,2]]")
++	sl5d2eExpect(t, "LET a = (FOR r IN [[9,0],[1,3],[2,3],[3,3]] LET [p, q] = r SORT p LIMIT q RETURN p)"+second, nil, 1, "[[1,2,3],[1,2]]")
++	// A key, a count and an aggregate made by COLLECT.
++	sl5d2eExpect(t, "LET a = (FOR x IN [1,2,2,3,3,3,4,4,4,4] COLLECT n = x SORT n LIMIT n RETURN n)"+second, nil, 1, "[[1,2,3,4],[1,2]]")
++	sl5d2eExpect(t, "LET a = (FOR x IN [1,2,2,3,3,3] COLLECT k = x WITH COUNT INTO c SORT k LIMIT c RETURN k)"+second, nil, 1, "[[1,2,3],[1,2]]")
++	sl5d2eExpect(t, "LET a = (FOR x IN [1,2,2,3,3,3] COLLECT k = x AGGREGATE s = COUNT(x) SORT k LIMIT s RETURN k)"+second, nil, 1, "[[1,2,3],[1,2]]")
++}
++
++// --- the LIMIT must be the next clause after SORT ---
++
++// A FILTER between SORT and LIMIT drops rows LIMIT never counts: full sort.
++func TestSortLimit5d2eFilterBetweenKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2,5] SORT x FILTER x > 1 LIMIT 1 RETURN x)\nLET b = (FOR x IN [3,1,2] FILTER x > 1 SORT x LIMIT 1 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[2],[2]]")
++}
++
++// A COLLECT between SORT and LIMIT: the LIMIT counts groups, full sort.
++func TestSortLimit5d2eCollectBetweenKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2,1] SORT x COLLECT k = x LIMIT 1 RETURN k)\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 1 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[1],[1]]")
++}
++
++// Two SORTs in a row: only the one LIMIT follows is bounded, because the first
++// one's order breaks the second one's ties.
++func TestSortLimit5d2eOnlyTheSortRightBeforeLimitIsBounded(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [{a:1,b:2},{a:2,b:1},{a:1,b:1},{a:2,b:2}] SORT x.b SORT x.a DESC LIMIT 3 RETURN x", nil, 1,
++		`[{"a":2,"b":1},{"a":2,"b":2},{"a":1,"b":1}]`)
++	// Two SORT ... LIMIT pairs in one loop: both are bounded.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT x LIMIT 2 SORT x DESC LIMIT 1 RETURN x", nil, 2, "[2]")
++	// Each by the LIMIT right after it: the first sort here still needs five rows.
++	sl5d2eExpect(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT 4 SORT x DESC LIMIT 1 RETURN x", nil, 2,
++		"[4]", "1", "2", "3", "4", "5")
++}
++
++// SORT without LIMIT, and LIMIT before SORT, keep the full sort.
++func TestSortLimit5d2eSortWithoutAFollowingLimitKeepsTheFullSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] SORT x RETURN x)\nLET b = (FOR x IN [3,1,2] LIMIT 2 SORT x RETURN x)\nLET c = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x)\nRETURN [a, b, c]", nil, 1,
++		"[[1,2,3],[1,3],[1,2]]")
++}
++
++// A LIMIT inside a nested FOR belongs to that loop, not to the outer SORT.
++func TestSortLimit5d2eNestedLimitDoesNotBoundTheOuterSort(t *testing.T) {
++	sl5d2eExpect(t, "LET a = (FOR x IN [3,1,2] SORT x FOR y IN [1] LIMIT 1 RETURN [x, y])\nLET b = (FOR x IN [3,1,2] SORT x LIMIT 1 RETURN x)\nRETURN [a, b]", nil, 1,
++		"[[[1,1],[2,1],[3,1]],[1]]")
++}
++
++// --- a query that writes to a member ---
++
++// Assigning to or deleting a member changes an array or object in place, so a
++// key the sort has already collected can change before the loop ends. No sort
++// of such a query is bounded, and the rows stay those of Basic.
++func TestSortLimit5d2eMemberWritesKeepTheFullSort(t *testing.T) {
++	rows := "LET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows "
++
++	// Without a member write the same loop is bounded.
++	sl5d2eExpect(t, rows+"LET k = (i == 4 ? 0 : 4) SORT x LIMIT 1 RETURN x", nil, 1, "[[1]]")
++	// The fourth row's key only drops to [0] once the fifth row has come.
++	sl5d2eExpect(t, rows+"rows[3][0] = i == 4 ? 0 : 4 SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// A compound assignment, an array inside the key, and a second key.
++	sl5d2eExpect(t, rows+"rows[3][0] -= (i == 4 ? 9 : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[-5]]")
++	sl5d2eExpect(t, "LET rows = [[[1]],[[2]],[[3]],[[4]],[[5]]]\nRETURN FOR x, i IN rows rows[3][0][0] = i == 4 ? 0 : 4 SORT x LIMIT 1 RETURN x", nil, 0, "[[[0]]]")
++	sl5d2eExpect(t, rows+"rows[3][0] = i == 4 ? 0 : 4 SORT x, i LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// An object key.
++	sl5d2eExpect(t, "LET rows = [{a:1},{a:2},{a:3},{a:4},{a:5}]\nRETURN FOR x, i IN rows rows[3].a = i == 4 ? 0 : 4 SORT x LIMIT 1 RETURN x", nil, 0, `[{"a":0}]`)
++	// A DELETE, which always names a member.
++	sl5d2eExpect(t, "LET rows = [[1],[2],[3],[4,0],[5]]\nRETURN FOR x, i IN rows LET t = (FOR y IN (i == 4 ? [1] : []) DELETE rows[3][0] RETURN y) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// A function of the standard library that sets members of its argument in
++	// place, on an array key and on an object key.
++	sl5d2eExpect(t, "LET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = (i == 4 ? ARRAYS::MUT::SET(rows[3], 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, "LET rows = [{a:1},{a:2},{a:3},{a:4},{a:5}]\nRETURN FOR x, i IN rows LET t = (i == 4 ? OBJECT::MUT::MERGE(rows[3], {a: 0}) : 0) SORT x LIMIT 1 RETURN x", nil, 0, `[{"a":0}]`)
++	// The same functions however the call is spelled: names are matched in any
++	// case, and a USE alias may stand for the namespace, for a namespace around
++	// it, or for the function itself.
++	sl5d2eExpect(t, "LET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = (i == 4 ? arrays::mut::set(rows[3], 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, "LET rows = [{a:1},{a:2},{a:3},{a:4},{a:5}]\nRETURN FOR x, i IN rows LET t = (i == 4 ? Object::Mut::Merge(rows[3], {a: 0}) : 0) SORT x LIMIT 1 RETURN x", nil, 0, `[{"a":0}]`)
++	sl5d2eExpect(t, "USE ARRAYS::MUT AS M\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = (i == 4 ? M::SET(rows[3], 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, "USE ARRAYS AS A\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = (i == 4 ? A::MUT::SET(rows[3], 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, "USE ARRAYS::MUT::SET AS ASET\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = (i == 4 ? ASET(rows[3], 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// And from inside a function the loop calls.
++	sl5d2eExpect(t, "FUNC f(r, i) {\nLET t = (i == 4 ? ARRAYS::MUT::SET(r[3], 0, 0) : 0)\nRETURN 0\n}\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET u = f(rows, i) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// Through a second name for the same list, inside a subquery, and inside a
++	// function the loop calls.
++	sl5d2eExpect(t, "LET rows = [[1],[2],[3],[4],[5]]\nLET same = rows\nRETURN FOR x, i IN rows same[3][0] = i == 4 ? 0 : 4 SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, rows+"LET t = (FOR y IN [1] rows[3][0] = (i == 4 ? 0 : 4) RETURN y) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	sl5d2eExpect(t, "FUNC f(r, i) { r[3][0] = (i == 4 ? 0 : 4) RETURN 0 }\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = f(rows, i) SORT x LIMIT 1 RETURN x", nil, 0, "[[0]]")
++	// A member written anywhere else in the query: between SORT and LIMIT, and
++	// before the loop.
++	sl5d2eExpect(t, "LET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x IN rows SORT x rows[4][0] = 0 LIMIT 1 RETURN x", nil, 0, "[[1]]")
++	sl5d2eExpect(t, "LET o = {a: 1}\no.a = 2\nRETURN FOR x IN [[3],[1],[2]] SORT x LIMIT 1 RETURN [x, o.a]", nil, 0, "[[[1],2]]")
++}
++
++// --- the rows that come out ---
++
++// Equal keys keep the order the rows came in, in both directions and past an
++// offset.
++func TestSortLimit5d2eEqualKeysKeepInputOrder(t *testing.T) {
++	rows := "[{k:2,i:1},{k:1,i:2},{k:2,i:3},{k:1,i:4},{k:2,i:5},{k:1,i:6}]"
++
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.k LIMIT 4 RETURN x.i", nil, 1, "[2,4,6,1]")
++	// Descending keeps the earlier of two equal rows first as well.
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.k DESC LIMIT 2 RETURN x.i", nil, 1, "[1,3]")
++	// The offset skips rows in that same order.
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.k LIMIT 2, 3 RETURN x.i", nil, 1, "[6,1,3]")
++	// A bound smaller than a group of equal rows keeps the earliest of them, in
++	// descending order as well.
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.k DESC LIMIT 1 RETURN x.i", nil, 1, "[1]")
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.k DESC LIMIT 3, 1 RETURN x.i", nil, 1, "[2]")
++}
++
++// Several keys with mixed directions.
++func TestSortLimit5d2eSeveralKeysWithMixedDirections(t *testing.T) {
++	rows := "[{a:1,b:2,c:1},{a:1,b:1,c:2},{a:0,b:5,c:3},{a:1,b:3,c:4},{a:0,b:5,c:5}]"
++
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.a, x.b DESC LIMIT 2 RETURN x.c", nil, 1, "[3,5]")
++	sl5d2eExpect(t, "RETURN FOR x IN "+rows+" SORT x.a DESC, x.b, x.c DESC LIMIT 1, 3 RETURN x.c", nil, 1, "[1,4,5]")
++
++	// Rows equal on every key keep their input order whatever the directions.
++	ties := "[{k:2,j:1,i:1},{k:1,j:1,i:2},{k:2,j:1,i:3},{k:1,j:1,i:4},{k:2,j:1,i:5},{k:1,j:1,i:6}]"
++
++	sl5d2eExpect(t, "RETURN FOR x IN "+ties+" SORT x.k DESC, x.j LIMIT 1 RETURN x.i", nil, 1, "[1]")
++	sl5d2eExpect(t, "RETURN FOR x IN "+ties+" SORT x.k DESC, x.j DESC LIMIT 3, 1 RETURN x.i", nil, 1, "[2]")
++}
++
++// Keys of every built-in kind order the same way.
++func TestSortLimit5d2eEveryValueKindOrdersTheSame(t *testing.T) {
++	sl5d2eCheck(t, `RETURN FOR x IN ["b", 2, null, true, [1], {a:1}, 1.5, "a", false, [0, 1], {}, -3] SORT x LIMIT 7 RETURN x`, nil, 1)
++	sl5d2eCheck(t, `RETURN FOR x IN ["b", 2, null, true, [1], {a:1}, 1.5, "a", false, [0, 1], {}, -3] SORT x DESC LIMIT 2, 6 RETURN x`, nil, 1)
++	// Arrays compare element by element.
++	sl5d2eExpect(t, "RETURN FOR x IN [[2,1],[1,9],[1,2]] SORT x LIMIT 2 RETURN x", nil, 1, "[[1,2],[1,9]]")
++	// Integers and floats compare as numbers.
++	sl5d2eExpect(t, "RETURN FOR x IN [2, 1.5, 1, 2.0, 0.5] SORT x LIMIT 3 RETURN x", nil, 1, "[0.5,1,1.5]")
++}
++
++// LIMIT values that are not integers are read the way LIMIT reads them.
++func TestSortLimit5d2eNonIntegerLimitValues(t *testing.T) {
++	query := "RETURN FOR x IN [3,1,2,0] SORT x LET y = SL_NOTE(x) LIMIT @n RETURN y"
++
++	for _, n := range []runtime.Value{
++		runtime.NewString("2"), runtime.NewFloat(2.7), runtime.NewInt(-1), runtime.None,
++		runtime.True, runtime.False, runtime.NewString("two"), runtime.NewFloat(-0.5),
++		runtime.NewArrayWith(runtime.NewInt(1), runtime.NewInt(1)),
++	} {
++		sl5d2eCheck(t, query, sl5d2eParams("n", n), 1)
++	}
++
++	// Both values at once.
++	sl5d2eCheck(t, "RETURN FOR x IN [3,1,2,0] SORT x LIMIT @o, @n RETURN x", sl5d2eParams("o", runtime.NewString("1"), "n", runtime.NewFloat(1.9)), 1)
++
++	// A negative value reads as zero, also beside a positive one.
++	pair := "RETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT @o, @n RETURN y"
++
++	sl5d2eExpect(t, pair, sl5d2eParams("o", runtime.NewInt(-2), "n", runtime.NewInt(3)), 1, "[1,2,3]", "1", "2", "3", "4")
++	sl5d2eExpect(t, pair, sl5d2eParams("o", runtime.NewInt(3), "n", runtime.NewInt(-2)), 1, "[]", "1", "2", "3", "4")
++
++	// The loop changes lim itself (lim[0] = 3), so this argument varies while the
++	// loop runs: the rows and host calls must stay those of Basic.
++	sl5d2eCheck(t, "FUNC f(xs, lim) => (FOR x IN xs SORT x LET y = SL_NOTE(x) lim[0] = 3 LIMIT lim RETURN y)\nRETURN f([5,4,3,2,1], [1])", nil, -1)
++}
++
++// Limits too large to add up keep every row and still return what Basic does.
++func TestSortLimit5d2eHugeLimitValues(t *testing.T) {
++	query := "RETURN FOR x IN [3,1,2,0] SORT x LET y = SL_NOTE(x) LIMIT @o, @n RETURN y"
++
++	sl5d2eExpect(t, query, sl5d2eParams("o", runtime.NewInt64(math.MaxInt64), "n", runtime.NewInt64(math.MaxInt64)), 1,
++		"[]", "0", "1", "2", "3")
++	sl5d2eExpect(t, query, sl5d2eParams("o", runtime.NewInt(1), "n", runtime.NewInt64(math.MaxInt64)), 1,
++		"[1,2,3]", "0", "1", "2", "3")
++	sl5d2eExpect(t, query, sl5d2eParams("o", runtime.NewInt64(math.MaxInt64-1), "n", runtime.NewInt(1)), 1,
++		"[]", "0", "1", "2", "3")
++	// The largest literal LIMIT accepts. No bound can apply to it, so whether the
++	// instruction is emitted is left open; the rows are not.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT x LIMIT 9223372036854775807 RETURN x", nil, -1, "[1,2,3]")
++	// Values this large that do add up: the rows are still what Basic returns.
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT x LIMIT 9223372036854775806 RETURN x", nil, -1, "[1,2,3]")
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2] SORT x LET y = SL_NOTE(x) LIMIT 1, 4611686018427387904 RETURN y", nil, -1,
++		"[2,3]", "1", "2", "3")
++
++	// A literal too large for LIMIT is a compile error, reported at every level
++	// exactly as Basic reports it.
++	for _, query := range []string{
++		"RETURN FOR x IN [3,1,2] SORT x LIMIT 99999999999999999999 RETURN x",
++		"RETURN FOR x IN [3,1,2] SORT x LIMIT 1, 99999999999999999999 RETURN x",
++	} {
++		basic := sl5d2eCompileFailure(t, query, compiler.Basic)
++		if basic == "" {
++			t.Fatalf("Basic compiles %s", query)
++		}
++
++		for _, level := range sl5d2eLevels {
++			if got := sl5d2eCompileFailure(t, query, level); got != basic {
++				t.Errorf("level %v reports %s, Basic reports %s\nquery: %s", level, got, basic, query)
++			}
++		}
++	}
++}
++
++// DISTINCT on the returned values still sees only the rows LIMIT let through.
++func TestSortLimit5d2eDistinctReturn(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2,1] SORT x LIMIT 3 RETURN DISTINCT x", nil, 1, "[1,2]")
++	sl5d2eExpect(t, "RETURN FOR x IN [3,1,2,1,2] SORT x DESC LIMIT 1, 3 RETURN DISTINCT x", nil, 1, "[2,1]")
++}
++
++// Keys computed from expressions and strings.
++func TestSortLimit5d2eComputedKeys(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [{n:3},{n:1},{n:2}] SORT 0 - x.n LIMIT 2 RETURN x.n", nil, 1, "[3,2]")
++	sl5d2eExpect(t, `RETURN FOR w IN ["pear","fig","apple","kiwi"] SORT LENGTH(w), w LIMIT 3 RETURN w`, nil, 1, `["fig","kiwi","pear"]`)
++}
++
++// --- comparing keys ---
++
++// A Duration cannot be compared with a number. The run fails as before: after
++// the loop has gone over every row, when the sorted rows are first read.
++func TestSortLimit5d2eIncomparableKeyFailsWhenRowsAreRead(t *testing.T) {
++	basic := sl5d2eCheck(t, "RETURN FOR x IN [1, 2, SL_SECS(1), 3] LET l = SL_NOTE(x) SORT x LIMIT 1 RETURN x", nil, 1)
++	if !strings.Contains(basic.failure, "comparison cannot be applied to") {
++		t.Fatalf("expected a comparison failure, got %q", basic.failure)
++	}
++
++	// Durations first, numbers later, in descending order.
++	sl5d2eCheck(t, "RETURN FOR x IN [SL_SECS(3), 7, SL_SECS(1), 3, 8, 9] LET l = SL_NOTE(x) SORT x DESC LIMIT 2 RETURN x", nil, 1)
++	// The Duration comes last and LIMIT is 0; the statement between SORT and LIMIT
++	// still needs the first row in order.
++	sl5d2eCheck(t, "RETURN FOR x IN [4, 5, 6, SL_SECS(2)] LET l = SL_NOTE(x) SORT x LET y = SL_NOTE(x) LIMIT 0 RETURN x", nil, 1)
++}
++
++// The same with several keys: the Duration sits in the second key.
++func TestSortLimit5d2eIncomparableKeyAmongSeveralKeys(t *testing.T) {
++	basic := sl5d2eCheck(t, "RETURN FOR x IN [{a:1,b:1},{a:1,b:SL_SECS(2)},{a:0,b:3}] LET l = SL_NOTE(x.a) SORT x.a, x.b LIMIT 1 RETURN x.a", nil, 1)
++	if !strings.Contains(basic.failure, "comparison cannot be applied to") {
++		t.Fatalf("expected a comparison failure, got %q", basic.failure)
++	}
++
++	// Here the two rows that cannot be ordered meet only after a later row has
++	// replaced the first one: the run still fails once the rows are read.
++	sl5d2eCheck(t, "RETURN FOR x IN [{a:3,b:0},{a:2,b:SL_SECS(1)},{a:2,b:5},{a:0,b:0}] LET l = SL_NOTE(x.a) SORT x.a, x.b LIMIT 1 RETURN x.a", nil, 1)
++}
++
++// Durations compare with each other, so a sort of Durations is bounded and
++// succeeds.
++func TestSortLimit5d2eDurationKeysSort(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR s IN [5, 2, 9, 1] SORT SL_SECS(s) DESC LIMIT 2 RETURN s", nil, 1, "[9,5]")
++}
++
++// Host values order through their own comparison. How many comparisons a sort
++// makes, and in which order, is not part of the result.
++func TestSortLimit5d2eHostComparableKeys(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR i IN [5,2,8,1,9,3,2] LET k = SL_RANK(i) SORT k LIMIT 3 RETURN i", nil, 1, "[1,2,2]")
++	sl5d2eExpect(t, "RETURN FOR i IN [5,2,8,1,9,3,2] LET k = SL_RANK(i) SORT k DESC LIMIT 1, 2 RETURN i", nil, 1, "[8,5]")
++}
++
++// A host value that refuses a comparison fails the run the same way.
++func TestSortLimit5d2eHostComparisonFailure(t *testing.T) {
++	basic := sl5d2eCheck(t, "RETURN FOR i IN [5,2,8] LET k = (i == 2 ? 2 : SL_RANK(i)) LET l = SL_NOTE(i) SORT k LIMIT 1 RETURN i", nil, 1)
++	if basic.failure == "" {
++		t.Fatalf("expected the run to fail")
++	}
++}
++
++// Inside a subquery that ON ERROR protects, the same failure is caught there, as
++// at Basic, and the subquery returns its fallback.
++func TestSortLimit5d2eComparisonFailureInsideOnError(t *testing.T) {
++	sl5d2eExpect(t, "LET r = (FOR x IN [1, 2, SL_SECS(1), 3] SORT x LIMIT 1 RETURN x) ON ERROR RETURN [\"E\"]\nRETURN r", nil, 1, `["E"]`)
++	// A statement between SORT and LIMIT, an offset from a name, a host value that
++	// refuses the comparison, and the subquery in the RETURN of an outer loop.
++	sl5d2eExpect(t, "RETURN (FOR x IN [1, 2, SL_SECS(1), 3] SORT x LET l = SL_NOTE(x) LIMIT 1 RETURN x) ON ERROR RETURN [\"E\"]", nil, 1, `["E"]`)
++	sl5d2eExpect(t, "LET n = 7\nLET r = (FOR x IN [3,1,SL_SECS(2),2] SORT x LIMIT 1, n RETURN x) ON ERROR RETURN [\"E\"]\nRETURN r", nil, 1, `["E"]`)
++	sl5d2eExpect(t, "LET r = (FOR i IN [5,2,8] LET k = (i == 2 ? 2 : SL_RANK(i)) SORT k LIMIT 1 RETURN i) ON ERROR RETURN [\"E\"]\nRETURN r", nil, 1, `["E"]`)
++	sl5d2eExpect(t, "RETURN FOR o IN [1] RETURN (FOR x IN [1, 2, SL_SECS(1), 3] SORT x LIMIT 1 RETURN x) ON ERROR RETURN [\"E\"]", nil, 1, `[["E"]]`)
++}
++
++// --- where SORT ... LIMIT can sit ---
++
++// Every run of an inner loop starts with an empty sorter.
++func TestSortLimit5d2eNestedLoopsStartEmpty(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR o IN [[3,1,2],[9,8],[],[5]] RETURN (FOR x IN o SORT x LET y = SL_NOTE(x) LIMIT 1 RETURN y)", nil, 1,
++		"[[1],[8],[],[5]]", "1", "2", "8", "9", "5")
++	// A FOR nested in the same pipeline.
++	sl5d2eExpect(t, "RETURN FOR x IN 1..3 FOR y IN [9,8,7] SORT y LIMIT 1 RETURN [x, y]", nil, 1, "[[1,7],[2,7],[3,7]]")
++}
++
++// Groups made by COLLECT sort and limit like rows.
++func TestSortLimit5d2eCollectedGroups(t *testing.T) {
++	sl5d2eExpect(t, "RETURN FOR x IN [1,2,2,3,3,3] COLLECT k = x WITH COUNT INTO c SORT c DESC LIMIT 2 RETURN [k, c]", nil, 1, "[[3,3],[2,2]]")
++	sl5d2eExpect(t, "RETURN FOR x IN [1,2,2,3,3,3] COLLECT k = x INTO g SORT LENGTH(g) LIMIT 1, 1 RETURN LENGTH(g)", nil, 1, "[2]")
++	// A single aggregate row.
++	sl5d2eExpect(t, "RETURN FOR x IN [1,2,2,3,3,3] COLLECT AGGREGATE s = SUM(x) SORT s LIMIT 1 RETURN s", nil, 1, "[14]")
++	// A name set before COLLECT reads as it does at Basic, and a later COLLECT ...
++	// INTO gathers it as at Basic.
++	sl5d2eExpect(t, "RETURN FOR x IN [1,2,2,3,3,3] LET y = x * 10 COLLECT k = x INTO g SORT k DESC LIMIT 2 RETURN [LENGTH(g), y]", nil, 1, "[[3,30],[2,30]]")
++	sl5d2eCheck(t, "RETURN FOR i IN 1..6 LET v = i * 10 COLLECT k = i % 3 SORT k LIMIT 2 COLLECT z = k INTO g RETURN g", nil, 1)
++
++	// The loop reads a named list: after COLLECT and the bounded sort the list
++	// reads as it does at Basic, in the loop and after it.
++	sl5d2eCheck(t, "LET arr = [3,1,2] LET r = (FOR x IN arr COLLECT k = x % 2 SORT k LIMIT 1 RETURN k) RETURN [r, LENGTH(arr)]", nil, 1)
++	sl5d2eCheck(t, "LET arr = 1..8 LET r = (FOR x IN arr COLLECT g = x % 3 SORT g LIMIT 2 RETURN g) LET q = (FOR y IN arr RETURN y) RETURN [r, q]", nil, 1)
++	sl5d2eCheck(t, "RETURN (FOR a IN [[3,1,2]] LET r = (FOR x IN a COLLECT k = x % 2 WITH COUNT INTO n SORT k LIMIT 1 RETURN [k, n]) RETURN [r, a])", nil, 1)
++	sl5d2eCheck(t, "LET arr = [3,1,2] RETURN (FOR x IN arr COLLECT k = x % 2 INTO g SORT k LIMIT 1 RETURN [LENGTH(arr), k, LENGTH(g)])", nil, 1)
++	sl5d2eCheck(t, "FUNC f(arr) => [(FOR x IN arr COLLECT k = x % 2 AGGREGATE s = SUM(x) SORT k LIMIT 1 RETURN [k, s]), arr]\nRETURN f([3,1,2])", nil, 1)
++}
++
++// Function bodies and subqueries.
++func TestSortLimit5d2eFunctionBodiesAndSubqueries(t *testing.T) {
++	sl5d2eExpect(t, "FUNC lowest(xs) => (FOR x IN xs SORT x LIMIT 1 RETURN x)\nRETURN [lowest([3,1,2]), lowest([9,7])]", nil, 1, "[[1],[7]]")
++	// Each call is bounded by its own argument.
++	sl5d2eExpect(t, "FUNC top(xs, n) => (FOR x IN xs SORT x LIMIT n RETURN x)\nRETURN [top([5,4,3,2,1], 1), top([5,4,3,2,1], 3)]", nil, 1, "[[1],[1,2,3]]")
++	// A subquery bound to a name.
++	sl5d2eExpect(t, "LET r = (FOR x IN [3,1,2] SORT x LIMIT 2 RETURN x) RETURN r", nil, 1, "[1,2]")
++	sl5d2eExpect(t, "RETURN {top: (FOR x IN [3,1,2] SORT x DESC LIMIT 1 RETURN x), all: LENGTH((FOR x IN [3,1,2] SORT x LIMIT 5 RETURN x))}", nil, 2, `{"all":3,"top":[3]}`)
++}
++
++// Loops over objects and WHILE loops.
++func TestSortLimit5d2eObjectAndWhileLoops(t *testing.T) {
++	sl5d2eCheck(t, "RETURN FOR k, v IN {b: 2, a: 1, c: 3} SORT v DESC LIMIT 2 RETURN [k, v]", nil, 1)
++	sl5d2eExpect(t, "VAR i = 0\nRETURN FOR WHILE i < 4 i = i + 1 LET v = i SORT v DESC LIMIT 2 RETURN v", nil, 1, "[4,3]")
++}
++
++// --- the rows a bound drops ---
++
++// sl5d2eHeld is a host value whose life the test can watch.
++type sl5d2eHeld struct {
++	id      int
++	payload [128]byte
++}
++
++func (h *sl5d2eHeld) String() string      { return fmt.Sprintf("held(%d)", h.id) }
++func (h *sl5d2eHeld) Hash() uint64        { return uint64(h.id) + 11 }
++func (h *sl5d2eHeld) Copy() runtime.Value { return h }
++
++// sl5d2eLiveCounts runs program with SL_HOLD, which makes a fresh host value,
++// SL_LIVE, which collects garbage and counts how many of those values are
++// still referenced, and the value makers. It returns the rows the query
++// returned, and every count SL_LIVE took, in the order it took them.
++func sl5d2eLiveCounts(t *testing.T, program *bytecode.Program) (string, []int) {
++	t.Helper()
++
++	var (
++		held []weak.Pointer[sl5d2eHeld]
++		seen []int
++	)
++
++	options := append(sl5d2eValueMakers(),
++		vm.WithFunction("SL_HOLD", func(_ context.Context, _ ...runtime.Value) (runtime.Value, error) {
++			value := &sl5d2eHeld{id: len(held)}
++			held = append(held, weak.Make(value))
++
++			return value, nil
++		}),
++		vm.WithFunction("SL_LIVE", func(_ context.Context, _ ...runtime.Value) (runtime.Value, error) {
++			goruntime.GC()
++			goruntime.GC()
++
++			live := 0
++			for _, ptr := range held {
++				if ptr.Value() != nil {
++					live++
++				}
++			}
++
++			seen = append(seen, live)
++
++			return runtime.NewInt(live), nil
++		}),
++	)
++
++	out, err := sl5d2eWithin(t, func() ([]byte, error) { return spec.Run(program, options...) })
++	if err != nil {
++		t.Fatalf("run: %v", err)
++	}
++
++	return sl5d2eCanonical(out), seen
++}
++
++// sl5d2eHeldCase is one query whose rows report how many host values were still
++// referenced when they were made.
++type sl5d2eHeldCase struct {
++	query string
++	bound int // offset + count + 1, and the row in hand while the loop collects
++	reads int // rows LIMIT lets through
++}
++
++// sl5d2eCheckHeld runs each case at every level. At Full no row may report more
++// than its bound. At the other levels the sort is not bounded, so every row
++// reports clearly more.
++func sl5d2eCheckHeld(t *testing.T, cases []sl5d2eHeldCase) {
++	t.Helper()
++
++	for _, c := range cases {
++		for _, level := range sl5d2eLevels {
++			program := sl5d2eCompile(t, c.query, compiler.WithOptimizationLevel(level))
++
++			bounds := 0
++			if level == compiler.Full {
++				bounds = 1
++			}
++
++			if got := sl5d2eBounds(t, program); got != bounds {
++				t.Errorf("level %v: %d DSETLIM instructions, want %d, query: %s", level, got, bounds, c.query)
++			}
++
++			rows, seen := sl5d2eLiveCounts(t, program)
++
++			var live []int
++			if err := json.Unmarshal([]byte(rows), &live); err != nil || len(live) != c.reads {
++				t.Fatalf("level %v: unexpected rows %v (%v), query: %s", level, live, err, c.query)
++			}
++
++			// LIMIT 0 returns no row, so the count is the one the host saw for the
++			// single row the statements before LIMIT still reach.
++			if c.reads == 0 {
++				if len(seen) != 1 {
++					t.Fatalf("level %v: %d counts taken, want 1, query: %s", level, len(seen), c.query)
++				}
++
++				live = seen
++			}
++
++			for _, n := range live {
++				if level == compiler.Full && n > c.bound {
++					t.Errorf("level %v: %d values still held, want at most %d, query: %s", level, n, c.bound, c.query)
++				}
++
++				if level != compiler.Full && n <= c.bound+3 {
++					t.Errorf("level %v: only %d values held, a full sort keeps more than %d, query: %s", level, n, c.bound+3, c.query)
++				}
++			}
++		}
++	}
++}
++
++// While it collects, a bounded sort holds at most offset + count + 1 rows: once
++// the loop has gone over every row, the rows it dropped are no longer
++// referenced, except the last row the loop read. Here the count is taken after
++// the loop has gone over every row, so only the rows the sort kept, and that
++// last row when the sort dropped it, may still be held. Only that ceiling is
++// checked: a bounded sort may hold fewer, for instance by letting go of rows
++// LIMIT has already read. A sort that is not bounded holds clearly more than
++// the ceiling.
++func TestSortLimit5d2eDroppedRowsAreNoLongerHeld(t *testing.T) {
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++		// In these three the sort drops the last row.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT 1, 2 RETURN live", 4 + 1, 2},
++		{"RETURN FOR i IN 1..200 LET v = SL_HOLD(i) SORT i % 7, i DESC LET live = SL_LIVE() LIMIT 1 RETURN live", 2 + 1, 1},
++		{"RETURN FOR i IN 1..150 LET v = SL_HOLD(i) SORT i % 5 DESC LET live = SL_LIVE() LIMIT 3, 4 RETURN live", 8 + 1, 4},
++		// FILTER rejects the last two rows the loop reads, so the last row the sort
++		// drops is not the last one read: it is not held either.
++		{"RETURN FOR i IN 1..300 FILTER i < 299 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT 1 RETURN live", 2, 1},
++		// LIMIT 0 lets no row through, but still keeps the row that makes it stop.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT 0 RETURN live", 1, 0},
++		// Keys that are an array or a host value.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT [i] DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT SL_RANK(i) DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++	})
++}
++
++// The ceiling does not depend on where the LIMIT value comes from or where the
++// loop sits: a name, a function parameter, the variable of an outer loop, and a
++// sort that follows an earlier LIMIT of the same loop.
++func TestSortLimit5d2eDroppedRowsWhereverTheBoundComesFrom(t *testing.T) {
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{"LET n = 2\nRETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT n RETURN live", 3, 2},
++		{"FUNC top(n) => (FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT n RETURN live)\nRETURN top(2)", 3, 2},
++		{"RETURN FOR a IN [2] FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT a RETURN live", 3, 2},
++		{"RETURN FOR i IN 1..300 LIMIT 250 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++	})
++}
++
++// A LIMIT value that is not an integer sets the ceiling the way LIMIT reads it:
++// "1", 1.9 and true read as 1; an object, a host value, a Duration, a range and
++// null read as 0; a list reads as the sum of its elements.
++func TestSortLimit5d2eNonIntegerLimitValuesSetTheCeiling(t *testing.T) {
++	loop := "\nRETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() "
++
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{"LET n = [1, 1]" + loop + "LIMIT n RETURN live", 3, 2},
++		{"LET o = [1, 0]" + loop + "LIMIT o, 2 RETURN live", 4, 2},
++		{`LET n = [1, "1", [0, 1]]` + loop + "LIMIT n RETURN live", 4, 3},
++		{`LET o = "1"` + loop + "LIMIT o, 2 RETURN live", 4, 2},
++		{"LET o = 1.9" + loop + "LIMIT o, 2 RETURN live", 4, 2},
++		{"LET o = true" + loop + "LIMIT o, 2 RETURN live", 4, 2},
++		{"LET o = {a: 1}" + loop + "LIMIT o, 2 RETURN live", 3, 2},
++		{"LET n = {a: 1}" + loop + "LIMIT n RETURN live", 1, 0},
++		{"LET o = SL_RANK(2)" + loop + "LIMIT o, 2 RETURN live", 3, 2},
++		{"LET n = SL_RANK(2)" + loop + "LIMIT n RETURN live", 1, 0},
++		{"LET o = SL_SECS(2)" + loop + "LIMIT o, 2 RETURN live", 3, 2},
++		{"LET o = 1..3" + loop + "LIMIT o, 2 RETURN live", 3, 2},
++		{"LET o = null" + loop + "LIMIT o, 2 RETURN live", 3, 2},
++	})
++}
++
++// The same ceiling holds while the loop is still collecting: here the count is
++// taken before the row is sorted, on the last rows the loop makes, when a full
++// sort already holds nearly all of them. Those are the rows that reach RETURN.
++// The value the row has just made is alive as well at that point, so each bound
++// below counts one more than offset + count + 1.
++func TestSortLimit5d2eRowsAreDroppedWhileCollecting(t *testing.T) {
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT i DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 296 ? SL_LIVE() : 0) SORT 0 - i LIMIT 1, 2 RETURN live", 4 + 1, 2},
++		{"RETURN FOR i IN 1..200 LET v = SL_HOLD(i) LET live = (i > 198 ? SL_LIVE() : 0) SORT i % 1, i DESC LIMIT 1 RETURN live", 2 + 1, 1},
++		// The same holds for a key of any kind: a string, a float, a Duration, an
++		// array, an object, a host value, and an array beside a second key.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT \"k\" + (1000 + i) DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT i * 1.5 DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT SL_SECS(i) DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT [i] DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT {a: i} DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT SL_RANK(i) DESC LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..200 LET v = SL_HOLD(i) LET live = (i > 198 ? SL_LIVE() : 0) SORT [i % 1], i DESC LIMIT 1 RETURN live", 2 + 1, 1},
++		// The row before the last sorts last, so the bound drops it as it comes. The
++		// sorter lets go of it; the loop may still reference it, so this one counts
++		// two more than offset + count + 1.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) LET live = (i == 300 ? SL_LIVE() : 0) SORT (i == 299 ? 1000 : 0 - i) LIMIT 1 RETURN live", 2 + 2, 1},
++		// A WHILE loop is bounded the same way while it collects.
++		{"VAR i = 0\nRETURN FOR WHILE i < 300 i = i + 1 LET v = SL_HOLD(i) LET live = (i > 297 ? SL_LIVE() : 0) SORT i DESC LIMIT 2 RETURN live", 3 + 1, 2},
++	})
++}
++
++// --- the compiled program ---
++
++func sl5d2eRoundTrip(t *testing.T, format artifact.FormatID) {
++	t.Helper()
++
++	query := "RETURN FOR x IN [5,3,9,1,7] SORT x LET y = SL_NOTE(x) LIMIT 1, 2 RETURN y"
++	program := sl5d2eCompile(t, query, compiler.WithOptimizationLevel(compiler.Full))
++
++	data, err := artifact.Marshal(program, artifact.WithFormat(format))
++	if err != nil {
++		t.Fatalf("save: %v", err)
++	}
++
++	loaded, err := artifact.Unmarshal(data)
++	if err != nil {
++		t.Fatalf("load: %v", err)
++	}
++
++	if got := sl5d2eBounds(t, loaded); got != 1 {
++		t.Fatalf("loaded program has %d DSETLIM instructions, want 1", got)
++	}
++
++	out := sl5d2eRun(t, loaded, nil)
++	if out.result != "[3,5]" || strings.Join(out.calls, ",") != "1,3,5,7" {
++		t.Fatalf("loaded program returned %s with calls %v", out.result, out.calls)
++	}
++
++	// The loaded program still lets go of the rows it drops: once every row has
++	// gone through the loop, at most offset + count + 1 values are held, and the
++	// last row, which this sort drops.
++	held := sl5d2eCompile(t, "RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT 1, 2 RETURN live", compiler.WithOptimizationLevel(compiler.Full))
++
++	data, err = artifact.Marshal(held, artifact.WithFormat(format))
++	if err != nil {
++		t.Fatalf("save: %v", err)
++	}
++
++	loaded, err = artifact.Unmarshal(data)
++	if err != nil {
++		t.Fatalf("load: %v", err)
++	}
++
++	rows, _ := sl5d2eLiveCounts(t, loaded)
++
++	var live []int
++	if err := json.Unmarshal([]byte(rows), &live); err != nil || len(live) != 2 {
++		t.Fatalf("loaded program returned %s (%v)", rows, err)
++	}
++
++	for _, n := range live {
++		if n > 5 {
++			t.Errorf("loaded program: %d values still held, want at most 5", n)
++		}
++	}
++}
++
++// A program saved as a JSON artifact keeps its bound.
++func TestSortLimit5d2eJSONArtifactKeepsTheBound(t *testing.T) {
++	sl5d2eRoundTrip(t, artifact.FormatJSON)
++}
++
++// A program saved as a msgpack artifact keeps its bound.
++func TestSortLimit5d2eMsgPackArtifactKeepsTheBound(t *testing.T) {
++	sl5d2eRoundTrip(t, artifact.FormatMsgPack)
++}
++
++// The bounded program validates, and its disassembly shows the bound.
++func TestSortLimit5d2eBoundedProgramValidates(t *testing.T) {
++	program := sl5d2eCompile(t, "LET n = 3\nRETURN FOR x IN [5,3,9,1] SORT x, x DESC LIMIT n RETURN x", compiler.WithOptimizationLevel(compiler.Full))
++
++	if err := bytecode.ValidateProgram(program); err != nil {
++		t.Fatalf("validate: %v", err)
++	}
++
++	if got := sl5d2eBounds(t, program); got != 1 {
++		t.Fatalf("%d DSETLIM instructions, want 1", got)
++	}
++}
++
++// A debug build keeps every sort full, even when Full was asked for.
++func TestSortLimit5d2eDebugBuildsKeepTheFullSort(t *testing.T) {
++	query := "RETURN FOR x IN [5,3,9,1] SORT x LIMIT 2 RETURN x"
++
++	// Whichever of the two options is given first.
++	for _, opts := range [][]compiler.Option{
++		{compiler.WithOptimizationLevel(compiler.Full), compiler.WithDebugInfo()},
++		{compiler.WithDebugInfo(), compiler.WithOptimizationLevel(compiler.Full)},
++	} {
++		debug := sl5d2eCompile(t, query, opts...)
++		if got := sl5d2eBounds(t, debug); got != 0 {
++			t.Fatalf("debug build has %d DSETLIM instructions, want 0", got)
++		}
++
++		if out := sl5d2eRun(t, debug, nil); out.result != "[1,3]" {
++			t.Fatalf("debug build returned %s", out.result)
++		}
++	}
++
++	sl5d2eExpect(t, query, nil, 1, "[1,3]")
++}
++
++// --- cancellation ---
++
++// sl5d2eCancelAt runs program, cancelling its context from SL_TICK's call
++// number `at`. It returns whether the run was cancelled and the calls made.
++func sl5d2eCancelAt(t *testing.T, program *bytecode.Program, at int) (bool, []string) {
++	t.Helper()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	var calls []string
++
++	env, err := vm.NewEnvironment([]vm.EnvironmentOption{
++		vm.WithFunction("SL_TICK", func(_ context.Context, args ...runtime.Value) (runtime.Value, error) {
++			calls = append(calls, args[0].String())
++			if len(calls) == at {
++				cancel()
++			}
++
++			return args[0], nil
++		}),
++	})
++	if err != nil {
++		t.Fatalf("environment: %v", err)
++	}
++
++	instance, err := vm.NewWith(program)
++	if err != nil {
++		t.Fatalf("vm: %v", err)
++	}
++	defer func() { _ = instance.Close() }()
++
++	out, err := instance.Run(ctx, env)
++	if out != nil {
++		_ = out.Close()
++	}
++
++	return errors.Is(err, context.Canceled), calls
++}
++
++func sl5d2eCancelCheck(t *testing.T, query string, at int, wantCalls int) {
++	t.Helper()
++
++	for _, level := range sl5d2eLevels {
++		program := sl5d2eCompile(t, query, compiler.WithOptimizationLevel(level))
++
++		want := 0
++		if level == compiler.Full {
++			want = 1
++		}
++
++		if got := sl5d2eBounds(t, program); got != want {
++			t.Errorf("level %v: %d DSETLIM instructions, want %d", level, got, want)
++		}
++
++		cancelled, calls := sl5d2eCancelAt(t, program, at)
++
++		if !cancelled {
++			t.Errorf("level %v: the run was not cancelled", level)
++		}
++
++		if len(calls) != wantCalls {
++			t.Errorf("level %v: %d host calls before the run stopped, want %d", level, len(calls), wantCalls)
++		}
++	}
++}
++
++// Cancelled while the rows are collected: every level stops at the same call.
++func TestSortLimit5d2eCancelledWhileRowsAreCollected(t *testing.T) {
++	sl5d2eCancelCheck(t, "RETURN FOR x IN 1..50 LET t = SL_TICK(x) SORT x DESC LET u = SL_TICK(x * 100) LIMIT 3 RETURN u", 7, 7)
++}
++
++// Cancelled between SORT and LIMIT: every level stops at the same call.
++func TestSortLimit5d2eCancelledBetweenSortAndLimit(t *testing.T) {
++	sl5d2eCancelCheck(t, "RETURN FOR x IN 1..50 LET t = SL_TICK(x) SORT x DESC LET u = SL_TICK(x * 100) LIMIT 3 RETURN u", 52, 52)
++}
++
++// Every function of the two in-place namespaces counts as a member write,
++// whichever member it changes, and whatever name its argument has.
++func TestSortLimit5d2eEveryInPlaceFunctionKeepsTheFullSort(t *testing.T) {
++	rows := "LET rows = [[1],[2],[3],[0,4],[5]]\nRETURN FOR x, i IN rows "
++
++	// Without the call the same loop is bounded.
++	sl5d2eCheck(t, rows+"LET t = (i == 4 ? 1 : 0) SORT x LIMIT 1 RETURN x", nil, 1)
++	sl5d2eCheck(t, rows+"LET t = (i == 4 ? ARRAYS::MUT::POP(rows[3]) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, rows+"LET t = (i == 4 ? ARRAYS::MUT::CLEAR(rows[3]) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, rows+"LET t = (i == 4 ? ARRAYS::MUT::SORT(rows[3]) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, "LET rows = [{a:1},{a:2},{a:3},{a:4,b:0},{a:5}]\nRETURN FOR x, i IN rows LET t = (i == 4 ? OBJECT::MUT::OMIT_KEYS(rows[3], \"a\") : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	// The argument may be another name for the row, or a function's parameter.
++	sl5d2eCheck(t, "LET rows = [[1],[2],[3],[4],[5]]\nLET r3 = rows[3]\nRETURN FOR x, i IN rows LET t = (i == 4 ? ARRAYS::MUT::SET(r3, 0, 0) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, "FUNC f(r, i) => (i == 4 ? ARRAYS::MUT::SET(r, 0, 0) : 0)\nLET rows = [[1],[2],[3],[4],[5]]\nRETURN FOR x, i IN rows LET t = f(rows[3], i) SORT x LIMIT 1 RETURN x", nil, 0)
++	// USE aliases for the object namespace and for a namespace around it.
++	sl5d2eCheck(t, "USE OBJECT::MUT AS OM\nLET rows = [{a:1},{a:2},{a:3},{a:4},{a:5}]\nRETURN FOR x, i IN rows LET t = (i == 4 ? OM::MERGE(rows[3], {a: 0}) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, "USE OBJECT AS O\nLET rows = [{a:1},{a:2},{a:3},{a:4},{a:5}]\nRETURN FOR x, i IN rows LET t = (i == 4 ? O::MUT::MERGE(rows[3], {a: 0}) : 0) SORT x LIMIT 1 RETURN x", nil, 0)
++}
++
++// A member written anywhere in the query keeps the sort full, also where the
++// loop never reaches the write: after the loop, in a function nothing calls,
++// and in another subquery.
++func TestSortLimit5d2eMemberWritesAnywhereInTheQuery(t *testing.T) {
++	// Without a write the same loop is bounded.
++	sl5d2eCheck(t, "LET r = (FOR x IN [[3],[1],[2]] SORT x LIMIT 1 RETURN x)\nLET o = {a: 1}\nRETURN [r, o]", nil, 1)
++	sl5d2eCheck(t, "LET r = (FOR x IN [[3],[1],[2]] SORT x LIMIT 1 RETURN x)\nLET o = {a: 1}\no.a = 2\nRETURN [r, o]", nil, 0)
++	sl5d2eCheck(t, "FUNC f(o) {\no.a = 2\nRETURN o\n}\nRETURN FOR x IN [[3],[1],[2]] SORT x LIMIT 1 RETURN x", nil, 0)
++	sl5d2eCheck(t, "LET s = (FOR y IN [[0]] LET t = ARRAYS::MUT::SET(y, 0, 1) RETURN y)\nRETURN [s, (FOR x IN [[3],[1],[2]] SORT x LIMIT 1 RETURN x)]", nil, 0)
++}
++
++// A VAR as the LIMIT value keeps the sort full wherever it is declared: in a
++// function body, and between SORT and LIMIT, where it hides a fixed name.
++func TestSortLimit5d2eVarLimitDeclaredElsewhere(t *testing.T) {
++	// A LET in the same place is bounded.
++	sl5d2eCheck(t, "FUNC f(xs) {\nLET n = 2\nRETURN (FOR x IN xs SORT x LIMIT n RETURN x)\n}\nRETURN f([3,1,2])", nil, 1)
++	sl5d2eCheck(t, "FUNC f(xs) {\nVAR n = 2\nRETURN (FOR x IN xs SORT x LIMIT n RETURN x)\n}\nRETURN f([3,1,2])", nil, 0)
++	sl5d2eCheck(t, "LET n = 1\nRETURN FOR x IN [5,4,3,2,1] SORT x VAR n = 3 LET y = SL_NOTE(x) LIMIT n RETURN y", nil, 0)
++	sl5d2eCheck(t, "FUNC top(xs, n) => (FOR x IN xs SORT x VAR n = 3 LET y = SL_NOTE(x) LIMIT n RETURN y)\nRETURN top([5,4,3,2,1], 1)", nil, 0)
++}
++
++// Names an enclosing loop or a pattern sets are set outside this loop: the
++// counter of an outer loop, a pattern of an outer loop or of a LET, and the
++// count of an outer COLLECT.
++func TestSortLimit5d2eOuterBindingsAreBounded(t *testing.T) {
++	sl5d2eCheck(t, "RETURN FOR v, k IN [10, 20, 30] RETURN (FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT k RETURN y)", nil, 1)
++	sl5d2eCheck(t, "RETURN FOR [p, q] IN [[1, 2]] RETURN (FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT p, q RETURN y)", nil, 1)
++	sl5d2eCheck(t, "LET [n] = [2]\nRETURN FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT n RETURN y", nil, 1)
++	sl5d2eCheck(t, "RETURN FOR a IN [1, 1, 2] COLLECT WITH COUNT INTO c RETURN (FOR x IN [5,4,3,2,1] SORT x LET y = SL_NOTE(x) LIMIT c RETURN y)", nil, 1)
++}
++
++// A clause inside a statement between SORT and LIMIT belongs to that
++// statement's own loop, so the outer sort is still bounded.
++func TestSortLimit5d2eInnerClausesBetweenSortAndLimit(t *testing.T) {
++	sl5d2eCheck(t, "RETURN FOR x IN [5,4,3,2,1] SORT x LET z = (FOR y IN [x, 0] FILTER y > 0 SORT y LIMIT 1 RETURN SL_NOTE(y)) LIMIT 2 RETURN [x, z]", nil, 2)
++	sl5d2eCheck(t, "RETURN FOR x IN [5,4,3,2,1] SORT x FOR y IN [x] FILTER y > 0 RETURN SL_NOTE(y) LIMIT 2 RETURN x", nil, 1)
++}
++
++// More LIMIT values read the way LIMIT reads them: a string that is not a
++// number and a negative number read as 0, a DateTime as its Unix time.
++func TestSortLimit5d2eMoreLimitValuesSetTheCeiling(t *testing.T) {
++	loop := "\nRETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i DESC LET live = SL_LIVE() "
++
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{`LET n = "two"` + loop + "LIMIT n RETURN live", 1, 0},
++		{"LET n = -1" + loop + "LIMIT n RETURN live", 1, 0},
++		{"LET n = SL_TIME(3)" + loop + "LIMIT n RETURN live", 4, 3},
++	})
++}
++
++// Rows that do not come in order: the bound keeps exactly the rows Basic
++// returns, and the statements before LIMIT run for the same rows.
++func TestSortLimit5d2eUnorderedInputKeepsTheRightRows(t *testing.T) {
++	for _, query := range []string{
++		"RETURN FOR x IN [6,20,16,28,27,13] SORT x LIMIT 4 RETURN x",
++		"RETURN FOR x IN [6,20,16,28,27,13] SORT x DESC LIMIT 4 RETURN x",
++		"RETURN FOR x IN [1,2,3,5,4] SORT x LET y = SL_NOTE(x) LIMIT 3 RETURN y",
++		"RETURN FOR x IN [9,3,7,1,8,2,6,4,5,0] SORT x LIMIT 2, 3 RETURN x",
++		"RETURN FOR x IN [9,3,7,1,8,2,6,4,5,0] SORT x DESC LET y = SL_NOTE(x) LIMIT 1, 4 RETURN y",
++		"RETURN FOR x IN [14,3,11,7,0,12,5,9,1,13,2,8,6,10,4] SORT x % 4, x DESC LIMIT 5 RETURN x",
++		"RETURN FOR x IN [31,7,22,15,3,28,11,19,26,2,17,9] SORT x LET y = SL_NOTE(x) LIMIT 6 RETURN y",
++		"RETURN FOR x IN [31,7,22,15,3,28,11,19,26,2,17,9] SORT x DESC LIMIT 3, 2 RETURN x",
++	} {
++		sl5d2eCheck(t, query, nil, 1)
++	}
++}
++
++// Once every row has gone through the loop only the kept rows are held, and the
++// last row when the sort dropped it, in every form of FOR ... IN loop: one that
++// ignores its value, and one inside a function or inside another loop. A FOR
++// with braces is bounded like any other.
++func TestSortLimit5d2eDroppedRowsReleasedInEveryLoopForm(t *testing.T) {
++	sl5d2eCheckHeld(t, []sl5d2eHeldCase{
++		{"RETURN FOR _, k IN 1..300 LET v = SL_HOLD(k) SORT k LET live = SL_LIVE() LIMIT 2 RETURN live", 3 + 1, 2},
++		{"FUNC top(n) => (FOR i IN 1..300 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT 1, n RETURN live)\nRETURN top(2)", 4 + 1, 2},
++		// The same inside a function when FILTER rejects the last rows read.
++		{"FUNC top(n) => (FOR i IN 1..300 FILTER i < 299 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT n RETURN live)\nRETURN top(1)", 2, 1},
++		{"RETURN FOR a IN [2] FOR i IN 1..300 LET v = SL_HOLD(i) SORT i LET live = SL_LIVE() LIMIT 1, a RETURN live", 4 + 1, 2},
++		// After COLLECT and after an earlier SORT of the same loop, what fed the
++		// bounded sort holds every row; once the loop is done it must not keep them.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) COLLECT k = i INTO g SORT k DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) SORT i SORT i DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++		// The same after COLLECT ... AGGREGATE, where no kept group holds the last
++		// row's value, and after two COLLECTs.
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) COLLECT k = i AGGREGATE n = COUNT(v) SORT k DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3 + 1, 2},
++		{"RETURN FOR i IN 1..300 LET v = SL_HOLD(i) COLLECT k = i INTO g COLLECT k2 = k INTO g2 SORT k2 DESC LET live = SL_LIVE() LIMIT 2 RETURN live", 3, 2},
++	})
++
++	sl5d2eCheck(t, "RETURN FOR x IN [5,4,3,2,1] { SORT x LET y = SL_NOTE(x) LIMIT 2 RETURN y }", nil, 1)
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..89734788
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,219 @@
++#!/usr/bin/env bash
++# Run the Ferret test suite and optionally write a JUnit report.
++#
++#   ./test.sh [--output_path PATH] {base|new}
++#
++#   base : the suite the repository's own test target runs, the Go package
++#          tests of the module root, ./pkg/..., ./uapi/..., ./scripts/...,
++#          ./compat/..., ./test/integration/... and ./test/security/...
++#   new  : the SORT and LIMIT tests of the module root package. They sit
++#          behind the sortlimit5d2e build tag, the only go:build line in
++#          sortlimit_5d2e_test.go, so the base mode, which builds without
++#          the tag, neither compiles nor runs that file.
++#
++# Arguments may appear in any order. The report comes from go-junit-report,
++# which the Dockerfile's base image provides.
++set -u
++
++output_path=""
++mode=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path) output_path="${2:-}"; shift 2 ;;
++    --output_path=*) output_path="${1#*=}"; shift ;;
++    base) mode="base"; shift ;;
++    new)  mode="new"; shift ;;
++    *) shift ;;
++  esac
++done
++
++if [ -z "$mode" ]; then
++  echo "usage: $0 [--output_path PATH] {base|new}" >&2
++  exit 2
++fi
++
++cd "$(dirname "$0")" || exit 2
++
++tag="sortlimit5d2e"
++prefix="TestSortLimit5d2e"
++new_file="sortlimit_5d2e_test.go"
++pkg="github.com/MontFerret/ferret/v2"
++
++log="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/.sortlimit5d2e.$$")"
++names="${log}.names"
++: >"$names"
++
++xml_escape() {
++  # only tab, newline, carriage return and printable ASCII are kept, whatever
++  # the locale, so neither a character cut in half nor a stray control byte
++  # can end up in the report
++  LC_ALL=C tr -cd '\11\12\15\40-\176' | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
++}
++
++# report_is_whole FILE succeeds when FILE is one complete report. Character
++# data is set aside first, because test output inside it may hold any text;
++# every element a report is built from must then be closed as often as it is
++# opened, and the document must end with its closing tag.
++report_is_whole() {
++  [ -s "$1" ] || return 1
++  awk '
++    { doc = doc $0 "\n" }
++    END {
++      while ((i = index(doc, "<![CDATA[")) > 0) {
++        rest = substr(doc, i + 9)
++        j = index(rest, "]]>")
++        if (j == 0) exit 1
++        doc = substr(doc, 1, i - 1) substr(rest, j + 3)
++      }
++      if (gsub(/<testsuites[ >]/, "&", doc) != 1) exit 1
++      if (gsub(/<\/testsuites>/, "&", doc) != 1) exit 1
++      if (gsub(/<testsuite[ >]/, "&", doc) != gsub(/<\/testsuite>/, "&", doc)) exit 1
++      if (gsub(/<testcase[ >]/, "&", doc) != gsub(/<\/testcase>/, "&", doc)) exit 1
++      if (gsub(/<failure[ >]/, "&", doc) != gsub(/<\/failure>/, "&", doc)) exit 1
++      if (gsub(/<error[ >]/, "&", doc) != gsub(/<\/error>/, "&", doc)) exit 1
++      if (gsub(/<skipped[ >]/, "&", doc) != gsub(/<\/skipped>/, "&", doc)) exit 1
++      sub(/[ \t\r\n]+$/, "", doc)
++      if (length(doc) < 13 || substr(doc, length(doc) - 12) != "</testsuites>") exit 1
++    }
++  ' "$1"
++}
++
++# not_run_suite NAMES REASON prints one failing case for every test named in
++# NAMES, each carrying REASON and the tail of the real go test output.
++not_run_suite() {
++  count=$(wc -l <"$1" | tr -d ' ')
++  why=$(tail -c 8000 "$log" | xml_escape)
++  echo "	<testsuite name=\"$pkg\" tests=\"$count\" failures=\"$count\">"
++  while read -r name; do
++    echo "		<testcase name=\"$name\" classname=\"$pkg\">"
++    printf '			<failure message="%s %s">%s</failure>\n' "$name" "$2" "$why"
++    echo '		</testcase>'
++  done <"$1"
++  echo '	</testsuite>'
++}
++
++if [ "$mode" = "new" ]; then
++  # The tests this arm declares, read from the source so the list exists even
++  # when the package does not build.
++  grep -hoE "^func ${prefix}[A-Za-z0-9_]*[(]t [*]testing[.]T[)]" "$new_file" |
++    sed -e 's/^func //' -e 's/[(].*//' >"$names"
++  # These tests finish in seconds; the timeout only keeps a broken arm from
++  # running forever.
++  go test -count=1 -timeout 1200s -tags "$tag" -run "^${prefix}" -v . >"$log" 2>&1
++  status=$?
++else
++  # Two of the repository's own tests cannot give a steady result in this
++  # image, whatever the tree holds, so the base mode leaves them out by name:
++  #   TestStreamGroupIteratorUsesOneFixedDeadline asserts wall-clock bounds of
++  #     40 and 70 milliseconds, which a loaded machine misses now and then;
++  #   TestPublishCoreAPIRejectsStaleNonFastForwardPush runs "go run" inside the
++  #     nested tools/apipublish module, whose dependencies are not vendored,
++  #     so it needs the network.
++  # Neither exercises SORT or LIMIT, and no change to them moves either test.
++  skip='^(TestStreamGroupIteratorUsesOneFixedDeadline|TestPublishCoreAPIRejectsStaleNonFastForwardPush)$'
++  go test -count=1 -timeout 1800s -skip "$skip" -v . ./pkg/... ./uapi/... ./scripts/... ./compat/... ./test/integration/... ./test/security/... >"$log" 2>&1
++  status=$?
++fi
++
++cat "$log"
++
++# A package that never compiled prints no result lines at all, which would
++# otherwise read as a clean run.
++if ! grep -qE '^(--- (PASS|FAIL|SKIP)|ok |FAIL|\?)' "$log"; then
++  echo "test.sh: the $mode arm produced no test results" >&2
++  [ "$status" -eq 0 ] && status=1
++fi
++
++if [ "$mode" = "new" ]; then
++  # Every test the file declares has to have started; fewer means the binary
++  # stopped early, and the missing tests are reported below as not run.
++  declared=$(wc -l <"$names" | tr -d ' ')
++  started=$(grep -oE "=== RUN   ${prefix}[A-Za-z0-9_]*(/[^ ]*)?" "$log" | grep -vc /)
++  if [ "$declared" -eq 0 ] || [ "$started" -ne "$declared" ]; then
++    echo "test.sh: $declared tests declared but $started started" >&2
++    status=1
++  fi
++fi
++
++if [ -n "$output_path" ]; then
++  out_dir=$(dirname "$output_path")
++  [ "$out_dir" = "." ] || mkdir -p "$out_dir"
++  rm -f "$output_path"
++  no_result="did not run"
++  if ! command -v go-junit-report >/dev/null 2>&1; then
++    echo "test.sh: go-junit-report is not on PATH, so the tests have no report" >&2
++    no_result="has no result: go-junit-report is not on PATH"
++    status=1
++    : >"$output_path"
++  elif ! go-junit-report <"$log" >"$output_path" 2>"${log}.reporter"; then
++    # a reporter that fails has not reported, whatever it managed to write
++    echo "test.sh: go-junit-report failed, so the tests have no report" >&2
++    cat "${log}.reporter" >&2
++    no_result="has no result: go-junit-report failed"
++    status=1
++    : >"$output_path"
++  elif ! report_is_whole "$output_path"; then
++    echo "test.sh: go-junit-report wrote an incomplete report" >&2
++    no_result="has no result: go-junit-report wrote an incomplete report"
++    status=1
++    : >"$output_path"
++  fi
++
++  if [ "$mode" = "new" ]; then
++    # When the new tests do not build, the reporter writes one
++    # "[build failed]" case in their place. The declared names below replace
++    # it, so this arm names the same tests whether or not the package builds.
++    if grep -q 'name="\[build failed\]"' "$output_path" 2>/dev/null; then
++      : >"$output_path"
++    fi
++    # A report holding no case, including the one-line
++    # <testsuites></testsuites> the reporter writes when go test printed
++    # nothing it could parse, is started again from an empty document.
++    if ! grep -q '<testcase' "$output_path" 2>/dev/null; then
++      printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n</testsuites>\n' >"$output_path"
++    fi
++
++    # A declared test the report does not hold has no result, because the
++    # package did not build, the run stopped early or the reporter failed.
++    # Each one is added as a failure carrying the tail of the real output.
++    extra="${log}.extra"
++    : >"$extra"
++    grep -oE ' name="[^"]*"' "$output_path" | sed -e 's/^ name="//' -e 's/"$//' |
++      grep -v / | LC_ALL=C sort -u >"${log}.reported"
++    LC_ALL=C sort -u "$names" | LC_ALL=C comm -23 - "${log}.reported" >"${log}.missing"
++    missing=$(wc -l <"${log}.missing" | tr -d ' ')
++    if [ "$missing" -gt 0 ]; then
++      not_run_suite "${log}.missing" "$no_result" >"$extra"
++      echo "test.sh: $missing of $declared declared tests have no result; they are reported as not run" >&2
++      status=1
++    fi
++    if [ -s "$extra" ]; then
++      close=$(grep -n '</testsuites>' "$output_path" | tail -1 | cut -d: -f1)
++      {
++        head -n $((close - 1)) "$output_path"
++        cat "$extra"
++        tail -n +"$close" "$output_path"
++      } >"${output_path}.merged" && mv "${output_path}.merged" "$output_path"
++    fi
++    rm -f "$extra" "${log}.reported" "${log}.missing"
++  fi
++
++  # The finished report is checked as a whole. One that is not whole is
++  # replaced by a failure for every declared test, and the run fails.
++  if ! report_is_whole "$output_path"; then
++    echo "test.sh: the report came out incomplete, so every declared test is reported as not run" >&2
++    status=1
++    {
++      printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n'
++      if [ -s "$names" ]; then
++        LC_ALL=C sort -u "$names" >"${log}.all"
++        not_run_suite "${log}.all" "has no result in a complete report"
++      fi
++      printf '</testsuites>\n'
++    } >"$output_path"
++  fi
++  rm -f "${log}.reporter" "${log}.all"
++fi
++
++rm -f "$log" "$names"
++exit $status

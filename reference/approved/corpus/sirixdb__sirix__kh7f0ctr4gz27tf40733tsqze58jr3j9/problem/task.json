@@ -1,0 +1,7 @@
+{
+  "title": "Add conditional write checks to write transactions and REST",
+  "language": "java",
+  "category": "feature_request",
+  "githubRepoUrl": "https://github.com/sirixdb/sirix",
+  "githubCommitHash": "f4b392e72955c4b08487bb381af1ca5160c32172"
+}

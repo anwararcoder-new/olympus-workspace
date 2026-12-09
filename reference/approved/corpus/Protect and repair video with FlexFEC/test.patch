@@ -1,0 +1,2392 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..4eeecd4c
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,223 @@
++#!/usr/bin/env bash
++#
++# Test runner.
++#
++#   ./test.sh --output_path <file> base   run the suite as it stands before the change
++#   ./test.sh --output_path <file> new    run the cases the change adds
++#
++# Writes a per-case JUnit XML report to --output_path. Nothing is installed here: the image
++# already carries the toolchain, every dependency and a warm target directory.
++
++set -uo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        -o | --output_path | --output-path)
++            OUTPUT_PATH="${2:-}"
++            shift 2
++            ;;
++        --output_path=* | --output-path=*)
++            OUTPUT_PATH="${1#*=}"
++            shift
++            ;;
++        base | new)
++            MODE="$1"
++            shift
++            ;;
++        *)
++            shift
++            ;;
++    esac
++done
++
++if [ -z "$MODE" ]; then
++    echo "usage: $0 [--output_path <file>] {base|new}" >&2
++    exit 2
++fi
++
++if [ -z "$OUTPUT_PATH" ]; then
++    OUTPUT_PATH="junit-${MODE}.xml"
++fi
++case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$(pwd)/$OUTPUT_PATH" ;;
++esac
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++cd "$(dirname "$0")" || exit 1
++
++# Every dependency is baked into the image, so nothing here needs the network. Saying so
++# keeps cargo from stalling on lookups that cannot succeed in an offline run.
++export CARGO_NET_OFFLINE=true
++export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
++export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rustup}"
++export PATH="$CARGO_HOME/bin:$PATH"
++
++NEW_TEST="flexfec-7c41d9"
++
++# The cargo targets to run, and the sources whose cases those targets must report.
++TARGETS=()
++SOURCES=()
++if [ "$MODE" = "new" ]; then
++    TARGETS=(--test "$NEW_TEST")
++    SOURCES=("tests/$NEW_TEST.rs")
++else
++    # The suite as it stands before the change: the unit tests of the library and the
++    # integration tests the repository already has. The list is fixed, so a test file a
++    # solution adds is never built here.
++    BASE_TESTS=(
++        abs-capture-time amr-wb api-errors app-specific-feedback audio-inactive-probe
++        bidirectional change-ssrc-reset-receive color-space comfort-noise common
++        config-validation contiguous crypto-compliance data-channel-direct data-channel dlrr
++        drv_input dtls-close dtls-error-readiness dtls-fingerprint dtls-retransmit dtls-security
++        early-rtx-padding flappy-ice-state g722 handshake-direct ice-candidates
++        ice-lite-connectivity ice-remote-binding-keepalive ice-restart idle-rtc
++        keyframe-requests keyframes loss malformed-packet-injection mediatime-backwards
++        mtu-compliance nack network-conditions no-local-media-added no-pre-ice-feedback
++        partial-init pii pli-feedback poll-scaling red remb remove-media-while-pacer-queued
++        repeated rtcp-request-timeout rtp-direct-csrc rtp-direct-mid-rid rtp-direct-mid
++        rtp-direct-reset-ssrc rtp-direct-ssrc rtp-direct-with-roc rtp-sequence rtp_to_frame
++        rtx-cache-0 sdp-m-recycle sdp-negotiation sdp-rtx-apt sdp-unique-mids
++        simulcast-rid-mapping srtp-replay-attack ssrc-zero-probe ssrc_zero_feedback
++        stale-network-time-after-pause stats stream-lifecycle tele twcc
++        unidirectional-r-create-media unidirectional user-rtp-header-extension vla writer-borrow
++        bwe
++    )
++    TARGETS=(--lib)
++    for stem in "${BASE_TESTS[@]}"; do
++        if [ -f "tests/$stem.rs" ] || [ -f "tests/$stem/main.rs" ]; then
++            TARGETS+=(--test "$stem")
++        fi
++    done
++fi
++
++WORK="$(mktemp -d)"
++LOG="$WORK/cargo.log"
++
++cargo test -p str0m "${TARGETS[@]}" --no-fail-fast >"$LOG" 2>&1
++STATUS=$?
++cat "$LOG"
++
++# Turn the run into a per-case report. Each target's cases follow a line such as
++# `Running tests/nack.rs (...)`, and each case reads `test some::name ... ok`.
++python3 - "$LOG" "$OUTPUT_PATH" "$MODE" "$STATUS" "${SOURCES[@]}" <<'PY'
++import os, re, sys, xml.etree.ElementTree as ET
++
++log_path, out_path, mode, status = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
++sources = sys.argv[5:]
++text = open(log_path, encoding="utf-8", errors="replace").read()
++
++suites = ET.Element("testsuites", name="str0m")
++element = ET.SubElement(suites, "testsuite", name="str0m::" + mode)
++total = failures = skipped = unreported = 0
++
++
++def target_name(path):
++    if path == "src/lib.rs":
++        return "lib"
++    if path.endswith("/main.rs"):
++        return os.path.basename(os.path.dirname(path))
++    return os.path.splitext(os.path.basename(path))[0]
++
++
++def add(name, classname, kind=None, message="", detail=""):
++    global total, failures, skipped
++    case = ET.SubElement(element, "testcase", name=name, classname=classname)
++    total += 1
++    if kind == "failure":
++        failures += 1
++        ET.SubElement(case, "failure", message=message).text = detail
++    elif kind == "skipped":
++        skipped += 1
++        ET.SubElement(case, "skipped")
++
++
++reported = {}
++saw_failure = False
++parts = re.split(r"^\s+Running (?:unittests )?(\S+)[^\n]*$", text, flags=re.M)
++for i in range(1, len(parts) - 1, 2):
++    target = target_name(parts[i])
++    body = parts[i + 1]
++    names = reported.setdefault(target, set())
++    for name, outcome in re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", body, re.M):
++        names.add(name.rsplit("::", 1)[-1])
++        if outcome == "FAILED":
++            saw_failure = True
++            found = re.search(
++                r"^---- %s stdout ----\n(.*?)(?=^---- |^failures:|\Z)" % re.escape(name),
++                body,
++                re.S | re.M,
++            )
++            detail = found.group(1).strip() if found else "case failed"
++            add(target + "::" + name, target, "failure", "case failed", detail)
++        elif outcome == "ignored":
++            add(target + "::" + name, target, "skipped")
++        else:
++            add(target + "::" + name, target)
++
++# A case the selection names but the log never mentions did not get to run, because its
++# target failed to build. Each is reported under the name a run that builds would give it.
++for source in sources:
++    target = target_name(source)
++    try:
++        body = open(source, encoding="utf-8").read()
++    except OSError:
++        body = ""
++    for name in re.findall(r"#\[test\]\s*\n\s*fn ([A-Za-z0-9_]+)\s*\(", body):
++        if name not in reported.get(target, set()):
++            add(target + "::" + name, target, "failure", "the case did not run", text[-4000:])
++            unreported += 1
++            saw_failure = True
++
++# A run that failed with no failing case to account for it never got off the ground.
++if status != 0 and not saw_failure:
++    add(mode + "::did_not_run", mode, "failure", "the run did not complete", text[-4000:])
++    unreported += 1
++
++for key, value in (
++    ("tests", total),
++    ("failures", failures),
++    ("skipped", skipped),
++    ("errors", 0),
++):
++    element.set(key, str(value))
++    suites.set(key, str(value))
++
++ET.ElementTree(suites).write(out_path, encoding="UTF-8", xml_declaration=True)
++print("wrote %s (%d cases, %d failed)" % (out_path, total, failures))
++sys.exit(3 if unreported else 0)
++PY
++CONVERT_STATUS=$?
++
++# If the report could not be written at all, write one that fails, so a broken run can never
++# read as a clean one.
++if [ ! -s "$OUTPUT_PATH" ] || ! grep -q '<testcase' "$OUTPUT_PATH"; then
++    {
++        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++        printf '<testsuites tests="1" failures="1" errors="0" skipped="0">\n'
++        printf '  <testsuite name="str0m::%s" tests="1" failures="1" errors="0" skipped="0">\n' "$MODE"
++        printf '    <testcase classname="%s" name="%s::no_report">\n' "$MODE" "$MODE"
++        printf '      <failure message="no test report was produced"><![CDATA[\n'
++        tail -c 8000 "$LOG" | sed 's/]]>/]]]]><![CDATA[>/g'
++        printf '\n]]></failure>\n'
++        printf '    </testcase>\n'
++        printf '  </testsuite>\n'
++        printf '</testsuites>\n'
++    } >"$OUTPUT_PATH"
++    if [ "$CONVERT_STATUS" -eq 0 ]; then
++        CONVERT_STATUS=4
++    fi
++fi
++
++rm -rf "$WORK"
++
++# Cargo's own failure wins, so a genuine failure is never masked. Otherwise a broken or
++# incomplete report is itself a failure.
++if [ "$STATUS" -eq 0 ] && [ "$CONVERT_STATUS" -ne 0 ]; then
++    STATUS="$CONVERT_STATUS"
++fi
++
++exit "$STATUS"
+diff --git a/tests/flexfec-7c41d9.rs b/tests/flexfec-7c41d9.rs
+new file mode 100644
+index 00000000..fe3cc7d6
+--- /dev/null
++++ b/tests/flexfec-7c41d9.rs
+@@ -0,0 +1,2157 @@
++//! FlexFEC (RFC 8627): repair streams sent, received and rebuilt from.
++use std::collections::{HashMap, HashSet, VecDeque};
++use std::net::Ipv4Addr;
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++use str0m::change::SdpApi;
++use str0m::format::{Codec, FormatParams};
++use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Simulcast, SimulcastLayer};
++use str0m::net::Receive;
++use str0m::rtp::rtcp::{ReceptionReport, Rtcp, SdesType};
++use str0m::rtp::{RawPacket, RtpHeader, RtpPacket, RtpWrite, SeqNo, Ssrc};
++use str0m::{Event, Input, Output, Rtc, RtcConfig, RtcError};
++
++mod common;
++use common::{Peer, TestRtc, connect_l_r_with_rtc, init_crypto_default, init_log, progress};
++
++const VP8: u8 = 96;
++const VP8_RTX: u8 = 97;
++const FRAME: Duration = Duration::from_millis(33);
++/// Between frames where packets are lost: long enough for the repair packets of a frame
++/// to arrive before the next frame, however a sender times them, so what the receiver
++/// plays out never depends on when they are sent.
++const GAP: Duration = Duration::from_millis(1000);
++/// Until everything has settled: longer than the slowest RTCP report interval str0m uses
++/// (5 s, for a stream without RTX), so the last reports come after the last packet.
++const SETTLE: Duration = Duration::from_millis(6000);
++
++// ---- configuration -----------------------------------------------------------------
++
++fn vp8(c: RtcConfig, rtx: bool, flexfec: bool) -> RtcConfig {
++    let mut c = c.clear_codecs().enable_raw_packets(true);
++    c.codec_config().enable_opus(true, false);
++    c.codec_config().add_config(
++        VP8.into(),
++        rtx.then(|| VP8_RTX.into()),
++        Codec::Vp8,
++        Frequency::NINETY_KHZ,
++        None,
++        FormatParams::default(),
++    );
++    c.codec_config().enable_flexfec(flexfec);
++    c
++}
++
++// ---- network -----------------------------------------------------------------------
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Fate {
++    Pass,
++    Drop,
++    /// Hold back until a later datagram is let through with `Release`.
++    Hold,
++    /// Pass, then deliver everything held back.
++    Release,
++}
++
++type Packet = (
++    str0m::net::Protocol,
++    std::net::SocketAddr,
++    std::net::SocketAddr,
++    Vec<u8>,
++);
++
++fn deliver(to: &mut TestRtc, now: Instant, p: Packet) -> Result<(), RtcError> {
++    let (proto, source, destination, contents) = p;
++    let recv = Receive {
++        proto,
++        source,
++        destination,
++        contents: contents.as_slice().try_into()?,
++    };
++    to.rtc.handle_input(Input::Receive(now, recv))
++}
++
++/// Datagrams on their way, and those the network holds back: (sent by L, datagram).
++#[derive(Default)]
++struct Wires {
++    queue: VecDeque<(bool, Packet)>,
++    held: Vec<(bool, Packet)>,
++}
++
++/// Polls a side until it has nothing more to do, sending what it transmits into the network.
++fn drain(
++    rtc: &mut TestRtc,
++    is_l: bool,
++    now: Instant,
++    net: &mut dyn FnMut(bool, &[u8]) -> Fate,
++    wires: &mut Wires,
++) -> Result<(), RtcError> {
++    loop {
++        match rtc.rtc.poll_output()? {
++            Output::Timeout(_) => return Ok(()),
++            Output::Transmit(t) => {
++                let p = (t.proto, t.source, t.destination, t.contents.to_vec());
++                match net(is_l, &p.3) {
++                    Fate::Pass => wires.queue.push_back((is_l, p)),
++                    Fate::Drop => {}
++                    Fate::Hold => wires.held.push((is_l, p)),
++                    Fate::Release => {
++                        wires.queue.push_back((is_l, p));
++                        wires.queue.extend(wires.held.drain(..));
++                    }
++                }
++            }
++            Output::Event(e) => rtc.events.push((now, e)),
++        }
++    }
++}
++
++/// Delivers every datagram on its way, one at a time, each followed by a full drain of the
++/// side that received it.
++fn deliver_all(
++    l: &mut TestRtc,
++    r: &mut TestRtc,
++    now: Instant,
++    net: &mut dyn FnMut(bool, &[u8]) -> Fate,
++    wires: &mut Wires,
++) -> Result<(), RtcError> {
++    while let Some((from_l, p)) = wires.queue.pop_front() {
++        let to = if from_l { &mut *r } else { &mut *l };
++        deliver(to, now, p)?;
++        drain(to, !from_l, now, net, wires)?;
++    }
++    Ok(())
++}
++
++/// Moves time forward in 1 ms steps and hands every datagram one side sends to the other
++/// right away, unless the network says otherwise. Every input to a side is followed by a
++/// complete drain of its output. Whatever the network still holds at the end is delivered.
++fn pump(
++    l: &mut TestRtc,
++    r: &mut TestRtc,
++    duration: Duration,
++    net: &mut dyn FnMut(bool, &[u8]) -> Fate,
++) -> Result<(), RtcError> {
++    let mut now = l.last.max(r.last);
++    let end = now + duration;
++    let mut wires = Wires::default();
++
++    // What a write left to send.
++    drain(l, true, now, net, &mut wires)?;
++    drain(r, false, now, net, &mut wires)?;
++    deliver_all(l, r, now, net, &mut wires)?;
++
++    while now < end {
++        for is_l in [true, false] {
++            let rtc = if is_l { &mut *l } else { &mut *r };
++            rtc.rtc.handle_input(Input::Timeout(now))?;
++            drain(rtc, is_l, now, net, &mut wires)?;
++        }
++        deliver_all(l, r, now, net, &mut wires)?;
++        now += Duration::from_millis(1);
++    }
++
++    while !wires.held.is_empty() {
++        let held = std::mem::take(&mut wires.held);
++        wires.queue.extend(held);
++        deliver_all(l, r, now, &mut pass, &mut wires)?;
++    }
++    l.last = now;
++    r.last = now;
++    Ok(())
++}
++
++/// Lets a write be polled before the next one.
++fn settle(l: &mut TestRtc, r: &mut TestRtc, net: &mut dyn FnMut(bool, &[u8]) -> Fate) {
++    pump(l, r, Duration::ZERO, net).expect("polling after a write");
++}
++
++fn pass(_: bool, _: &[u8]) -> Fate {
++    Fate::Pass
++}
++
++/// The clear RTP header of an SRTP datagram.
++#[derive(Debug, Clone, Copy)]
++struct Wire {
++    pt: u8,
++    ssrc: u32,
++    seq: u16,
++    ts: u32,
++    marker: bool,
++}
++
++fn wire(b: &[u8]) -> Option<Wire> {
++    if b.len() < 12 || b[0] >> 6 != 2 || (192..=223).contains(&b[1]) {
++        return None;
++    }
++    Some(Wire {
++        pt: b[1] & 0x7f,
++        marker: b[1] & 0x80 != 0,
++        seq: u16::from_be_bytes([b[2], b[3]]),
++        ts: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
++        ssrc: u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
++    })
++}
++
++// ---- sessions ----------------------------------------------------------------------
++
++struct Negotiated {
++    l: TestRtc,
++    r: TestRtc,
++    offer: String,
++    answer: String,
++}
++
++fn negotiated<M>(
++    lc: impl FnOnce(RtcConfig) -> RtcConfig,
++    rc: impl FnOnce(RtcConfig) -> RtcConfig,
++    change: impl FnOnce(&mut SdpApi) -> M,
++) -> (Negotiated, M) {
++    let mut l = TestRtc::new_with_config(Peer::Left, lc);
++    let mut r = TestRtc::new_with_config(Peer::Right, rc);
++    l.add_host_candidate((Ipv4Addr::new(1, 1, 1, 1), 1000).into());
++    r.add_host_candidate((Ipv4Addr::new(2, 2, 2, 2), 2000).into());
++
++    let mut api = l.rtc.sdp_api();
++    let made = change(&mut api);
++    let (offer, pending) = api.apply().unwrap();
++    let offer_sdp = offer.to_sdp_string();
++    let answer = r.rtc.sdp_api().accept_offer(offer).unwrap();
++    let answer_sdp = answer.to_sdp_string();
++    l.rtc.sdp_api().accept_answer(pending, answer).unwrap();
++
++    while !(l.is_connected() && r.is_connected()) {
++        progress(&mut l, &mut r).unwrap();
++    }
++    let max = l.last.max(r.last);
++    l.last = max;
++    r.last = max;
++
++    (
++        Negotiated {
++            l,
++            r,
++            offer: offer_sdp,
++            answer: answer_sdp,
++        },
++        made,
++    )
++}
++
++fn direct_pair(flexfec: bool) -> (TestRtc, TestRtc) {
++    let cfg = |c: RtcConfig| vp8(c.set_rtp_mode(true), false, flexfec);
++    let now = Instant::now();
++    connect_l_r_with_rtc(
++        cfg(Rtc::builder()).build(now),
++        cfg(Rtc::builder()).build(now),
++    )
++}
++
++/// The m-line sections of an SDP of one kind.
++fn sections<'a>(sdp: &'a str, kind: &str) -> Vec<&'a str> {
++    let prefix = format!("{kind} ");
++    sdp.split("\r\nm=")
++        .skip(1)
++        .filter(|s| s.starts_with(&prefix))
++        .collect()
++}
++
++/// The payload type a section maps to `flexfec`, if any.
++fn flexfec_pt_in(section: &str) -> Option<u8> {
++    section.lines().find_map(|l| {
++        let rest = l.strip_prefix("a=rtpmap:")?;
++        let (pt, name) = rest.split_once(' ')?;
++        if name.to_ascii_lowercase().starts_with("flexfec/") {
++            pt.parse().ok()
++        } else {
++            None
++        }
++    })
++}
++
++/// The FEC-FR SSRC groups in an SDP, each as the SSRCs it lists in order: the stream it
++/// protects first, as RFC 5956 shows and receivers read it, then the repair stream.
++fn fec_fr_groups(sdp: &str) -> Vec<Vec<u32>> {
++    sdp.lines()
++        .filter_map(|l| {
++            let rest = l.strip_prefix("a=ssrc-group:FEC-FR ")?;
++            Some(
++                rest.split_whitespace()
++                    .map(|s| s.parse().unwrap())
++                    .collect(),
++            )
++        })
++        .collect()
++}
++
++// ---- what happened -----------------------------------------------------------------
++
++/// Every RTP packet a side sent, exactly as it went on the wire before SRTP.
++fn sent(rtc: &TestRtc) -> Vec<(RtpHeader, Vec<u8>)> {
++    rtc.events
++        .iter()
++        .filter_map(|(_, e)| match e.as_raw_packet() {
++            Some(RawPacket::RtpTx(h, b)) => Some((h.clone(), b.clone())),
++            _ => None,
++        })
++        .collect()
++}
++
++/// Every RTP packet a side sent, with the time it went out.
++fn sent_at(rtc: &TestRtc) -> Vec<(Instant, RtpHeader)> {
++    rtc.events
++        .iter()
++        .filter_map(|(t, e)| match e.as_raw_packet() {
++            Some(RawPacket::RtpTx(h, _)) => Some((*t, h.clone())),
++            _ => None,
++        })
++        .collect()
++}
++
++/// A media time in 90 kHz units.
++fn at_90khz(t: MediaTime) -> u64 {
++    t.numer() * 90_000 / t.denom() as u64
++}
++
++/// Whether RTP timestamp `b` is at or after `a`, allowing for wrap-around.
++fn not_before(a: u32, b: u32) -> bool {
++    b.wrapping_sub(a) < 1 << 31
++}
++
++fn media_data(rtc: &TestRtc) -> Vec<(Option<str0m::media::Rid>, Vec<u8>)> {
++    rtc.events
++        .iter()
++        .filter_map(|(_, e)| match e {
++            Event::MediaData(d) => Some((d.rid, d.data.to_vec())),
++            _ => None,
++        })
++        .collect()
++}
++
++fn rtp_packets(rtc: &TestRtc) -> Vec<&RtpPacket> {
++    rtc.events
++        .iter()
++        .filter_map(|(_, e)| match e {
++            Event::RtpPacket(p) => Some(p),
++            _ => None,
++        })
++        .collect()
++}
++
++/// Every RTCP packet a side sent.
++fn rtcp_sent(rtc: &TestRtc) -> Vec<Rtcp> {
++    rtc.events
++        .iter()
++        .filter_map(|(_, e)| match e.as_raw_packet() {
++            Some(RawPacket::RtcpTx(r)) => Some(r.clone()),
++            _ => None,
++        })
++        .collect()
++}
++
++/// The last reception report a side sent about `ssrc`.
++fn last_report_block(rtc: &TestRtc, ssrc: Ssrc) -> Option<ReceptionReport> {
++    rtcp_sent(rtc).into_iter().rev().find_map(|r| match r {
++        Rtcp::ReceiverReport(rr) => rr.reports.iter().find(|b| b.ssrc == ssrc).cloned(),
++        Rtcp::SenderReport(sr) => sr.reports.iter().find(|b| b.ssrc == ssrc).cloned(),
++        _ => None,
++    })
++}
++
++/// The middle 32 bits of the NTP timestamp of `t` (RFC 3550 §4), as LSR carries them.
++fn ntp_middle(t: SystemTime) -> u32 {
++    let d = t.duration_since(UNIX_EPOCH).unwrap();
++    let secs = d.as_secs() + 2_208_988_800;
++    let frac = ((d.subsec_nanos() as u64) << 32) / 1_000_000_000;
++    (((secs & 0xffff) << 16) | (frac >> 16)) as u32
++}
++
++/// The `repair-window` an SDP section gives payload type `pt`, if any.
++fn repair_window(section: &str, pt: u8) -> Option<u64> {
++    let prefix = format!("a=fmtp:{pt} ");
++    section.lines().find_map(|l| {
++        let params = l.strip_prefix(&prefix)?;
++        params.split(';').find_map(|kv| {
++            let v = kv.trim().strip_prefix("repair-window=")?;
++            v.parse().ok()
++        })
++    })
++}
++
++fn header_len(packet: &[u8]) -> usize {
++    let mut len = 12 + 4 * (packet[0] & 0x0f) as usize;
++    if packet[0] & 0x10 != 0 {
++        let words = u16::from_be_bytes([packet[len + 2], packet[len + 3]]) as usize;
++        len += 4 + 4 * words;
++    }
++    len
++}
++
++/// The payload of an RTP packet, without the header and padding.
++fn payload_of(packet: &[u8]) -> &[u8] {
++    let h = header_len(packet);
++    let end = if packet[0] & 0x20 != 0 {
++        packet.len() - packet[packet.len() - 1] as usize
++    } else {
++        packet.len()
++    };
++    &packet[h..end]
++}
++
++/// Asserts that a delivered RTP packet is the one that was sent: every field the wire
++/// carries, the header extensions included.
++fn assert_same(got: &RtpPacket, want: &(RtpHeader, Vec<u8>), what: &str) {
++    let (h, bytes) = want;
++    assert_eq!(
++        *got.seq_no as u16, h.sequence_number,
++        "{what}: sequence number"
++    );
++    assert_eq!(
++        got.header.payload_type, h.payload_type,
++        "{what}: payload type"
++    );
++    assert_eq!(got.header.marker, h.marker, "{what}: marker");
++    assert_eq!(got.header.timestamp, h.timestamp, "{what}: timestamp");
++    assert_eq!(got.header.ssrc, h.ssrc, "{what}: ssrc");
++    assert_eq!(
++        got.header.ext_vals.transport_cc, h.ext_vals.transport_cc,
++        "{what}: transport-wide sequence number"
++    );
++    assert_eq!(got.header.ext_vals.mid, h.ext_vals.mid, "{what}: mid");
++    assert_eq!(&got.payload[..], payload_of(bytes), "{what}: payload");
++}
++
++// ---- an independent RFC 8627 implementation, for checking ----------------------------
++
++/// The parity input of a packet (RFC 8627 §6.2).
++fn parity_input(p: &[u8]) -> Vec<u8> {
++    let len = ((p.len() - 12) as u16).to_be_bytes();
++    let mut v = vec![p[0], p[1], len[0], len[1], p[4], p[5], p[6], p[7]];
++    v.extend_from_slice(&p[12..]);
++    v
++}
++
++fn xor_into(acc: &mut Vec<u8>, other: &[u8]) {
++    if acc.len() < other.len() {
++        acc.resize(other.len(), 0);
++    }
++    for (a, b) in acc.iter_mut().zip(other) {
++        *a ^= *b;
++    }
++}
++
++fn parity(packets: &[&[u8]]) -> Vec<u8> {
++    let mut acc = vec![];
++    for p in packets {
++        xor_into(&mut acc, &parity_input(p));
++    }
++    acc
++}
++
++/// A flexible mask (RFC 8627 §4.2.2.1): k=1 means another part follows.
++fn flexible_mask(offsets: &[u64]) -> Vec<u8> {
++    let span = offsets.iter().max().map(|m| m + 1).unwrap_or(1);
++    let parts = if span <= 15 {
++        1
++    } else if span <= 46 {
++        2
++    } else {
++        3
++    };
++    let has = |o: u64| offsets.contains(&o);
++    let mut out = vec![];
++    let mut p0: u16 = if parts > 1 { 0x8000 } else { 0 };
++    for o in 0..15 {
++        if has(o) {
++            p0 |= 1 << (14 - o);
++        }
++    }
++    out.extend_from_slice(&p0.to_be_bytes());
++    if parts > 1 {
++        let mut p1: u32 = if parts > 2 { 0x8000_0000 } else { 0 };
++        for o in 15..46 {
++            if has(o) {
++                p1 |= 1 << (30 - (o - 15));
++            }
++        }
++        out.extend_from_slice(&p1.to_be_bytes());
++    }
++    if parts > 2 {
++        let mut p2: u64 = 0;
++        for o in 46..110 {
++            if has(o) {
++                p2 |= 1 << (63 - (o - 46));
++            }
++        }
++        out.extend_from_slice(&p2.to_be_bytes());
++    }
++    out
++}
++
++/// An R=0, F=0 repair payload: one (SN base, offsets) block per protected stream.
++fn flexible_repair(blocks: &[(u16, Vec<u64>)], packets: &[&[u8]]) -> Vec<u8> {
++    let par = parity(packets);
++    let mut r = vec![par[0] & 0x3f];
++    r.extend_from_slice(&par[1..8]);
++    for (base, offsets) in blocks {
++        r.extend_from_slice(&base.to_be_bytes());
++        r.extend_from_slice(&flexible_mask(offsets));
++    }
++    r.extend_from_slice(&par[8..]);
++    r
++}
++
++/// An R=0, F=1 repair payload for one stream.
++fn fixed_repair(base: u16, l: u8, d: u8, packets: &[&[u8]]) -> Vec<u8> {
++    let par = parity(packets);
++    let mut r = vec![0x40 | (par[0] & 0x3f)];
++    r.extend_from_slice(&par[1..8]);
++    r.extend_from_slice(&base.to_be_bytes());
++    r.extend_from_slice(&[l, d]);
++    r.extend_from_slice(&par[8..]);
++    r
++}
++
++/// An R=1 repair payload: the source packet with R set in place of the version.
++fn retransmission(packet: &[u8]) -> Vec<u8> {
++    let mut r = packet.to_vec();
++    r[0] = 0x80 | (r[0] & 0x3f);
++    r
++}
++
++/// Parses an R=0 repair payload for one protected stream: the variant bits, the
++/// (SN base, offsets) block and the parity.
++fn parse_repair(payload: &[u8]) -> (u8, u16, Vec<u64>, Vec<u8>) {
++    let variant = payload[0] >> 6;
++    let base = u16::from_be_bytes([payload[8], payload[9]]);
++    let mut pos = 10;
++    let mut offsets = vec![];
++    let p0 = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
++    pos += 2;
++    offsets.extend((0..15).filter(|o| p0 & (1 << (14 - o)) != 0));
++    if p0 & 0x8000 != 0 {
++        let p1 = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
++        pos += 4;
++        offsets.extend((15..46).filter(|o| p1 & (1 << (30 - (o - 15))) != 0));
++        if p1 & 0x8000_0000 != 0 {
++            let p2 = u64::from_be_bytes(payload[pos..pos + 8].try_into().unwrap());
++            pos += 8;
++            offsets.extend((46..110).filter(|o| p2 & (1 << (63 - (o - 46))) != 0));
++        }
++    }
++    let mut par = payload[..8].to_vec();
++    par[0] &= 0x3f;
++    par.extend_from_slice(&payload[pos..]);
++    (variant, base, offsets, par)
++}
++
++fn frame_data(n: usize, len: usize) -> Vec<u8> {
++    (0..len).map(|i| (i * 7 + n * 13 + i / 251) as u8).collect()
++}
++
++// ---- negotiation -------------------------------------------------------------------
++
++#[test]
++fn flexfec_is_off_unless_both_sides_turn_it_on() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    // Nobody calls enable_flexfec: the default configuration offers no FlexFEC.
++    let (n, _) = negotiated(
++        |c| c,
++        |c| c,
++        |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++    );
++    for sdp in [&n.offer, &n.answer] {
++        let listed = sections(sdp, "video")
++            .iter()
++            .any(|s| flexfec_pt_in(s).is_some());
++        assert!(!listed, "FlexFEC is off by default");
++    }
++
++    // A side that is off turned FlexFEC on and then off again.
++    let config = |c: RtcConfig, on: bool| {
++        let mut c = vp8(c, false, true);
++        c.codec_config().enable_flexfec(on);
++        c
++    };
++    for (on_l, on_r) in [(false, false), (true, false), (false, true)] {
++        let (mut n, mid) = negotiated(
++            |c| config(c, on_l),
++            |c| config(c, on_r),
++            |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++        );
++        let offered = sections(&n.offer, "video")
++            .iter()
++            .any(|s| flexfec_pt_in(s).is_some());
++        assert_eq!(offered, on_l, "the offer lists FlexFEC only when it is on");
++        let answered = sections(&n.answer, "video")
++            .iter()
++            .any(|s| flexfec_pt_in(s).is_some());
++        assert!(
++            !answered,
++            "nothing agreed with one side off ({on_l}, {on_r})"
++        );
++
++        for i in 0..10 {
++            let wallclock = n.l.start + n.l.duration();
++            let time = MediaTime::from_90khz(3000 * i);
++            n.l.writer(mid).unwrap().write(
++                VP8.into(),
++                wallclock,
++                time,
++                frame_data(i as usize, 3000),
++            )?;
++            settle(&mut n.l, &mut n.r, &mut pass);
++            pump(&mut n.l, &mut n.r, FRAME, &mut pass)?;
++        }
++        pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++        let ssrcs: HashSet<Ssrc> = sent(&n.l)
++            .iter()
++            .filter(|(h, _)| *h.ssrc != 0)
++            .map(|(h, _)| h.ssrc)
++            .collect();
++        assert_eq!(
++            ssrcs.len(),
++            1,
++            "media only, no repair stream ({on_l}, {on_r})"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn agreed_flexfec_gives_each_video_stream_a_repair_stream() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut n, video) = negotiated(
++        |c| vp8(c, false, true),
++        |c| vp8(c, false, true),
++        |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++    );
++
++    let video_offer = sections(&n.offer, "video");
++    assert!(
++        flexfec_pt_in(video_offer[0]).is_some(),
++        "offered on the video m-line"
++    );
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).expect("accepted in the answer");
++
++    for i in 0..20 {
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i);
++        n.l.writer(video).unwrap().write(
++            VP8.into(),
++            wallclock,
++            time,
++            frame_data(i as usize, 4000),
++        )?;
++        settle(&mut n.l, &mut n.r, &mut pass);
++        pump(&mut n.l, &mut n.r, FRAME, &mut pass)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    let packets = sent(&n.l);
++    let media: HashSet<u32> = packets
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, _)| *h.ssrc)
++        .collect();
++    assert_eq!(media.len(), 1);
++    let media = *media.iter().next().unwrap();
++
++    let repair: Vec<_> = packets
++        .iter()
++        .filter(|(h, _)| *h.payload_type == pt)
++        .collect();
++    assert!(!repair.is_empty(), "repair packets go out");
++    let repair_ssrc = *repair[0].0.ssrc;
++    assert_ne!(
++        repair_ssrc, media,
++        "the repair stream has an SSRC of its own"
++    );
++    for (h, _) in &repair {
++        assert_eq!(*h.ssrc, repair_ssrc);
++        assert_eq!(h.csrc_count, 1, "one protected stream");
++        assert_eq!(h.csrc[0], media, "the protected SSRC is in the CSRC list");
++    }
++
++    // FlexFEC is offered and answered with the repair window RFC 8627 requires.
++    for (sdp, what) in [(&n.offer, "offer"), (&n.answer, "answer")] {
++        let section = sections(sdp, "video")[0];
++        let pt = flexfec_pt_in(section).unwrap();
++        let window = repair_window(section, pt);
++        assert!(window.is_some_and(|w| w > 0), "repair-window in the {what}");
++    }
++
++    // Repair packets are never media: the FlexFEC payload type cannot be written as such.
++    let wallclock = n.l.start + n.l.duration();
++    let written = n.l.writer(video).unwrap().write(
++        pt.into(),
++        wallclock,
++        MediaTime::from_90khz(0),
++        vec![1; 100],
++    );
++    assert!(
++        written.is_err(),
++        "writing media with the FlexFEC payload type"
++    );
++    pump(&mut n.l, &mut n.r, FRAME, &mut pass)?;
++
++    // A later offer, made with FlexFEC agreed, announces the pair.
++    let mut api = n.l.rtc.sdp_api();
++    api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
++    let (offer, _) = api.apply().unwrap();
++    let offer = offer.to_sdp_string();
++    let groups = fec_fr_groups(&offer);
++    assert!(
++        groups.contains(&vec![media, repair_ssrc]),
++        "FEC-FR group of {media} and {repair_ssrc} in {groups:?}"
++    );
++
++    // The repair SSRC is declared with the CNAME of the video it protects (RFC 5576 §6.1,
++    // RFC 8627 §4.2.1).
++    let cname_in_sdp = |ssrc: u32| {
++        let prefix = format!("a=ssrc:{ssrc} cname:");
++        offer
++            .lines()
++            .find_map(|l| l.strip_prefix(&prefix).map(|v| v.to_string()))
++    };
++    let cname = cname_in_sdp(repair_ssrc);
++    assert!(cname.is_some(), "a cname for the repair SSRC");
++    assert_eq!(cname, cname_in_sdp(media), "the cname of the video");
++    Ok(())
++}
++
++#[test]
++fn an_answering_sender_announces_its_repair_stream() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut n, mid) = negotiated(
++        |c| vp8(c, false, true),
++        |c| vp8(c, false, true),
++        |api| api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None),
++    );
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).expect("FlexFEC in the answer");
++
++    for i in 0..20 {
++        let wallclock = n.r.start + n.r.duration();
++        let time = MediaTime::from_90khz(3000 * i);
++        n.r.writer(mid).unwrap().write(
++            VP8.into(),
++            wallclock,
++            time,
++            frame_data(i as usize, 2500),
++        )?;
++        settle(&mut n.l, &mut n.r, &mut pass);
++        pump(&mut n.l, &mut n.r, FRAME, &mut pass)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    let packets = sent(&n.r);
++    let media = *packets
++        .iter()
++        .find(|(h, _)| *h.payload_type == VP8)
++        .unwrap()
++        .0
++        .ssrc;
++    let repair = packets
++        .iter()
++        .find(|(h, _)| *h.payload_type == pt)
++        .expect("the answerer sends repair packets");
++    assert_eq!(repair.0.csrc[0], media);
++    let groups = fec_fr_groups(&n.answer);
++    assert!(
++        groups.contains(&vec![media, *repair.0.ssrc]),
++        "the answer announces the pair: {groups:?}"
++    );
++    Ok(())
++}
++
++#[test]
++fn every_simulcast_layer_is_protected_and_rebuilt() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let rids = ["h", "l"];
++    let (mut n, mid) = negotiated(
++        |c| vp8(c, false, true),
++        |c| vp8(c, false, true),
++        |api| {
++            let mut sim = Simulcast::new();
++            for rid in rids {
++                sim.add_send_layer(SimulcastLayer::new(rid));
++            }
++            api.add_media(MediaKind::Video, Direction::SendOnly, None, None, Some(sim))
++        },
++    );
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).expect("agreed");
++
++    // Lose the second packet of every frame on every layer.
++    let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
++    let mut net = |is_l: bool, b: &[u8]| {
++        let Some(w) = wire(b) else { return Fate::Pass };
++        if !is_l || w.pt != VP8 {
++            return Fate::Pass;
++        }
++        let k = seen.entry((w.ssrc, w.ts)).or_default();
++        *k += 1;
++        if *k == 2 { Fate::Drop } else { Fate::Pass }
++    };
++
++    let mut written: Vec<(str0m::media::Rid, Vec<u8>)> = vec![];
++    for i in 0..25 {
++        for (k, rid) in rids.iter().enumerate() {
++            let data = frame_data(i * 2 + k, 3000 + 500 * k);
++            let wallclock = n.l.start + n.l.duration();
++            let time = MediaTime::from_90khz(3000 * i as u64);
++            n.l.writer(mid).unwrap().rid((*rid).into()).write(
++                VP8.into(),
++                wallclock,
++                time,
++                data.clone(),
++            )?;
++            settle(&mut n.l, &mut n.r, &mut net);
++            written.push(((*rid).into(), data));
++        }
++        pump(&mut n.l, &mut n.r, GAP, &mut net)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    let packets = sent(&n.l);
++    let layers: HashSet<u32> = packets
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, _)| *h.ssrc)
++        .collect();
++    assert_eq!(layers.len(), 2);
++    for layer in &layers {
++        let repair: HashSet<u32> = packets
++            .iter()
++            .filter(|(h, _)| *h.payload_type == pt && h.csrc[0] == *layer)
++            .map(|(h, _)| *h.ssrc)
++            .collect();
++        assert_eq!(repair.len(), 1, "layer {layer} has one repair stream");
++        assert!(!layers.contains(repair.iter().next().unwrap()));
++    }
++
++    for rid in rids {
++        let rid: str0m::media::Rid = rid.into();
++        let want: Vec<_> = written
++            .iter()
++            .filter(|(r, _)| *r == rid)
++            .map(|(_, d)| d.clone())
++            .collect();
++        let got: Vec<_> = media_data(&n.r)
++            .into_iter()
++            .filter(|(r, _)| *r == Some(rid))
++            .map(|(_, d)| d)
++            .collect();
++        assert_eq!(got, want, "every frame of layer {rid} arrives intact");
++    }
++    Ok(())
++}
++
++// ---- protection and recovery -------------------------------------------------------
++
++#[test]
++fn one_lost_packet_per_frame_is_rebuilt() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut n, mid) = negotiated(
++        |c| vp8(c, false, true),
++        |c| vp8(c, false, true),
++        |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++    );
++
++    // Frames of one packet up to well over a hundred, each losing one packet: the first,
++    // one in the middle or the last of the frame, and never one more than a hundred
++    // packets before the end of its frame, since str0m takes no packet that far behind
++    // the newest it has seen.
++    let frames: [(usize, Option<u32>); 10] = [
++        (2500, Some(2)),
++        (100, Some(1)),
++        (60_000, Some(3)),
++        (52_000, None),
++        (120_000, Some(60)),
++        (700, Some(1)),
++        (9000, Some(3)),
++        (165_000, None),
++        (4000, Some(2)),
++        (1800, Some(1)),
++    ];
++    let mut index_in_frame: HashMap<u32, u32> = HashMap::new();
++    let mut frame_of_ts: HashMap<u32, usize> = HashMap::new();
++
++    let mut written = vec![];
++    for (i, (size, _)) in frames.iter().enumerate() {
++        let data = frame_data(i, *size);
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i as u64);
++        written.push(data.clone());
++
++        let mut net = |is_l: bool, b: &[u8]| {
++            let Some(w) = wire(b) else { return Fate::Pass };
++            if !is_l || w.pt != VP8 {
++                return Fate::Pass;
++            }
++            let seen = frame_of_ts.len();
++            let k = *frame_of_ts.entry(w.ts).or_insert(seen);
++            let idx = index_in_frame.entry(w.ts).or_default();
++            *idx += 1;
++            // The n-th packet of the frame, or with None its last.
++            let lose = match frames[k].1 {
++                Some(n) => *idx == n,
++                None => w.marker,
++            };
++            if lose { Fate::Drop } else { Fate::Pass }
++        };
++        n.l.writer(mid)
++            .unwrap()
++            .write(VP8.into(), wallclock, time, data)?;
++        settle(&mut n.l, &mut n.r, &mut net);
++        pump(&mut n.l, &mut n.r, GAP, &mut net)?;
++    }
++    // Nothing more is sent: the last frame's loss is rebuilt all the same.
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    let got: Vec<_> = media_data(&n.r).into_iter().map(|(_, d)| d).collect();
++    assert_eq!(got.len(), written.len(), "every frame arrives");
++    assert_eq!(got, written, "and every frame is intact");
++    Ok(())
++}
++
++#[test]
++fn rebuilt_packets_are_identical_to_the_lost_ones() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 1111.into();
++    let repair: Ssrc = 2222.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    // Sequence numbers wrap around early on. Each frame loses one packet.
++    let mut seq: u64 = 65_520;
++    let mut lost = HashSet::new();
++    for frame in 0..30_u64 {
++        let packets = [3, 7, 20, 2, 1][frame as usize % 5];
++        lost.insert((seq + (frame + 1) % packets) as u16);
++        let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++            Some(w) if is_l && w.ssrc == *ssrc && lost.contains(&w.seq) => Fate::Drop,
++            _ => Fate::Pass,
++        };
++        for i in 0..packets {
++            let payload: Vec<u8> = (0..(60 + 37 * i as usize % 400))
++                .map(|b| (b as u64 ^ seq) as u8)
++                .collect();
++            let wallclock = l.start + l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(seq),
++                (frame * 3000) as u32,
++                wallclock,
++                payload,
++            );
++            l.direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == packets - 1));
++            settle(&mut l, &mut r, &mut net);
++            seq += 1;
++        }
++        pump(&mut l, &mut r, FRAME, &mut net)?;
++    }
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++
++    let sent_media: HashMap<u16, (RtpHeader, Vec<u8>)> = sent(&l)
++        .into_iter()
++        .filter(|(h, _)| h.ssrc == ssrc)
++        .map(|(h, b)| (h.sequence_number, (h, b)))
++        .collect();
++    let got = rtp_packets(&r);
++    let mut seen = HashSet::new();
++    for p in &got {
++        assert_eq!(p.header.ssrc, ssrc, "only media is delivered");
++        let s = *p.seq_no as u16;
++        assert!(seen.insert(s), "packet {s} delivered once");
++        let what = if lost.contains(&s) {
++            "rebuilt"
++        } else {
++            "arrived"
++        };
++        assert_same(p, &sent_media[&s], &format!("{what} packet {s}"));
++    }
++    assert_eq!(seen.len(), sent_media.len(), "every packet is delivered");
++    Ok(())
++}
++
++#[test]
++fn a_rebuilt_packet_and_the_one_completing_it_are_both_delivered() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 3333.into();
++    let repair: Ssrc = 4444.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    // After a first frame that arrives whole, each frame loses its first packet, and its
++    // last packet arrives only after the repair packets. That last packet then completes
++    // the frame's repair.
++    let mut seq: u64 = 100;
++    for frame in 0..15_u64 {
++        let first = seq as u16;
++        let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++            Some(w) if is_l && frame > 0 && w.ssrc == *ssrc && w.seq == first => Fate::Drop,
++            Some(w) if is_l && frame > 0 && w.ssrc == *ssrc && w.marker => Fate::Hold,
++            Some(w) if is_l && w.ssrc == *repair => Fate::Release,
++            _ => Fate::Pass,
++        };
++        for i in 0..4 {
++            let wallclock = l.start + l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(seq),
++                (frame * 3000) as u32,
++                wallclock,
++                vec![i as u8; 300],
++            );
++            l.direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == 3));
++            settle(&mut l, &mut r, &mut net);
++            seq += 1;
++        }
++        pump(&mut l, &mut r, FRAME, &mut net)?;
++    }
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++
++    let got: HashSet<u16> = rtp_packets(&r).iter().map(|p| *p.seq_no as u16).collect();
++    let want: HashSet<u16> = (100..seq).map(|s| s as u16).collect();
++    assert_eq!(got, want);
++    Ok(())
++}
++
++#[test]
++fn repair_packets_are_never_media() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 5555.into();
++    let repair: Ssrc = 6666.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    let mut seq = 7000_u64;
++    for frame in 0..20_u64 {
++        for i in 0..3 {
++            let wallclock = l.start + l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(seq),
++                (frame * 3000) as u32,
++                wallclock,
++                vec![9; 200],
++            );
++            l.direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == 2));
++            settle(&mut l, &mut r, &mut pass);
++            seq += 1;
++        }
++        pump(&mut l, &mut r, FRAME, &mut pass)?;
++    }
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++
++    assert!(
++        sent(&l).iter().any(|(h, _)| h.ssrc == repair),
++        "repair packets were sent"
++    );
++    let got = rtp_packets(&r);
++    assert_eq!(got.len(), 60, "only the media packets are delivered");
++    for p in &got {
++        assert_eq!(p.header.ssrc, ssrc);
++        assert_eq!(*p.header.payload_type, VP8);
++    }
++    Ok(())
++}
++
++#[test]
++fn a_repair_stream_can_be_taken_away() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 7777.into();
++    let repair: Ssrc = 7778.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    let mut seq = 500_u64;
++    let mut send_frames = |l: &mut TestRtc, r: &mut TestRtc, first: u64| -> Result<(), RtcError> {
++        for frame in first..first + 5 {
++            for i in 0..3 {
++                let wallclock = l.start + l.duration();
++                let write = RtpWrite::new(
++                    VP8.into(),
++                    SeqNo::from(seq),
++                    (frame * 3000) as u32,
++                    wallclock,
++                    vec![3; 200],
++                );
++                l.direct_api()
++                    .stream_tx(&ssrc)
++                    .unwrap()
++                    .write_rtp(write.marker(i == 2));
++                settle(l, r, &mut pass);
++                seq += 1;
++            }
++            pump(l, r, FRAME, &mut pass)?;
++        }
++        Ok(())
++    };
++
++    send_frames(&mut l, &mut r, 0)?;
++    let repairs = |l: &TestRtc| sent(l).iter().filter(|(h, _)| h.ssrc == repair).count();
++    let before = repairs(&l);
++    assert!(
++        before > 0,
++        "repair packets while the stream has a repair stream"
++    );
++
++    l.direct_api().stream_tx(&ssrc).unwrap().set_fec_ssrc(None);
++    settle(&mut l, &mut r, &mut pass);
++    send_frames(&mut l, &mut r, 5)?;
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++    assert_eq!(
++        repairs(&l),
++        before,
++        "no repair packets once it is taken away"
++    );
++    Ok(())
++}
++
++#[test]
++fn a_late_original_of_a_rebuilt_packet_is_not_delivered_again() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 9191.into();
++    let repair: Ssrc = 9192.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    // After a first frame that arrives whole, the second packet of each frame arrives only
++    // after the frame's repair packets.
++    let mut seq: u64 = 2000;
++    for frame in 0..15_u64 {
++        let late = (seq + 1) as u16;
++        let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++            Some(w) if is_l && frame > 0 && w.ssrc == *ssrc && w.seq == late => Fate::Hold,
++            Some(w) if is_l && w.ssrc == *repair => Fate::Release,
++            _ => Fate::Pass,
++        };
++        for i in 0..4 {
++            let wallclock = l.start + l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(seq),
++                (frame * 3000) as u32,
++                wallclock,
++                vec![i as u8 + 1; 250],
++            );
++            l.direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == 3));
++            settle(&mut l, &mut r, &mut net);
++            seq += 1;
++        }
++        pump(&mut l, &mut r, FRAME, &mut net)?;
++    }
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++
++    let mut times: HashMap<u16, usize> = HashMap::new();
++    for p in rtp_packets(&r) {
++        *times.entry(*p.seq_no as u16).or_default() += 1;
++    }
++    let want: HashSet<u16> = (2000..seq).map(|s| s as u16).collect();
++    assert_eq!(
++        times.keys().copied().collect::<HashSet<_>>(),
++        want,
++        "every packet"
++    );
++    assert!(
++        times.values().all(|n| *n == 1),
++        "each packet delivered once: {times:?}"
++    );
++    Ok(())
++}
++
++#[test]
++fn closing_says_goodbye_for_the_repair_stream() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "v".into();
++    let ssrc: Ssrc = 6161.into();
++    let repair: Ssrc = 6162.into();
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++
++    for i in 0..3_u64 {
++        let wallclock = l.start + l.duration();
++        let write = RtpWrite::new(VP8.into(), SeqNo::from(10 + i), 0, wallclock, vec![5; 300]);
++        l.direct_api()
++            .stream_tx(&ssrc)
++            .unwrap()
++            .write_rtp(write.marker(i == 2));
++        settle(&mut l, &mut r, &mut pass);
++    }
++    pump(&mut l, &mut r, FRAME, &mut pass)?;
++    assert!(
++        sent(&l).iter().any(|(h, _)| h.ssrc == repair),
++        "the repair stream sent packets"
++    );
++
++    // Closing says goodbye to every SSRC str0m sends on (RFC 3550 §6.6).
++    l.rtc.close()?;
++    settle(&mut l, &mut r, &mut pass);
++    let said_bye: HashSet<Ssrc> = rtcp_sent(&l)
++        .into_iter()
++        .filter_map(|r| match r {
++            Rtcp::Goodbye(bye) => Some(bye.reports.iter().copied().collect::<Vec<_>>()),
++            _ => None,
++        })
++        .flatten()
++        .collect();
++    assert!(said_bye.contains(&ssrc), "BYE for the video stream");
++    assert!(said_bye.contains(&repair), "BYE for the repair stream");
++    Ok(())
++}
++
++#[test]
++fn rebuilt_packets_never_count_as_arrived() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let stats =
++        |c: RtcConfig| vp8(c, false, true).set_stats_interval(Some(Duration::from_millis(500)));
++    let (mut n, mid) = negotiated(stats, stats, |api| {
++        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None)
++    });
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).unwrap();
++
++    // Lose the second packet of every frame, never the first of the stream.
++    let mut idx: HashMap<u32, u32> = HashMap::new();
++    let mut dropped_twcc = HashSet::new();
++    let mut dropped = 0;
++    for i in 0..30 {
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i);
++        let mut lost_seq = vec![];
++        let mut net = |is_l: bool, b: &[u8]| {
++            let Some(w) = wire(b) else { return Fate::Pass };
++            if !is_l || w.pt != VP8 {
++                return Fate::Pass;
++            }
++            let k = idx.entry(w.ts).or_default();
++            *k += 1;
++            if *k == 2 {
++                lost_seq.push(w.seq);
++                Fate::Drop
++            } else {
++                Fate::Pass
++            }
++        };
++        n.l.writer(mid).unwrap().write(
++            VP8.into(),
++            wallclock,
++            time,
++            frame_data(i as usize, 3500),
++        )?;
++        settle(&mut n.l, &mut n.r, &mut net);
++        pump(&mut n.l, &mut n.r, GAP, &mut net)?;
++        for s in lost_seq {
++            dropped += 1;
++            let (h, _) = sent(&n.l)
++                .into_iter()
++                .rev()
++                .find(|(h, _)| *h.payload_type == VP8 && h.sequence_number == s)
++                .unwrap();
++            let t = h
++                .ext_vals
++                .transport_cc
++                .expect("transport-wide sequence number");
++            dropped_twcc.insert(t);
++        }
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    // All of it was rebuilt.
++    assert_eq!(media_data(&n.r).len(), 30);
++
++    // The receiver reports them as lost.
++    let media = sent(&n.l)
++        .iter()
++        .find(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, _)| h.ssrc)
++        .unwrap();
++    let block = last_report_block(&n.r, media).expect("a report block for the media");
++    assert_eq!(block.packets_lost, dropped, "reported lost");
++
++    // The receive statistics count only what arrived: the largest count reported is that
++    // of the media stream, and it leaves the rebuilt packets out.
++    let media_sent = sent(&n.l)
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8)
++        .count() as u64;
++    let received =
++        n.r.events
++            .iter()
++            .filter_map(|(_, e)| match e {
++                Event::MediaIngressStats(s) => Some(s.packets),
++                _ => None,
++            })
++            .max()
++            .expect("receive statistics");
++    assert_eq!(received, media_sent - dropped as u64, "packets received");
++
++    // And the transport-wide feedback never says they arrived.
++    let mut statuses: HashMap<u16, bool> = HashMap::new();
++    for fb in rtcp_sent(&n.r) {
++        if let Rtcp::Twcc(twcc) = fb {
++            for (seq, _, received) in twcc.into_iter(n.r.start, 0.into()) {
++                let e = statuses.entry(*seq as u16).or_default();
++                *e |= received.is_some();
++            }
++        }
++    }
++    for t in &dropped_twcc {
++        assert_ne!(
++            statuses.get(t),
++            Some(&true),
++            "transport-wide seq {t} received"
++        );
++    }
++    let arrived = sent(&n.l)
++        .iter()
++        .filter_map(|(h, _)| h.ext_vals.transport_cc)
++        .filter(|t| !dropped_twcc.contains(t))
++        .filter(|t| statuses.get(t) == Some(&true))
++        .count();
++    assert!(arrived > 0);
++
++    // The repair packets did arrive, and the feedback says so.
++    let repair_twcc: Vec<u16> = sent(&n.l)
++        .iter()
++        .filter(|(h, _)| *h.payload_type == pt)
++        .filter_map(|(h, _)| h.ext_vals.transport_cc)
++        .collect();
++    let reported: Vec<_> = repair_twcc
++        .iter()
++        .filter_map(|t| statuses.get(t).map(|r| (t, *r)))
++        .collect();
++    assert!(!reported.is_empty(), "feedback on the repair packets");
++    for (t, r) in reported {
++        assert!(r, "repair packet with transport-wide seq {t} reported lost");
++    }
++    Ok(())
++}
++
++#[test]
++fn repair_streams_take_part_in_rtcp() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let stats =
++        |c: RtcConfig| vp8(c, false, true).set_stats_interval(Some(Duration::from_millis(500)));
++    let (mut n, mid) = negotiated(stats, stats, |api| {
++        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None)
++    });
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).unwrap();
++
++    // Lose some repair packets, never the first.
++    let mut fates = vec![];
++    let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++        Some(w) if is_l && w.pt == pt => {
++            let fate = if fates.len() % 4 == 3 {
++                Fate::Drop
++            } else {
++                Fate::Pass
++            };
++            fates.push(fate);
++            fate
++        }
++        _ => Fate::Pass,
++    };
++    for i in 0..60 {
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i);
++        n.l.writer(mid).unwrap().write(
++            VP8.into(),
++            wallclock,
++            time,
++            frame_data(i as usize, 2000),
++        )?;
++        settle(&mut n.l, &mut n.r, &mut net);
++        pump(&mut n.l, &mut n.r, FRAME, &mut net)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut net)?;
++    // A receiver can only tell a packet is lost once a later one arrives.
++    let last_arrived = fates.iter().rposition(|f| *f == Fate::Pass).unwrap();
++    let dropped = fates[..last_arrived]
++        .iter()
++        .filter(|f| **f == Fate::Drop)
++        .count() as u32;
++    assert!(dropped > 0);
++
++    let repair_ssrc = sent(&n.l)
++        .iter()
++        .find(|(h, _)| *h.payload_type == pt)
++        .map(|(h, _)| h.ssrc)
++        .unwrap();
++
++    // The receiver reports on the repair stream.
++    let block = last_report_block(&n.r, repair_ssrc).expect("a report block for the repair stream");
++    assert_eq!(block.packets_lost, dropped, "repair packets lost");
++
++    // It reflects the sender reports it got for the repair stream (LSR, RFC 3550 §6.4.1).
++    let sr_times: Vec<u32> = rtcp_sent(&n.l)
++        .into_iter()
++        .filter_map(|r| match r {
++            Rtcp::SenderReport(sr) if sr.sender_info.ssrc == repair_ssrc => {
++                Some(ntp_middle(sr.sender_info.ntp_time))
++            }
++            _ => None,
++        })
++        .collect();
++    assert_ne!(block.last_sr_time, 0, "LSR of the repair stream");
++
++    // On a network without delay variation, the repair stream shows no jitter to speak of
++    // (RFC 3550 §6.4.1, in the 90 kHz units of its payload).
++    assert!(block.jitter <= 450, "repair stream jitter {}", block.jitter);
++
++    // DLSR is the time from that sender report reaching the receiver to the report block
++    // leaving it, in 1/65536 s.
++    let sr_sent = n
++        .l
++        .events
++        .iter()
++        .find_map(|(t, e)| match e.as_raw_packet() {
++            Some(RawPacket::RtcpTx(Rtcp::SenderReport(sr)))
++                if sr.sender_info.ssrc == repair_ssrc
++                    && ntp_middle(sr.sender_info.ntp_time).abs_diff(block.last_sr_time) <= 2 =>
++            {
++                Some(*t)
++            }
++            _ => None,
++        })
++        .expect("the sender report the block refers to");
++    let block_sent =
++        n.r.events
++            .iter()
++            .rev()
++            .find_map(|(t, e)| match e.as_raw_packet() {
++                Some(RawPacket::RtcpTx(Rtcp::ReceiverReport(rr)))
++                    if rr.reports.iter().any(|b| b.ssrc == repair_ssrc) =>
++                {
++                    Some(*t)
++                }
++                Some(RawPacket::RtcpTx(Rtcp::SenderReport(sr)))
++                    if sr.reports.iter().any(|b| b.ssrc == repair_ssrc) =>
++                {
++                    Some(*t)
++                }
++                _ => None,
++            })
++            .unwrap();
++    let waited = block_sent.duration_since(sr_sent).as_micros() as u64 * 65_536 / 1_000_000;
++    assert!(
++        block.last_sr_delay > 0 && block.last_sr_delay as u64 <= waited + 65_536 / 100,
++        "DLSR {} for a report that waited {waited}",
++        block.last_sr_delay
++    );
++    assert!(
++        sr_times.iter().any(|t| t.abs_diff(block.last_sr_time) <= 2),
++        "LSR {} is one of the repair stream's sender reports {sr_times:?}",
++        block.last_sr_time
++    );
++
++    // The sender reports on it, counting what it sent: the counts never go down, and the
++    // last report, sent once everything had settled, counts every repair packet.
++    let counts: Vec<u32> = rtcp_sent(&n.l)
++        .into_iter()
++        .filter_map(|r| match r {
++            Rtcp::SenderReport(sr) if sr.sender_info.ssrc == repair_ssrc => {
++                Some(sr.sender_info.sender_packet_count)
++            }
++            _ => None,
++        })
++        .collect();
++    assert!(!counts.is_empty(), "sender reports for the repair stream");
++    assert!(
++        counts.windows(2).all(|w| w[0] <= w[1]),
++        "counts: {counts:?}"
++    );
++    let repair_sent = sent(&n.l)
++        .iter()
++        .filter(|(h, _)| h.ssrc == repair_ssrc)
++        .count() as u32;
++    assert_eq!(counts.last(), Some(&repair_sent), "repair packets sent");
++    let octets = rtcp_sent(&n.l).into_iter().rev().find_map(|r| match r {
++        Rtcp::SenderReport(sr) if sr.sender_info.ssrc == repair_ssrc => {
++            Some(sr.sender_info.sender_octet_count)
++        }
++        _ => None,
++    });
++    let payload_sent: usize = sent(&n.l)
++        .iter()
++        .filter(|(h, _)| h.ssrc == repair_ssrc)
++        .map(|(_, b)| payload_of(b).len())
++        .sum();
++    assert_eq!(
++        octets,
++        Some(payload_sent as u32),
++        "repair payload octets sent"
++    );
++    let described = rtcp_sent(&n.l).into_iter().any(|r| match r {
++        Rtcp::SourceDescription(d) => d.reports.iter().any(|s| s.ssrc == repair_ssrc),
++        _ => false,
++    });
++    assert!(described, "a source description for the repair stream");
++
++    // The repair stream has the CNAME of the video it protects (RFC 8627 §4.2.1).
++    let media_ssrc = sent(&n.l)
++        .iter()
++        .find(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, _)| h.ssrc)
++        .unwrap();
++    let cname_of = |ssrc: Ssrc| {
++        rtcp_sent(&n.l).into_iter().find_map(|r| match r {
++            Rtcp::SourceDescription(d) => d.reports.iter().find(|s| s.ssrc == ssrc).and_then(|s| {
++                s.values
++                    .iter()
++                    .find(|(t, _)| *t == SdesType::CNAME)
++                    .map(|(_, v)| v.clone())
++            }),
++            _ => None,
++        })
++    };
++    let cname = cname_of(repair_ssrc);
++    assert!(cname.is_some(), "a CNAME for the repair stream");
++    assert_eq!(cname, cname_of(media_ssrc), "the CNAME of the video");
++
++    // Its sender reports tie wallclock to the repair stream's 90 kHz RTP clock (RFC 3550
++    // §6.4.1): from one report to the next, the RTP time moves on 90 ticks a millisecond,
++    // give or take what str0m's sender reports for any stream allow while settling in.
++    // Only reports sent once the repair stream has sent a packet count: before that it has
++    // no RTP time of its own, wherever its timestamps then start.
++    let first_repair = n
++        .l
++        .events
++        .iter()
++        .position(|(_, e)| {
++            matches!(e.as_raw_packet(), Some(RawPacket::RtpTx(h, _)) if h.ssrc == repair_ssrc)
++        })
++        .expect("the repair stream sent packets");
++    let srs: Vec<(SystemTime, u64)> = n.l.events[first_repair..]
++        .iter()
++        .filter_map(|(_, e)| match e.as_raw_packet() {
++            Some(RawPacket::RtcpTx(Rtcp::SenderReport(sr)))
++                if sr.sender_info.ssrc == repair_ssrc =>
++            {
++                Some((sr.sender_info.ntp_time, at_90khz(sr.sender_info.rtp_time)))
++            }
++            _ => None,
++        })
++        .collect();
++    let mut compared = 0;
++    for w in srs.windows(2) {
++        let elapsed = w[1].0.duration_since(w[0].0).unwrap().as_millis();
++        if elapsed < 500 {
++            continue;
++        }
++        let advanced = (w[1].1 as u32).wrapping_sub(w[0].1 as u32) as u128;
++        assert!(
++            advanced * 10 >= 90 * elapsed * 9 && advanced * 10 <= 90 * elapsed * 11,
++            "the repair stream's RTP time moved {advanced} in {elapsed} ms"
++        );
++        compared += 1;
++    }
++    assert!(compared > 0, "sender reports far enough apart");
++
++    // Only repair packets were lost: what the receiver reports about the repair stream is
++    // never taken for the video's own reception.
++    let egress: Vec<u64> =
++        n.l.events
++            .iter()
++            .filter_map(|(_, e)| match e {
++                Event::MediaEgressStats(s) => s.remote.as_ref().map(|r| r.packets_lost),
++                _ => None,
++            })
++            .collect();
++    assert!(!egress.is_empty(), "the video's egress statistics");
++    assert!(
++        egress.iter().all(|lost| *lost == 0),
++        "video packets reported lost: {egress:?}"
++    );
++    Ok(())
++}
++
++// ---- interoperability with RFC 8627 itself -----------------------------------------
++
++/// The payload type str0m's repair packets carry: what a send stream given a repair
++/// stream sends on it.
++fn flexfec_pt_sent() -> u8 {
++    let (mut l, mut r) = direct_pair(true);
++    let mid: Mid = "p".into();
++    let (ssrc, repair): (Ssrc, Ssrc) = (0x99.into(), 0x98.into());
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, None, mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, None, mid, None);
++    let wallclock = l.start + l.duration();
++    let write = RtpWrite::new(VP8.into(), SeqNo::from(1), 0, wallclock, vec![1; 100]);
++    l.direct_api()
++        .stream_tx(&ssrc)
++        .unwrap()
++        .write_rtp(write.marker(true));
++    settle(&mut l, &mut r, &mut pass);
++    pump(&mut l, &mut r, SETTLE, &mut pass).unwrap();
++    sent(&l)
++        .iter()
++        .find(|(h, _)| h.ssrc == repair)
++        .map(|(h, _)| *h.payload_type)
++        .expect("repair packets on the repair stream")
++}
++
++/// Sends source packets and repair packets written by hand from what was actually sent,
++/// the way another RFC 8627 sender would, to a str0m receiver.
++struct Kat {
++    l: TestRtc,
++    r: TestRtc,
++    pt: u8,
++    seq: HashMap<Ssrc, u64>,
++    fec_seq: u64,
++    frame: u64,
++}
++
++const A: u32 = 0xa1;
++const B: u32 = 0xb2;
++const FEC: u32 = 0xfec;
++
++impl Kat {
++    fn new() -> Kat {
++        let pt = flexfec_pt_sent();
++        // The sender has no FlexFEC of its own: to it the repair packets it writes are of a
++        // payload type like any other.
++        let mut sender = vp8(Rtc::builder().set_rtp_mode(true), false, false);
++        sender.codec_config().add_config(
++            pt.into(),
++            None,
++            Codec::Vp9,
++            Frequency::NINETY_KHZ,
++            None,
++            FormatParams::default(),
++        );
++        let receiver = vp8(Rtc::builder().set_rtp_mode(true), false, true);
++        let now = Instant::now();
++        let (mut l, mut r) = connect_l_r_with_rtc(sender.build(now), receiver.build(now));
++        for (mid, ssrc) in [("a", A), ("b", B)] {
++            l.direct_api().declare_media(mid.into(), MediaKind::Video);
++            r.direct_api().declare_media(mid.into(), MediaKind::Video);
++            l.direct_api()
++                .declare_stream_tx(ssrc.into(), None, mid.into(), None);
++            r.direct_api()
++                .expect_stream_rx(ssrc.into(), None, mid.into(), None);
++        }
++        // The repair stream has an m-line of its own.
++        l.direct_api().declare_media("f".into(), MediaKind::Video);
++        r.direct_api().declare_media("f".into(), MediaKind::Video);
++        l.direct_api()
++            .declare_stream_tx(FEC.into(), None, "f".into(), None);
++        Kat {
++            l,
++            r,
++            pt,
++            seq: [(A.into(), 40_000), (B.into(), 9_000)].into(),
++            fec_seq: 1,
++            frame: 0,
++        }
++    }
++
++    /// Sends a frame of `count` packets on `ssrc`, losing those at `lost`, and returns the
++    /// packets exactly as sent.
++    fn send(&mut self, ssrc: u32, count: u64, lost: &[u64]) -> Result<Vec<Vec<u8>>, RtcError> {
++        let ssrc: Ssrc = ssrc.into();
++        self.frame += 1;
++        let first = self.seq[&ssrc];
++        let lost: HashSet<u16> = lost.iter().map(|i| (first + i) as u16).collect();
++        let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++            Some(w) if is_l && w.ssrc == *ssrc && lost.contains(&w.seq) => Fate::Drop,
++            _ => Fate::Pass,
++        };
++        for i in 0..count {
++            let s = first + i;
++            let payload: Vec<u8> = (0..(40 + (s % 90) as usize))
++                .map(|b| (b as u64 * 3 + s) as u8)
++                .collect();
++            let wallclock = self.l.start + self.l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(s),
++                (self.frame * 3000) as u32,
++                wallclock,
++                payload,
++            );
++            self.l
++                .direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == count - 1));
++            settle(&mut self.l, &mut self.r, &mut net);
++        }
++        self.seq.insert(ssrc, first + count);
++        pump(&mut self.l, &mut self.r, FRAME, &mut net)?;
++        let packets: Vec<Vec<u8>> = sent(&self.l)
++            .into_iter()
++            .filter(|(h, _)| h.ssrc == ssrc)
++            .map(|(_, b)| b)
++            .collect();
++        Ok(packets[packets.len() - count as usize..].to_vec())
++    }
++
++    fn repair(&mut self, csrcs: &[u32], payload: Vec<u8>) -> Result<(), RtcError> {
++        let wallclock = self.l.start + self.l.duration();
++        let write = RtpWrite::new(
++            self.pt.into(),
++            SeqNo::from(self.fec_seq),
++            0,
++            wallclock,
++            payload,
++        );
++        self.l
++            .direct_api()
++            .stream_tx(&FEC.into())
++            .unwrap()
++            .write_rtp(write.csrc(csrcs));
++        self.fec_seq += 1;
++        settle(&mut self.l, &mut self.r, &mut pass);
++        pump(&mut self.l, &mut self.r, FRAME, &mut pass)
++    }
++
++    /// Asserts that `packets` were delivered, as sent, once everything has settled.
++    fn assert_delivered(&mut self, packets: &[&Vec<u8>], what: &str) {
++        pump(&mut self.l, &mut self.r, SETTLE, &mut pass).expect("settling");
++        let got = rtp_packets(&self.r);
++        for p in packets {
++            let w = wire(p).unwrap();
++            let d = got
++                .iter()
++                .find(|g| *g.header.ssrc == w.ssrc && *g.seq_no as u16 == w.seq)
++                .unwrap_or_else(|| panic!("{what}: packet {} of {:x} not rebuilt", w.seq, w.ssrc));
++            assert_eq!(&d.payload[..], payload_of(p), "{what}: payload");
++            assert_eq!(d.header.timestamp, w.ts, "{what}: timestamp");
++            assert_eq!(d.header.marker, w.marker, "{what}: marker");
++        }
++    }
++}
++
++fn refs(v: &[Vec<u8>]) -> Vec<&[u8]> {
++    v.iter().map(|p| p.as_slice()).collect()
++}
++
++#[test]
++fn every_rfc_8627_layout_is_rebuilt_from() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++    let mut k = Kat::new();
++
++    // Flexible masks of each length.
++    for (count, lost) in [(4_u64, 2_u64), (40, 30), (110, 105)] {
++        let p = k.send(A, count, &[lost])?;
++        let base = wire(&p[0]).unwrap().seq;
++        let offsets: Vec<u64> = (0..count).collect();
++        k.repair(&[A], flexible_repair(&[(base, offsets)], &refs(&p)))?;
++        k.assert_delivered(&[&p[lost as usize]], &format!("flexible mask over {count}"));
++    }
++
++    // A row.
++    let p = k.send(A, 5, &[3])?;
++    let base = wire(&p[0]).unwrap().seq;
++    k.repair(&[A], fixed_repair(base, 5, 0, &refs(&p)))?;
++    k.assert_delivered(&[&p[3]], "row");
++
++    // Rows and columns of a 3x3 block, where only both together recover the losses.
++    let p = k.send(A, 9, &[0, 1, 3])?;
++    let base = wire(&p[0]).unwrap().seq;
++    let r = refs(&p);
++    for row in 0..3 {
++        let rows = &r[3 * row..3 * row + 3];
++        k.repair(&[A], fixed_repair(base + 3 * row as u16, 3, 1, rows))?;
++    }
++    for col in 0..3 {
++        let cols = [r[col], r[col + 3], r[col + 6]];
++        k.repair(&[A], fixed_repair(base + col as u16, 3, 3, &cols))?;
++    }
++    k.assert_delivered(&[&p[0], &p[1], &p[3]], "rows and columns");
++
++    // A row repair that cannot be used yet, and a column repair after it. The column
++    // rebuilds a packet the row then needs to rebuild the other.
++    let p = k.send(A, 9, &[0, 1])?;
++    let base = wire(&p[0]).unwrap().seq;
++    let r = refs(&p);
++    k.repair(&[A], fixed_repair(base, 3, 1, &r[..3]))?;
++    k.repair(&[A], fixed_repair(base, 3, 3, &[r[0], r[3], r[6]]))?;
++    k.assert_delivered(&[&p[0], &p[1]], "a waiting row after a column");
++
++    // Three losses that no single repair packet leaves alone, but which the three repair
++    // packets together determine: every one of them is rebuilt.
++    let p = k.send(A, 4, &[0, 1, 2])?;
++    let base = wire(&p[0]).unwrap().seq;
++    let r = refs(&p);
++    k.repair(
++        &[A],
++        flexible_repair(&[(base, vec![0, 1, 3])], &[r[0], r[1], r[3]]),
++    )?;
++    k.repair(
++        &[A],
++        flexible_repair(&[(base, vec![1, 2, 3])], &[r[1], r[2], r[3]]),
++    )?;
++    k.repair(
++        &[A],
++        flexible_repair(&[(base, vec![0, 1, 2])], &[r[0], r[1], r[2]]),
++    )?;
++    k.assert_delivered(&[&p[0], &p[1], &p[2]], "repair packets combined");
++
++    // A retransmission. "The source packet SSRC is included in the FEC header for
++    // retransmissions, not in the RTP header CSRC list" (RFC 8627 §4.2.2.3).
++    let p = k.send(A, 2, &[0])?;
++    k.repair(&[], retransmission(&p[0]))?;
++    k.assert_delivered(&[&p[0]], "retransmission");
++
++    // One repair packet for two streams.
++    let pa = k.send(A, 2, &[])?;
++    let pb = k.send(B, 3, &[1])?;
++    let mut all = refs(&pa);
++    all.extend(refs(&pb));
++    let blocks = [
++        (wire(&pa[0]).unwrap().seq, vec![0, 1]),
++        (wire(&pb[0]).unwrap().seq, vec![0, 1, 2]),
++    ];
++    k.repair(&[A, B], flexible_repair(&blocks, &all))?;
++    k.assert_delivered(&[&pb[1]], "two streams");
++
++    // Nothing else was delivered.
++    let total: u64 = 4 + 40 + 110 + 5 + 9 + 9 + 4 + 2 + 2 + 3;
++    assert_eq!(rtp_packets(&k.r).len() as u64, total);
++    Ok(())
++}
++
++#[test]
++fn repair_packets_cover_the_media_and_not_its_resends() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    // RTX and FlexFEC together on the video m-line.
++    let (mut n, mid) = negotiated(
++        |c| vp8(c, true, true),
++        |c| vp8(c, true, true),
++        |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++    );
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).unwrap();
++
++    // Lose every repair packet and the second packet of each frame, so the receiver asks
++    // for those again and they are resent.
++    let mut index: HashMap<u32, u32> = HashMap::new();
++    let mut net = |is_l: bool, b: &[u8]| {
++        let Some(w) = wire(b) else { return Fate::Pass };
++        if !is_l {
++            return Fate::Pass;
++        }
++        if w.pt == pt {
++            return Fate::Drop;
++        }
++        if w.pt != VP8 {
++            return Fate::Pass;
++        }
++        let k = index.entry(w.ts).or_default();
++        *k += 1;
++        if *k == 2 { Fate::Drop } else { Fate::Pass }
++    };
++    for i in 0..20 {
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i as u64);
++        n.l.writer(mid)
++            .unwrap()
++            .write(VP8.into(), wallclock, time, frame_data(i, 3500))?;
++        settle(&mut n.l, &mut n.r, &mut net);
++        pump(&mut n.l, &mut n.r, FRAME, &mut net)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut net)?;
++
++    let all = sent(&n.l);
++    let media_ssrc = all
++        .iter()
++        .find(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, _)| h.ssrc)
++        .unwrap();
++    let resends = all
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8_RTX)
++        .count();
++    assert!(resends > 0, "lost packets were resent");
++
++    // Every repair packet is the XOR of the media packets its mask names, as they were
++    // first sent on the media stream: resends take no part in it.
++    let media: HashMap<u16, &Vec<u8>> = all
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8 && h.ssrc == media_ssrc)
++        .map(|(h, b)| (h.sequence_number, b))
++        .collect();
++    let mut repairs = 0;
++    for (h, bytes) in all.iter().filter(|(h, _)| *h.payload_type == pt) {
++        repairs += 1;
++        assert_eq!(h.csrc[0], *media_ssrc, "protects the media stream");
++        let (_, base, offsets, par) = parse_repair(payload_of(bytes));
++        let packets: Vec<&[u8]> = offsets
++            .iter()
++            .map(|o| media[&base.wrapping_add(*o as u16)].as_slice())
++            .collect();
++        let mut want = parity(&packets);
++        want[0] &= 0x3f;
++        assert_eq!(
++            par, want,
++            "repair packet {} protects only the media",
++            h.sequence_number
++        );
++    }
++    assert!(repairs > 0);
++    Ok(())
++}
++
++#[test]
++fn a_packet_that_came_in_a_resend_is_not_reported_lost() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    // RTX and FlexFEC together, over the Direct API.
++    let cfg = |c: RtcConfig| vp8(c.set_rtp_mode(true), true, true);
++    let now = Instant::now();
++    let (mut l, mut r) = connect_l_r_with_rtc(
++        cfg(Rtc::builder()).build(now),
++        cfg(Rtc::builder()).build(now),
++    );
++    let mid: Mid = "v".into();
++    let (ssrc, rtx, repair): (Ssrc, Ssrc, Ssrc) = (8181.into(), 8182.into(), 8183.into());
++    l.direct_api().declare_media(mid, MediaKind::Video);
++    r.direct_api().declare_media(mid, MediaKind::Video);
++    l.direct_api()
++        .declare_stream_tx(ssrc, Some(rtx), mid, None)
++        .set_fec_ssrc(Some(repair));
++    r.direct_api().expect_stream_rx(ssrc, Some(rtx), mid, None);
++
++    // Lose every repair packet, so that nothing is rebuilt, and the second packet of every
++    // fourth frame, never the first of the stream. The receiver asks for those again, and
++    // they arrive in resends.
++    let mut seq = 1000_u64;
++    let mut lost: Vec<u16> = vec![];
++    for frame in 0..24_u64 {
++        let lose = (frame % 4 == 2).then_some((seq + 1) as u16);
++        let mut net = |is_l: bool, b: &[u8]| match wire(b) {
++            Some(w) if is_l && w.ssrc == *repair => Fate::Drop,
++            Some(w) if is_l && w.ssrc == *ssrc && Some(w.seq) == lose => Fate::Drop,
++            _ => Fate::Pass,
++        };
++        for i in 0..4 {
++            let wallclock = l.start + l.duration();
++            let write = RtpWrite::new(
++                VP8.into(),
++                SeqNo::from(seq),
++                (frame * 3000) as u32,
++                wallclock,
++                vec![(seq % 200) as u8; 900],
++            );
++            l.direct_api()
++                .stream_tx(&ssrc)
++                .unwrap()
++                .write_rtp(write.marker(i == 3).nackable(true));
++            settle(&mut l, &mut r, &mut net);
++            seq += 1;
++        }
++        lost.extend(lose);
++        pump(&mut l, &mut r, Duration::from_millis(100), &mut net)?;
++    }
++    pump(&mut l, &mut r, SETTLE, &mut pass)?;
++
++    // Every lost packet was resent, and with the resends every packet arrived, once.
++    let resent: HashSet<u16> = sent(&l)
++        .iter()
++        .filter(|(h, _)| h.ssrc == rtx)
++        .map(|(_, b)| {
++            let p = payload_of(b);
++            u16::from_be_bytes([p[0], p[1]])
++        })
++        .collect();
++    assert!(!lost.is_empty());
++    for s in &lost {
++        assert!(resent.contains(s), "packet {s} resent");
++    }
++    let mut times: HashMap<u16, usize> = HashMap::new();
++    for p in rtp_packets(&r).iter().filter(|p| p.header.ssrc == ssrc) {
++        *times.entry(*p.seq_no as u16).or_default() += 1;
++    }
++    let want: HashSet<u16> = (1000..seq).map(|s| s as u16).collect();
++    assert_eq!(
++        times.keys().copied().collect::<HashSet<_>>(),
++        want,
++        "every packet"
++    );
++    assert!(
++        times.values().all(|n| *n == 1),
++        "each packet once: {times:?}"
++    );
++
++    // Only a rebuilt packet never counts as one that arrived over the network. These
++    // arrived, in resends, so the receiver reports none of the video's packets lost.
++    let block = last_report_block(&r, ssrc).expect("a report block for the video");
++    assert_eq!(block.packets_lost, 0, "video packets reported lost");
++    Ok(())
++}
++
++#[test]
++fn sent_repair_packets_follow_rfc_8627() -> Result<(), RtcError> {
++    init_log();
++    init_crypto_default();
++
++    let (mut n, mid) = negotiated(
++        |c| vp8(c, false, true),
++        |c| vp8(c, false, true),
++        |api| api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None),
++    );
++    let pt = flexfec_pt_in(sections(&n.answer, "video")[0]).unwrap();
++
++    for (i, size) in [300, 5000, 48_000, 70_000, 130_000, 900].iter().enumerate() {
++        let wallclock = n.l.start + n.l.duration();
++        let time = MediaTime::from_90khz(3000 * i as u64);
++        n.l.writer(mid)
++            .unwrap()
++            .write(VP8.into(), wallclock, time, frame_data(i, *size))?;
++        settle(&mut n.l, &mut n.r, &mut pass);
++        pump(&mut n.l, &mut n.r, FRAME, &mut pass)?;
++    }
++    pump(&mut n.l, &mut n.r, SETTLE, &mut pass)?;
++
++    let all = sent(&n.l);
++    let media: HashMap<u16, &Vec<u8>> = all
++        .iter()
++        .filter(|(h, _)| *h.payload_type == VP8)
++        .map(|(h, b)| (h.sequence_number, b))
++        .collect();
++    let media_ssrc = *all
++        .iter()
++        .find(|(h, _)| *h.payload_type == VP8)
++        .unwrap()
++        .0
++        .ssrc;
++
++    let mut covered: HashSet<u16> = HashSet::new();
++    let mut repairs = 0;
++    for (h, bytes) in all.iter().filter(|(h, _)| *h.payload_type == pt) {
++        repairs += 1;
++        assert_eq!(h.csrc_count, 1);
++        assert_eq!(h.csrc[0], media_ssrc);
++        let (variant, base, offsets, par) = parse_repair(payload_of(bytes));
++        assert_eq!(variant, 0, "R=0, F=0: the flexible mask");
++        let protected: Vec<u16> = offsets
++            .iter()
++            .map(|o| base.wrapping_add(*o as u16))
++            .collect();
++        let packets: Vec<&[u8]> = protected.iter().map(|s| media[s].as_slice()).collect();
++        let mut want = parity(&packets);
++        // The two bits that carry R and F in a repair packet are not part of the parity.
++        want[0] &= 0x3f;
++        assert_eq!(par, want, "the XOR of what it protects");
++
++        // A repair packet over packets of one frame is what lets the rest of that frame
++        // rebuild any one of them.
++        let ts: HashSet<u32> = packets.iter().map(|p| wire(p).unwrap().ts).collect();
++        if ts.len() == 1 {
++            covered.extend(protected);
++        }
++    }
++    assert!(repairs > 0);
++
++    // Each repair packet's RTP timestamp follows the time it was sent (RFC 8627 §4.2.1).
++    let times: Vec<(Instant, u32)> = sent_at(&n.l)
++        .into_iter()
++        .filter(|(_, h)| *h.payload_type == pt)
++        .map(|(t, h)| (t, h.timestamp))
++        .collect();
++    for w in times.windows(2) {
++        assert!(
++            not_before(w[0].1, w[1].1),
++            "repair timestamps go back: {:?}",
++            w
++        );
++    }
++    let (first, last) = (times[0], times[times.len() - 1]);
++    let elapsed = last.0.duration_since(first.0).as_millis() as i64;
++    let advanced = last.1.wrapping_sub(first.1) as i64;
++    assert!(elapsed >= 100, "repair packets sent over time");
++    assert!(
++        (advanced - 90 * elapsed).abs() <= 90 * 10,
++        "repair timestamps advanced {advanced} in {elapsed} ms"
++    );
++    let unprotected: Vec<_> = media.keys().filter(|s| !covered.contains(s)).collect();
++    assert!(
++        unprotected.is_empty(),
++        "every media packet is protected: {unprotected:?}"
++    );
++    Ok(())
++}

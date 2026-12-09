@@ -1,0 +1,3131 @@
+diff --git a/crates/fe/tests/range_patterns_7d2e19.rs b/crates/fe/tests/range_patterns_7d2e19.rs
+new file mode 100644
+index 000000000..01644210d
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19.rs
+@@ -0,0 +1,774 @@
++use std::{
++    fs,
++    path::{Path, PathBuf},
++    process::Command,
++};
++
++use tempfile::TempDir;
++
++const RUNTIME_FIXTURES: &[&str] = &[
++    "unsigned_7d2e19.fe",
++    "signed_7d2e19.fe",
++    "bounds_7d2e19.fe",
++    "nested_7d2e19.fe",
++    "conditional_7d2e19.fe",
++    "consts_7d2e19.fe",
++    "binding_7d2e19.fe",
++    "alternatives_7d2e19.fe",
++];
++
++fn fixture(name: &str) -> PathBuf {
++    Path::new(::std::env!("CARGO_MANIFEST_DIR"))
++        .join("tests/range_patterns_7d2e19")
++        .join(name)
++}
++
++fn fe(args: &[&str]) -> (bool, String) {
++    let output = Command::new(::std::env!("CARGO_BIN_EXE_fe"))
++        .args(args)
++        .env("NO_COLOR", "1")
++        .output()
++        .expect("fe runs");
++    let text = ::std::format!(
++        "{}{}",
++        String::from_utf8_lossy(&output.stdout),
++        String::from_utf8_lossy(&output.stderr)
++    );
++    (output.status.success(), text)
++}
++
++fn copy_fixture(dir: &TempDir, name: &str) -> PathBuf {
++    let path = dir.path().join(name);
++    fs::copy(fixture(name), &path).expect("fixture copies");
++    path
++}
++
++fn test_count(path: &Path) -> usize {
++    fs::read_to_string(path)
++        .expect("fixture reads")
++        .lines()
++        .filter(|line| line.trim() == "#[test]")
++        .count()
++}
++
++fn only_the_false_assertion_fails(output: &str, passing: usize) -> bool {
++    let failures = output.split("failures:").nth(1).unwrap_or_default();
++    output.contains(&::std::format!("{passing} passed; 1 failed"))
++        && failures.contains("false_assertion_fails")
++}
++
++fn run_fixture(name: &str, backend: Option<&str>) {
++    let dir = TempDir::new().unwrap();
++    let path = copy_fixture(&dir, name);
++    let passing = test_count(&path) - 1;
++    let path_arg = path.to_str().unwrap();
++    let mut args = ::std::vec!["test", "--jobs", "1"];
++    if let Some(backend) = backend {
++        args.extend(["--backend", backend]);
++    }
++    args.push(path_arg);
++    let (_, output) = fe(&args);
++    ::std::assert!(
++        only_the_false_assertion_fails(&output, passing),
++        "`fe {}` should pass {passing} tests and fail only `false_assertion_fails`:\n{output}",
++        args.join(" ")
++    );
++}
++
++const ALL_BACKENDS: &[Option<&str>] = &[None, Some("native"), Some("wasm")];
++
++fn check_source(source: &str) -> (bool, String) {
++    let dir = TempDir::new().unwrap();
++    let path = dir.path().join("case.fe");
++    fs::write(&path, source).unwrap();
++    fe(&["check", path.to_str().unwrap()])
++}
++
++fn assert_accepted(cases: &[(&str, String)]) {
++    let rejected: Vec<_> = cases
++        .iter()
++        .filter_map(|(name, source)| {
++            let (ok, output) = check_source(source);
++            (!ok).then(|| ::std::format!("{name}:\n{source}\n{output}"))
++        })
++        .collect();
++    ::std::assert!(
++        rejected.is_empty(),
++        "expected these programs to check:\n{}",
++        rejected.join("\n")
++    );
++}
++
++fn assert_rejected(cases: &[(&str, String)]) {
++    let accepted: Vec<_> = cases
++        .iter()
++        .filter_map(|(name, source)| {
++            let (ok, output) = check_source(source);
++            let crashed = output.contains("panicked at") || output.contains("RUST_BACKTRACE");
++            (ok || crashed).then(|| ::std::format!("{name}:\n{source}\n{output}"))
++        })
++        .collect();
++    ::std::assert!(
++        accepted.is_empty(),
++        "expected these programs to be rejected with a diagnostic:\n{}",
++        accepted.join("\n")
++    );
++}
++
++fn diagnostic_lines(output: &str) -> Vec<usize> {
++    output
++        .split("case.fe:")
++        .skip(1)
++        .filter_map(|rest| rest.split(':').next()?.parse().ok())
++        .collect()
++}
++
++fn assert_reported_at(cases: &[(&str, String, usize)]) {
++    let missed: Vec<_> = cases
++        .iter()
++        .filter_map(|(name, source, line)| {
++            let (_, output) = check_source(source);
++            let crashed = output.contains("panicked at") || output.contains("RUST_BACKTRACE");
++            (crashed || !diagnostic_lines(&output).contains(line)).then(|| {
++                ::std::format!("{name}: nothing reported on line {line}\n{source}\n{output}")
++            })
++        })
++        .collect();
++    ::std::assert!(
++        missed.is_empty(),
++        "expected a diagnostic on the given line:\n{}",
++        missed.join("\n")
++    );
++}
++
++fn func(ty: &str, ret: &str, body: &str) -> String {
++    ::std::format!("fn f(_ x: {ty}) -> {ret} {{\n{body}\n}}\n")
++}
++
++fn inferred_u8_match(arms: &str) -> String {
++    ::std::format!(
++        "fn f() -> u8 {{\n    let x = 5\n    let r = match x {{\n{arms}\n    }}\n    let y: u8 = x\n    r + y\n}}\n"
++    )
++}
++
++fn match_arms(ty: &str, arms: &str) -> String {
++    func(ty, "u8", &::std::format!("    match x {{\n{arms}\n    }}"))
++}
++
++#[test]
++fn unsigned_ranges_run_on_the_evm_7d2e19() {
++    run_fixture("unsigned_7d2e19.fe", None);
++}
++
++#[test]
++fn signed_ranges_run_on_the_evm_7d2e19() {
++    run_fixture("signed_7d2e19.fe", None);
++}
++
++#[test]
++fn constant_and_byte_bounds_run_on_the_evm_7d2e19() {
++    run_fixture("bounds_7d2e19.fe", None);
++}
++
++#[test]
++fn nested_ranges_run_on_the_evm_7d2e19() {
++    run_fixture("nested_7d2e19.fe", None);
++}
++
++#[test]
++fn conditional_ranges_run_on_the_evm_7d2e19() {
++    run_fixture("conditional_7d2e19.fe", None);
++}
++
++#[test]
++fn ranges_in_constant_evaluation_run_on_the_evm_7d2e19() {
++    run_fixture("consts_7d2e19.fe", None);
++}
++
++#[test]
++fn at_bindings_run_on_the_evm_7d2e19() {
++    run_fixture("binding_7d2e19.fe", None);
++}
++
++#[test]
++fn alternative_bindings_run_on_the_evm_7d2e19() {
++    run_fixture("alternatives_7d2e19.fe", None);
++}
++
++#[test]
++fn contract_storage_matches_ranges_on_the_evm_7d2e19() {
++    run_fixture("storage_7d2e19.fe", None);
++}
++
++#[test]
++fn ref_and_mut_alternatives_reach_contract_fields_7d2e19() {
++    run_fixture("stored_alternatives_7d2e19.fe", None);
++}
++
++#[test]
++fn unsigned_ranges_run_natively_7d2e19() {
++    run_fixture("unsigned_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn signed_ranges_run_natively_7d2e19() {
++    run_fixture("signed_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn constant_and_byte_bounds_run_natively_7d2e19() {
++    run_fixture("bounds_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn nested_ranges_run_natively_7d2e19() {
++    run_fixture("nested_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn conditional_ranges_run_natively_7d2e19() {
++    run_fixture("conditional_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn ranges_in_constant_evaluation_run_natively_7d2e19() {
++    run_fixture("consts_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn at_bindings_run_natively_7d2e19() {
++    run_fixture("binding_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn alternative_bindings_run_natively_7d2e19() {
++    run_fixture("alternatives_7d2e19.fe", Some("native"));
++}
++
++#[test]
++fn unsigned_ranges_run_on_wasm_7d2e19() {
++    run_fixture("unsigned_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn signed_ranges_run_on_wasm_7d2e19() {
++    run_fixture("signed_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn constant_and_byte_bounds_run_on_wasm_7d2e19() {
++    run_fixture("bounds_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn nested_ranges_run_on_wasm_7d2e19() {
++    run_fixture("nested_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn conditional_ranges_run_on_wasm_7d2e19() {
++    run_fixture("conditional_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn ranges_in_constant_evaluation_run_on_wasm_7d2e19() {
++    run_fixture("consts_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn at_bindings_run_on_wasm_7d2e19() {
++    run_fixture("binding_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn alternative_bindings_run_on_wasm_7d2e19() {
++    run_fixture("alternatives_7d2e19.fe", Some("wasm"));
++}
++
++#[test]
++fn ref_and_mut_alternatives_in_if_let_7d2e19() {
++    for backend in ALL_BACKENDS {
++        run_fixture("accesses_if_let_7d2e19.fe", *backend);
++    }
++}
++
++#[test]
++fn ref_and_mut_alternatives_in_let_else_7d2e19() {
++    for backend in ALL_BACKENDS {
++        run_fixture("accesses_let_else_7d2e19.fe", *backend);
++    }
++}
++
++#[test]
++fn ref_and_mut_alternatives_in_let_7d2e19() {
++    for backend in ALL_BACKENDS {
++        run_fixture("accesses_let_7d2e19.fe", *backend);
++    }
++}
++
++#[test]
++fn ref_and_mut_alternatives_in_while_let_7d2e19() {
++    for backend in ALL_BACKENDS {
++        run_fixture("accesses_while_let_7d2e19.fe", *backend);
++    }
++}
++
++fn all_u8_literal_arms(extra: &str) -> String {
++    let arms: Vec<String> = (0..=255u32)
++        .map(|value| ::std::format!("        {value} => {},", value % 7))
++        .collect();
++    match_arms("u8", &::std::format!("{}\n{extra}", arms.join("\n")))
++}
++
++#[test]
++fn integer_matches_covering_every_value_need_no_wildcard_7d2e19() {
++    let max_u256 = ::std::format!("0x{}", "f".repeat(64));
++    let half_u256 = ::std::format!("0x8{}", "0".repeat(63));
++    let min_i256 = ::std::format!("-0x8{}", "0".repeat(63));
++    assert_accepted(&[
++        (
++            "u8 halves",
++            match_arms("u8", "        0..=127 => 1,\n        128..=255 => 2,"),
++        ),
++        (
++            "u8 half-open",
++            match_arms("u8", "        ..=99 => 1,\n        100.. => 2,"),
++        ),
++        (
++            "u16 exclusive",
++            match_arms(
++                "u16",
++                "        0..1000 => 1,\n        1000..65535 => 2,\n        65535 => 3,",
++            ),
++        ),
++        (
++            "i8 around zero",
++            match_arms(
++                "i8",
++                "        ..=-1 => 1,\n        0 => 2,\n        1.. => 3,",
++            ),
++        ),
++        (
++            "i64 negative literals",
++            match_arms(
++                "i64",
++                "        -9223372036854775808..=-1 => 1,\n        0..=9223372036854775807 => 2,",
++            ),
++        ),
++        (
++            "u256 halves",
++            match_arms(
++                "u256",
++                &::std::format!(
++                    "        0..{half_u256} => 1,\n        {half_u256}..={max_u256} => 2,"
++                ),
++            ),
++        ),
++        (
++            "i256 halves",
++            match_arms(
++                "i256",
++                &::std::format!("        {min_i256}..0 => 1,\n        0.. => 2,"),
++            ),
++        ),
++        (
++            "overlapping alternatives",
++            match_arms("u8", "        0..=200 | 150..=255 => 1,"),
++        ),
++        (
++            "literals between ranges",
++            match_arms(
++                "u8",
++                "        0 => 1,\n        1..=254 => 2,\n        255 => 3,",
++            ),
++        ),
++        (
++            "tuple of bool and u8",
++            match_arms(
++                "(bool, u8)",
++                "        (true, _) => 1,\n        (false, 0..=9) => 2,\n        (false, 10..) => 3,",
++            ),
++        ),
++        (
++            "option payload",
++            match_arms(
++                "Option<u16>",
++                "        Option::None => 1,\n        Option::Some(0..1000) => 2,\n        Option::Some(1000..) => 3,",
++            ),
++        ),
++        (
++            "bindings covering the type",
++            match_arms(
++                "u8",
++                "        low @ ..=127 => low,\n        high @ 128.. => high - 128,",
++            ),
++        ),
++        ("every u8 literal", all_u8_literal_arms("")),
++        (
++            "halves of a u8 inferred later",
++            inferred_u8_match("        0..=127 => 1,\n        128..=255 => 2,"),
++        ),
++    ]);
++    assert_rejected(&[
++        (
++            "u8 halves missing 128",
++            match_arms("u8", "        0..=127 => 1,\n        129..=255 => 2,"),
++        ),
++        (
++            "u8 half-open missing 100",
++            match_arms("u8", "        ..=99 => 1,\n        101.. => 2,"),
++        ),
++        (
++            "u16 exclusive missing the top",
++            match_arms("u16", "        0..1000 => 1,\n        1000..65535 => 2,"),
++        ),
++        (
++            "i8 missing -1",
++            match_arms("i8", "        ..=-2 => 1,\n        0.. => 2,"),
++        ),
++        (
++            "u256 missing the top",
++            match_arms("u256", &::std::format!("        0..{max_u256} => 1,")),
++        ),
++        (
++            "tuple missing (false, 10)",
++            match_arms(
++                "(bool, u8)",
++                "        (true, _) => 1,\n        (false, 0..=9) => 2,\n        (false, 11..) => 3,",
++            ),
++        ),
++        (
++            "option payload missing 1000",
++            match_arms(
++                "Option<u16>",
++                "        Option::None => 1,\n        Option::Some(0..1000) => 2,\n        Option::Some(1001..) => 3,",
++            ),
++        ),
++        (
++            "bindings missing 127",
++            match_arms(
++                "u8",
++                "        low @ ..=126 => low,\n        high @ 128.. => high - 128,",
++            ),
++        ),
++        (
++            "every u8 literal but 255",
++            match_arms(
++                "u8",
++                &(0..255u32)
++                    .map(|value| ::std::format!("        {value} => 1,"))
++                    .collect::<Vec<_>>()
++                    .join("\n"),
++            ),
++        ),
++        (
++            "halves of a u8 inferred later missing 128",
++            inferred_u8_match("        0..=127 => 1,\n        129..=255 => 2,"),
++        ),
++    ]);
++}
++
++#[test]
++fn arms_already_covered_are_unreachable_7d2e19() {
++    assert_reported_at(&[
++        (
++            "range inside an earlier range",
++            match_arms(
++                "u8",
++                "        0..=10 => 1,\n        3..=7 => 2,\n        _ => 3,",
++            ),
++            4,
++        ),
++        (
++            "wildcard after full coverage",
++            match_arms(
++                "i8",
++                "        ..=-1 => 1,\n        0.. => 2,\n        _ => 3,",
++            ),
++            5,
++        ),
++        (
++            "literal inside an earlier or-pattern",
++            match_arms(
++                "u16",
++                "        1..=9 | 20..=29 => 1,\n        25 => 2,\n        _ => 3,",
++            ),
++            4,
++        ),
++        (
++            "payload inside an earlier range",
++            match_arms(
++                "Option<u8>",
++                "        Option::Some(0..=9) => 1,\n        Option::Some(5) => 2,\n        _ => 3,",
++            ),
++            4,
++        ),
++        (
++            "range covered by two earlier ranges",
++            match_arms(
++                "u32",
++                "        0..100 => 1,\n        100..=200 => 2,\n        50..150 => 3,\n        _ => 4,",
++            ),
++            5,
++        ),
++        (
++            "binding inside an earlier binding",
++            match_arms(
++                "u8",
++                "        a @ 0..=50 => a,\n        b @ 10..=20 => b,\n        _ => 3,",
++            ),
++            4,
++        ),
++        (
++            "wildcard after every u8 literal",
++            all_u8_literal_arms("        _ => 9,"),
++            259,
++        ),
++        (
++            "range inside an earlier range of an integer inferred later",
++            inferred_u8_match("        0..=100 => 1,\n        5..=9 => 3,\n        _ => 2,"),
++            5,
++        ),
++    ]);
++    assert_accepted(&[
++        (
++            "range reaching past an earlier range of an integer inferred later",
++            inferred_u8_match("        0..=100 => 1,\n        95..=120 => 3,\n        _ => 2,"),
++        ),
++        (
++            "range reaching past an earlier range",
++            match_arms(
++                "u8",
++                "        0..=10 => 1,\n        3..=12 => 2,\n        _ => 3,",
++            ),
++        ),
++        (
++            "ranges sharing one bound",
++            match_arms(
++                "i8",
++                "        ..=0 => 1,\n        0..=5 => 2,\n        _ => 3,",
++            ),
++        ),
++        (
++            "range with a gap left by two earlier ranges",
++            match_arms(
++                "u32",
++                "        0..100 => 1,\n        101..=200 => 2,\n        50..150 => 3,\n        _ => 4,",
++            ),
++        ),
++    ]);
++}
++
++#[test]
++fn irrefutable_patterns_accept_ranges_covering_their_type_7d2e19() {
++    assert_accepted(&[
++        (
++            "let with a full u8 range",
++            func("(u8, u8)", "u8", "    let (a, 0..=255) = x\n    a"),
++        ),
++        (
++            "let with a half-open i8 range",
++            func("i8", "u8", "    let ..=127 = x\n    1"),
++        ),
++        (
++            "let with full ranges on both sides",
++            func("(u16, i16)", "u8", "    let (0.., -32768..) = x\n    1"),
++        ),
++        (
++            "let binding a full range",
++            func("u8", "u8", "    let all @ 0.. = x\n    all"),
++        ),
++        (
++            "parameter with a full range",
++            "fn f(_ (a, 0..=255): (u8, u8)) -> u8 {\n    a\n}\n".to_string(),
++        ),
++        (
++            "let with a full range of an integer inferred later",
++            "fn f() -> u8 {\n    let x = 5\n    let all @ 0..=255 = x\n    let y: u8 = x\n    all + y\n}\n"
++                .to_string(),
++        ),
++    ]);
++    assert_rejected(&[
++        (
++            "let with a partial u8 range",
++            func("(u8, u8)", "u8", "    let (a, 1..) = x\n    a"),
++        ),
++        (
++            "let with a partial i8 range",
++            func("i8", "u8", "    let ..=126 = x\n    1"),
++        ),
++        (
++            "let binding a partial range",
++            func("u8", "u8", "    let some @ 1.. = x\n    some"),
++        ),
++        (
++            "parameter with a partial range",
++            "fn f(_ (a, 0..255): (u8, u8)) -> u8 {\n    a\n}\n".to_string(),
++        ),
++        (
++            "let with a partial range of an integer inferred later",
++            "fn f() -> u8 {\n    let x = 5\n    let some @ 1..=255 = x\n    let y: u8 = x\n    some + y\n}\n"
++                .to_string(),
++        ),
++    ]);
++}
++
++#[test]
++fn invalid_ranges_are_rejected_7d2e19() {
++    assert_accepted(&[(
++        "valid neighbours",
++        "const SMALL: u8 = 9\n\nstruct Window {\n    lo: u8,\n}\n\nfn f(_ x: u8, _ s: i8, _ w: Window, _ wide: u16) -> u8 {\n    let a = match x {\n        5..6 => 1,\n        3..=9 => 2,\n        0..=255 => 3,\n    }\n    let b = match x {\n        b'a'..=b'z' => 1,\n        0..=SMALL => 2,\n        _ => 3,\n    }\n    let c = match s {\n        -128..=-2 => 1,\n        -1 => 2,\n        _ => 3,\n    }\n    let d = match w {\n        Window { lo: 0..=5 } => 1,\n        _ => 2,\n    }\n    let e = match wide {\n        256..=1000 => 1,\n        _ => 2,\n    }\n    a + b + c + d + e\n}\n\nfn g() -> u8 {\n    let x = 5\n    let r = match x {\n        0..=9 => 1,\n        _ => 2,\n    }\n    let y: u8 = x\n    r + y\n}\n"
++            .to_string(),
++    )]);
++    assert_rejected(&[
++        (
++            "empty exclusive range",
++            match_arms("u8", "        5..5 => 1,\n        _ => 2,"),
++        ),
++        (
++            "empty inclusive range",
++            match_arms("u8", "        9..=3 => 1,\n        _ => 2,"),
++        ),
++        (
++            "bound above the type",
++            match_arms("u8", "        0..=256 => 1,\n        _ => 2,"),
++        ),
++        (
++            "negative bound on an unsigned type",
++            match_arms("u8", "        -1..=5 => 1,\n        _ => 2,"),
++        ),
++        (
++            "bound below a signed type",
++            match_arms("i8", "        -129..=0 => 1,\n        _ => 2,"),
++        ),
++        (
++            "negative literal on an unsigned type",
++            match_arms("u16", "        -1 => 1,\n        _ => 2,"),
++        ),
++        (
++            "range on a bool",
++            match_arms("bool", "        false..=true => 1,"),
++        ),
++        (
++            "range on a struct",
++            "struct Window {\n    lo: u8,\n}\n\nfn f(_ w: Window) -> u8 {\n    match w {\n        0..=5 => 1,\n        _ => 2,\n    }\n}\n"
++                .to_string(),
++        ),
++        (
++            "constant of another type",
++            ::std::format!(
++                "const BIG: u16 = 300\n\n{}",
++                match_arms("u8", "        0..=BIG => 1,\n        _ => 2,")
++            ),
++        ),
++        (
++            "byte literal on a wider type",
++            match_arms("u16", "        b'a'..=b'z' => 1,\n        _ => 2,"),
++        ),
++        (
++            "local value as a bound",
++            func(
++                "u8",
++                "u8",
++                "    let limit: u8 = 5\n    match x {\n        0..=limit => 1,\n        _ => 2,\n    }",
++            ),
++        ),
++        (
++            "string literal bound",
++            match_arms("u8", "        \"a\"..=\"z\" => 1,\n        _ => 2,"),
++        ),
++    ]);
++}
++
++#[test]
++fn at_patterns_bind_one_name_7d2e19() {
++    assert_accepted(&[(
++        "valid neighbours",
++        "const LIMIT: u8 = 9\n\nfn f(_ x: Option<u8>) -> u8 {\n    match x {\n        Option::Some(n @ 0..=LIMIT) => n,\n        whole @ Option::Some(_) => 1,\n        Option::None => 0,\n    }\n}\n"
++            .to_string(),
++    )]);
++    assert_rejected(&[
++        (
++            "names bound after `@`",
++            "fn f(_ x: Option<u8>) -> u8 {\n    match x {\n        whole @ Option::Some(n) => n,\n        Option::None => 0,\n    }\n}\n"
++                .to_string(),
++        ),
++        (
++            "names bound after `@` in a tuple",
++            "fn f(_ t: (u8, u8)) -> u8 {\n    let pair @ (a, _) = t\n    a\n}\n".to_string(),
++        ),
++        (
++            "a variant before `@`",
++            "enum E {\n    A,\n    B,\n}\n\nfn f(_ e: E) -> u8 {\n    match e {\n        E::A @ _ => 1,\n        _ => 2,\n    }\n}\n"
++                .to_string(),
++        ),
++    ]);
++}
++
++#[test]
++fn alternatives_bind_the_same_names_7d2e19() {
++    assert_accepted(&[
++        (
++            "a name in both alternatives",
++            match_arms("(u8, u8)", "        (x, 0) | (0, x) => x,\n        _ => 0,"),
++        ),
++        (
++            "a name in both variants of a let",
++            "enum E {\n    A(u8),\n    B(u8),\n}\n\nfn f(_ e: E) -> u8 {\n    let E::A(x) | E::B(x) = e\n    x\n}\n"
++                .to_string(),
++        ),
++    ]);
++    assert_rejected(&[
++        (
++            "a name missing from one alternative",
++            "enum E {\n    A(u8),\n    B,\n}\n\nfn f(_ e: E) -> u8 {\n    match e {\n        E::A(x) | E::B => x,\n    }\n}\n"
++                .to_string(),
++        ),
++        (
++            "different names",
++            match_arms("(u8, u8)", "        (x, 0) | (0, y) => x,\n        _ => 0,"),
++        ),
++        (
++            "a name missing from the last of three alternatives",
++            match_arms(
++                "(u8, u8, u8)",
++                "        (x, 0, 0) | (0, x, 0) | (0, 0, 0) => x,\n        _ => 0,",
++            ),
++        ),
++        (
++            "another name in the last of three alternatives",
++            match_arms(
++                "(u8, u8, u8)",
++                "        (x, 0, 0) | (0, x, 0) | (0, 0, y) => x,\n        _ => 0,",
++            ),
++        ),
++        (
++            "one name with two types",
++            "enum E {\n    A(u8),\n    B(bool),\n}\n\nfn f(_ e: E) -> u8 {\n    match e {\n        E::A(x) | E::B(x) => 1,\n    }\n}\n"
++                .to_string(),
++        ),
++    ]);
++}
++
++#[test]
++fn formatting_keeps_ranges_and_their_meaning_7d2e19() {
++    let dir = TempDir::new().unwrap();
++    for name in RUNTIME_FIXTURES {
++        let path = copy_fixture(&dir, name);
++        let path_arg = path.to_str().unwrap();
++        let (ok, output) = fe(&["fmt", path_arg]);
++        ::std::assert!(ok, "`fe fmt` failed on {name}:\n{output}");
++        let formatted = fs::read_to_string(&path).unwrap();
++        let (ok, output) = fe(&["fmt", "--check", path_arg]);
++        ::std::assert!(
++            ok,
++            "formatting {name} twice changed it again:\n{output}\n{formatted}"
++        );
++        let passing = test_count(&path) - 1;
++        let (_, output) = fe(&["test", "--jobs", "1", path_arg]);
++        ::std::assert!(
++            only_the_false_assertion_fails(&output, passing),
++            "formatted {name} no longer passes its tests:\n{output}\n{formatted}"
++        );
++    }
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/accesses_if_let_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/accesses_if_let_7d2e19.fe
+new file mode 100644
+index 000000000..4c1ddbf62
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/accesses_if_let_7d2e19.fe
+@@ -0,0 +1,54 @@
++use core::hint::black_box
++
++struct Pair {
++    a: u8,
++    b: u8,
++}
++
++fn read(_ p: Pair) -> u8 {
++    if let Pair { a: ref x, b: 0 } | Pair { a: 0, b: ref x } = p {
++        return x + 100
++    }
++    0
++}
++
++fn read_tuple(_ t: (u8, u8)) -> u8 {
++    if let (ref x, 0) | (0, ref x) = t {
++        return x
++    }
++    200
++}
++
++fn write(_ p: mut Pair) {
++    if let Pair { a: mut x, b: 0 } | Pair { a: 0, b: mut x } = p {
++        x += 5
++    }
++}
++
++#[test]
++fn if_let_reads_the_matched_place() {
++    assert(read(Pair { a: black_box(7), b: 0 }) == 107)
++    assert(read(Pair { a: 0, b: black_box(9) }) == 109)
++    assert(read(Pair { a: black_box(1), b: black_box(1) }) == 0)
++    assert(read_tuple((black_box(4), 0)) == 4)
++    assert(read_tuple((0, black_box(6))) == 6)
++    assert(read_tuple((black_box(2), black_box(3))) == 200)
++}
++
++#[test]
++fn if_let_writes_the_matched_place() {
++    var p = Pair { a: black_box(3), b: 0 }
++    write(mut p)
++    assert(p.a == 8 && p.b == 0)
++    var q = Pair { a: 0, b: black_box(4) }
++    write(mut q)
++    assert(q.a == 0 && q.b == 9)
++    var r = Pair { a: black_box(1), b: black_box(1) }
++    write(mut r)
++    assert(r.a == 1 && r.b == 1)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(read(Pair { a: 0, b: black_box(9) }) == 9)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/accesses_let_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/accesses_let_7d2e19.fe
+new file mode 100644
+index 000000000..b0ab863f3
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/accesses_let_7d2e19.fe
+@@ -0,0 +1,51 @@
++use core::hint::black_box
++
++enum Slot {
++    Left(u8),
++    Right(u8),
++}
++
++fn read(_ s: Slot) -> u8 {
++    let Slot::Left(ref v) | Slot::Right(ref v) = s
++    v + 1
++}
++
++fn write(_ s: mut Slot) {
++    let Slot::Left(mut v) | Slot::Right(mut v) = s
++    v += 3
++}
++
++fn left(_ s: Slot) -> u8 {
++    match s {
++        Slot::Left(v) => v,
++        Slot::Right(_) => 0,
++    }
++}
++
++fn right(_ s: Slot) -> u8 {
++    match s {
++        Slot::Left(_) => 0,
++        Slot::Right(v) => v,
++    }
++}
++
++#[test]
++fn let_reads_the_matched_place() {
++    assert(read(Slot::Left(black_box(4))) == 5)
++    assert(read(Slot::Right(black_box(8))) == 9)
++}
++
++#[test]
++fn let_writes_the_matched_place() {
++    var l = Slot::Left(black_box(6))
++    write(mut l)
++    assert(left(l) == 9)
++    var r = Slot::Right(black_box(6))
++    write(mut r)
++    assert(right(r) == 9)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(read(Slot::Right(black_box(8))) == 8)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/accesses_let_else_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/accesses_let_else_7d2e19.fe
+new file mode 100644
+index 000000000..43bcdd2bd
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/accesses_let_else_7d2e19.fe
+@@ -0,0 +1,45 @@
++use core::hint::black_box
++
++struct Pair {
++    a: u8,
++    b: u8,
++}
++
++fn read(_ p: Pair) -> u8 {
++    let Pair { a: ref x, b: 0 } | Pair { a: 0, b: ref x } = p else {
++        return 0
++    }
++    x + 100
++}
++
++fn write(_ p: mut Pair) {
++    let Pair { a: mut x, b: 0 } | Pair { a: 0, b: mut x } = p else {
++        return
++    }
++    x += 7
++}
++
++#[test]
++fn let_else_reads_the_matched_place() {
++    assert(read(Pair { a: black_box(7), b: 0 }) == 107)
++    assert(read(Pair { a: 0, b: black_box(9) }) == 109)
++    assert(read(Pair { a: black_box(1), b: black_box(1) }) == 0)
++}
++
++#[test]
++fn let_else_writes_the_matched_place() {
++    var p = Pair { a: black_box(2), b: 0 }
++    write(mut p)
++    assert(p.a == 9 && p.b == 0)
++    var q = Pair { a: 0, b: black_box(5) }
++    write(mut q)
++    assert(q.a == 0 && q.b == 12)
++    var r = Pair { a: black_box(1), b: black_box(1) }
++    write(mut r)
++    assert(r.a == 1 && r.b == 1)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(read(Pair { a: black_box(7), b: 0 }) == 7)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/accesses_while_let_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/accesses_while_let_7d2e19.fe
+new file mode 100644
+index 000000000..c01d455d9
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/accesses_while_let_7d2e19.fe
+@@ -0,0 +1,50 @@
++use core::hint::black_box
++
++struct Pair {
++    a: u8,
++    b: u8,
++}
++
++fn drain(_ p: mut Pair) -> u8 {
++    var steps: u8 = 0
++    while let Pair { a: mut x, b: 0 } | Pair { a: 0, b: mut x } = p {
++        if x == 0 {
++            return steps
++        }
++        x -= 1
++        steps += 1
++    }
++    steps + 100
++}
++
++fn first(_ p: Pair) -> u8 {
++    while let Pair { a: ref x, b: 0 } | Pair { a: 0, b: ref x } = p {
++        return x + 100
++    }
++    0
++}
++
++#[test]
++fn while_let_writes_the_matched_place() {
++    var p = Pair { a: 0, b: black_box(3) }
++    assert(drain(mut p) == 3)
++    assert(p.a == 0 && p.b == 0)
++    var q = Pair { a: black_box(2), b: 0 }
++    assert(drain(mut q) == 2)
++    assert(q.a == 0 && q.b == 0)
++    var r = Pair { a: black_box(1), b: black_box(1) }
++    assert(drain(mut r) == 100)
++}
++
++#[test]
++fn while_let_reads_the_matched_place() {
++    assert(first(Pair { a: 0, b: black_box(6) }) == 106)
++    assert(first(Pair { a: black_box(5), b: 0 }) == 105)
++    assert(first(Pair { a: black_box(1), b: black_box(1) }) == 0)
++}
++
++#[test]
++fn false_assertion_fails() {
++    var p = Pair { a: 0, b: black_box(3) }
++    assert(drain(mut p) == 0)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/alternatives_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/alternatives_7d2e19.fe
+new file mode 100644
+index 000000000..923f7803f
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/alternatives_7d2e19.fe
+@@ -0,0 +1,185 @@
++use core::hint::black_box
++
++enum Shape {
++    Circle(u16),
++    Square(u16),
++    Rect(u16, u16),
++    Point,
++}
++
++enum Either {
++    Left(u32),
++    Right(u32),
++}
++
++fn size(_ s: Shape) -> u16 {
++    match s {
++        Shape::Circle(r) | Shape::Square(r) => r,
++        Shape::Rect(w, h) => w + h,
++        Shape::Point => 0,
++    }
++}
++
++fn swapped(_ t: (u8, u8)) -> u8 {
++    match t {
++        (x, 0) | (0, x) => x,
++        (a, b) => a / 2 + b / 2,
++    }
++}
++
++fn bucket(_ v: u8) -> u16 {
++    match v {
++        n @ 1..=3 | n @ 7..=9 => n as u16 * 10,
++        n @ 200.. => n as u16,
++        _ => 0,
++    }
++}
++
++fn negative(_ p: (i8, i8)) -> i16 {
++    match p {
++        (n @ ..=-1, 0..) | (0.., n @ ..=-1) => n as i16,
++        (a, b) => a as i16 + b as i16,
++    }
++}
++
++fn nested(_ v: Option<(u8, u8)>) -> u8 {
++    match v {
++        Option::Some((x, 0) | (0, x)) => x,
++        Option::Some(_) => 100,
++        Option::None => 200,
++    }
++}
++
++fn conditional(_ s: Shape) -> u16 {
++    if let Shape::Circle(r) | Shape::Square(r) = s {
++        return r + 1000
++    }
++    7
++}
++
++fn otherwise(_ s: Shape) -> u16 {
++    let Shape::Circle(r) | Shape::Square(r) = s else {
++        return 0
++    }
++    r * 2
++}
++
++fn whole(_ e: Either) -> u32 {
++    let Either::Left(v) | Either::Right(v) = e
++    v + 1
++}
++
++fn parameter(_ (Either::Left(v) | Either::Right(v), k): (Either, u32)) -> u32 {
++    v * k
++}
++
++const fn folded(_ t: (u8, u8)) -> u8 {
++    match t {
++        (x, 0) | (0, x) => x,
++        _ => 0,
++    }
++}
++
++const FOLDED: u8 = folded((0, 9))
++
++enum Signal {
++    Red(u8),
++    Amber(u8),
++    Green(u8),
++    Off,
++}
++
++fn level(_ s: Signal) -> u8 {
++    match s {
++        Signal::Red(v) | Signal::Amber(v) | Signal::Green(v) => v,
++        Signal::Off => 0,
++    }
++}
++
++fn single(_ t: (u8, u8, u8)) -> u8 {
++    match t {
++        (y, 0, 0) | (0, y, 0) | (0, 0, y) => y + 1,
++        _ => 0,
++    }
++}
++
++fn spread(_ v: u8) -> u16 {
++    match v {
++        n @ 1..=2 | n @ 4..=5 | n @ 7..=8 | n @ 10..=11 => n as u16 * 3,
++        _ => 1,
++    }
++}
++
++const fn picked(_ t: (u8, u8, u8)) -> u8 {
++    match t {
++        (y, 0, 0) | (0, y, 0) | (0, 0, y) => y,
++        _ => 0,
++    }
++}
++
++const PICKED: u8 = picked((0, 0, 6))
++
++#[test]
++fn alternatives_share_names_in_match_arms() {
++    assert(size(Shape::Circle(black_box(5))) == 5)
++    assert(size(Shape::Square(black_box(6))) == 6)
++    assert(size(Shape::Rect(black_box(2), black_box(3))) == 5)
++    assert(size(Shape::Point) == 0)
++    assert(swapped((black_box(9), black_box(0))) == 9)
++    assert(swapped((black_box(0), black_box(4))) == 4)
++    assert(swapped((black_box(0), black_box(0))) == 0)
++    assert(swapped((black_box(4), black_box(6))) == 5)
++}
++
++#[test]
++fn alternatives_bind_with_at_and_ranges() {
++    assert(bucket(black_box(0)) == 0)
++    assert(bucket(black_box(2)) == 20)
++    assert(bucket(black_box(4)) == 0)
++    assert(bucket(black_box(9)) == 90)
++    assert(bucket(black_box(250)) == 250)
++    assert(negative((black_box(-3), black_box(5))) == -3)
++    assert(negative((black_box(5), black_box(-7))) == -7)
++    assert(negative((black_box(-1), black_box(-2))) == -3)
++    assert(negative((black_box(3), black_box(4))) == 7)
++    assert(nested(Option::Some((black_box(7), black_box(0)))) == 7)
++    assert(nested(Option::Some((black_box(0), black_box(8)))) == 8)
++    assert(nested(Option::Some((black_box(1), black_box(1)))) == 100)
++    assert(nested(Option::None) == 200)
++}
++
++#[test]
++fn alternatives_bind_outside_match() {
++    assert(conditional(Shape::Square(black_box(4))) == 1004)
++    assert(conditional(Shape::Point) == 7)
++    assert(otherwise(Shape::Circle(black_box(21))) == 42)
++    assert(otherwise(Shape::Rect(black_box(1), black_box(1))) == 0)
++    assert(whole(Either::Left(black_box(1))) == 2)
++    assert(whole(Either::Right(black_box(41))) == 42)
++    assert(parameter((Either::Right(black_box(6)), black_box(7))) == 42)
++    assert(parameter((Either::Left(black_box(2)), black_box(3))) == 6)
++    assert(FOLDED == 9)
++}
++
++#[test]
++fn alternatives_bind_across_more_than_two() {
++    assert(level(Signal::Red(black_box(1))) == 1)
++    assert(level(Signal::Amber(black_box(2))) == 2)
++    assert(level(Signal::Green(black_box(3))) == 3)
++    assert(level(Signal::Off) == 0)
++    assert(single((black_box(4), black_box(0), black_box(0))) == 5)
++    assert(single((black_box(0), black_box(6), black_box(0))) == 7)
++    assert(single((black_box(0), black_box(0), black_box(8))) == 9)
++    assert(single((black_box(1), black_box(1), black_box(1))) == 0)
++    assert(spread(black_box(2)) == 6)
++    assert(spread(black_box(5)) == 15)
++    assert(spread(black_box(8)) == 24)
++    assert(spread(black_box(11)) == 33)
++    assert(spread(black_box(3)) == 1)
++    assert(PICKED == 6)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(size(Shape::Square(black_box(6))) == 7)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/binding_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/binding_7d2e19.fe
+new file mode 100644
+index 000000000..6be554dc6
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/binding_7d2e19.fe
+@@ -0,0 +1,109 @@
++use core::hint::black_box
++
++struct Window {
++    lo: u32,
++    hi: u32,
++}
++
++fn describe(_ x: u8) -> u16 {
++    match x {
++        small @ 0..=9 => small as u16,
++        big @ 200.. => big as u16 * 2,
++        other => other as u16 + 500,
++    }
++}
++
++fn digit(_ t: (u8, u8)) -> u16 {
++    match t {
++        (d @ b'0'..=b'9', _) => (d - b'0') as u16,
++        (_, d @ b'0'..=b'9') => (d - b'0') as u16 + 10,
++        _ => 99,
++    }
++}
++
++fn payload(_ r: Option<u8>) -> u16 {
++    match r {
++        Option::Some(v @ 1..=5) => v as u16,
++        Option::Some(v @ 6..) => v as u16 * 2,
++        _ => 0,
++    }
++}
++
++fn window(_ w: Window) -> u32 {
++    match w {
++        Window { lo: low @ 0..=9, hi } => low * 1000 + hi,
++        Window { lo, .. } => lo,
++    }
++}
++
++fn signed(_ x: i32) -> i32 {
++    if let n @ 1.. = x {
++        return n
++    }
++    let m @ ..=-1 = x else {
++        return 0
++    }
++    m * 2
++}
++
++fn whole(_ pair: (u8, i8)) -> u16 {
++    let (a @ 0..=255, _) = pair
++    a as u16 + 1
++}
++
++const fn clamp(_ x: u8) -> u8 {
++    match x {
++        d @ 0..=9 => d,
++        _ => 9,
++    }
++}
++
++const SEVEN: u8 = clamp(7)
++const NINE: u8 = clamp(42)
++
++#[test]
++fn bindings_take_the_matched_value() {
++    assert(describe(black_box(0)) == 0)
++    assert(describe(black_box(9)) == 9)
++    assert(describe(black_box(10)) == 510)
++    assert(describe(black_box(199)) == 699)
++    assert(describe(black_box(200)) == 400)
++    assert(describe(black_box(255)) == 510)
++}
++
++#[test]
++fn bindings_inside_tuples_and_variants() {
++    assert(digit((black_box(b'7'), black_box(b'x'))) == 7)
++    assert(digit((black_box(b'x'), black_box(b'3'))) == 13)
++    assert(digit((black_box(b'x'), black_box(b'y'))) == 99)
++    assert(payload(Option::Some(black_box(5))) == 5)
++    assert(payload(Option::Some(black_box(6))) == 12)
++    assert(payload(Option::Some(black_box(0))) == 0)
++    assert(payload(Option::None) == 0)
++}
++
++#[test]
++fn bindings_inside_records() {
++    assert(window(Window { lo: black_box(4), hi: black_box(2) }) == 4002)
++    assert(window(Window { lo: black_box(10), hi: black_box(2) }) == 10)
++}
++
++#[test]
++fn bindings_in_conditional_and_irrefutable_patterns() {
++    assert(signed(black_box(5)) == 5)
++    assert(signed(black_box(-3)) == -6)
++    assert(signed(black_box(0)) == 0)
++    assert(whole((black_box(254), black_box(-1))) == 255)
++}
++
++#[test]
++fn bindings_in_constant_evaluation() {
++    assert(SEVEN == 7)
++    assert(NINE == 9)
++    assert(clamp(black_box(3)) == 3)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(describe(black_box(10)) == 10)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/bounds_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/bounds_7d2e19.fe
+new file mode 100644
+index 000000000..686c035cf
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/bounds_7d2e19.fe
+@@ -0,0 +1,103 @@
++use core::hint::black_box
++
++const LOW: u16 = 10
++const HIGH: u16 = 20
++const FLOOR: i32 = -50
++
++struct Limits {}
++
++impl Limits {
++    const TOP: u8 = 200
++    const WIDTH: u64 = 1000
++}
++
++mod caps {
++    pub const CAP: u64 = 5000
++}
++
++fn by_consts(_ x: u16) -> u8 {
++    match x {
++        LOW..=HIGH => 1,
++        0..LOW => 2,
++        _ => 3,
++    }
++}
++
++fn by_assoc(_ x: u8) -> u8 {
++    match x {
++        Limits::TOP.. => 1,
++        0..Limits::TOP => 2,
++    }
++}
++
++fn by_path(_ x: u64) -> u8 {
++    match x {
++        0..Limits::WIDTH => 1,
++        Limits::WIDTH..caps::CAP => 2,
++        caps::CAP..=caps::CAP => 3,
++        _ => 4,
++    }
++}
++
++fn by_floor(_ x: i32) -> u8 {
++    match x {
++        ..=FLOOR => 1,
++        FLOOR..0 => 2,
++        _ => 3,
++    }
++}
++
++fn by_bytes(_ c: u8) -> u8 {
++    match c {
++        b'0'..=b'9' => 1,
++        b'a'..=b'f' | b'A'..=b'F' => 2,
++        b'_' => 3,
++        _ => 4,
++    }
++}
++
++#[test]
++fn free_constants_bound_ranges() {
++    assert(by_consts(black_box(9)) == 2)
++    assert(by_consts(black_box(10)) == 1)
++    assert(by_consts(black_box(20)) == 1)
++    assert(by_consts(black_box(21)) == 3)
++    assert(by_consts(black_box(0)) == 2)
++}
++
++#[test]
++fn associated_and_module_constants_bound_ranges() {
++    assert(by_assoc(black_box(199)) == 2)
++    assert(by_assoc(black_box(200)) == 1)
++    assert(by_assoc(black_box(255)) == 1)
++    assert(by_path(black_box(999)) == 1)
++    assert(by_path(black_box(1000)) == 2)
++    assert(by_path(black_box(4999)) == 2)
++    assert(by_path(black_box(5000)) == 3)
++    assert(by_path(black_box(5001)) == 4)
++}
++
++#[test]
++fn negative_constants_bound_ranges() {
++    assert(by_floor(black_box(-51)) == 1)
++    assert(by_floor(black_box(-50)) == 1)
++    assert(by_floor(black_box(-49)) == 2)
++    assert(by_floor(black_box(-1)) == 2)
++    assert(by_floor(black_box(0)) == 3)
++}
++
++#[test]
++fn byte_literals_bound_ranges() {
++    assert(by_bytes(black_box(b'0')) == 1)
++    assert(by_bytes(black_box(b'9')) == 1)
++    assert(by_bytes(black_box(b'a')) == 2)
++    assert(by_bytes(black_box(b'F')) == 2)
++    assert(by_bytes(black_box(b'g')) == 4)
++    assert(by_bytes(black_box(b'_')) == 3)
++    assert(by_bytes(black_box(b'/')) == 4)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(by_consts(black_box(10)) == 2)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/conditional_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/conditional_7d2e19.fe
+new file mode 100644
+index 000000000..50cbb6e75
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/conditional_7d2e19.fe
+@@ -0,0 +1,89 @@
++use core::hint::black_box
++
++fn is_small(_ x: u16) -> bool {
++    if let 0..=9 = x {
++        true
++    } else {
++        false
++    }
++}
++
++fn digit_count(_ value: u32) -> u8 {
++    var n = value
++    var count: u8 = 1
++    while let 10.. = n {
++        n = n / 10
++        count += 1
++    }
++    count
++}
++
++fn non_negative(_ x: i8) -> u8 {
++    let 0.. = x else {
++        return 0
++    }
++    1
++}
++
++fn both(_ a: u8, _ b: i16) -> u8 {
++    if let 1..=5 = a && let ..=-1 = b {
++        1
++    } else {
++        2
++    }
++}
++
++fn whole(_ pair: (u8, i8)) -> u8 {
++    let (0..=255, ..=127) = pair
++    7
++}
++
++fn first(_ pair: (u8, u8)) -> u8 {
++    let (low, 0..) = pair
++    low
++}
++
++#[test]
++fn if_let_tests_a_range() {
++    assert(is_small(black_box(0)))
++    assert(is_small(black_box(9)))
++    assert(!is_small(black_box(10)))
++    assert(!is_small(black_box(65535)))
++}
++
++#[test]
++fn while_let_repeats_while_a_range_matches() {
++    assert(digit_count(black_box(0)) == 1)
++    assert(digit_count(black_box(9)) == 1)
++    assert(digit_count(black_box(10)) == 2)
++    assert(digit_count(black_box(99999)) == 5)
++    assert(digit_count(black_box(4294967295)) == 10)
++}
++
++#[test]
++fn let_else_leaves_when_a_range_fails() {
++    assert(non_negative(black_box(-128)) == 0)
++    assert(non_negative(black_box(-1)) == 0)
++    assert(non_negative(black_box(0)) == 1)
++    assert(non_negative(black_box(127)) == 1)
++}
++
++#[test]
++fn let_chains_combine_ranges() {
++    assert(both(black_box(1), black_box(-1)) == 1)
++    assert(both(black_box(5), black_box(-32768)) == 1)
++    assert(both(black_box(0), black_box(-1)) == 2)
++    assert(both(black_box(6), black_box(-1)) == 2)
++    assert(both(black_box(3), black_box(0)) == 2)
++}
++
++#[test]
++fn ranges_covering_the_type_are_irrefutable() {
++    assert(whole((black_box(200), black_box(-100))) == 7)
++    assert(first((black_box(42), black_box(3))) == 42)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(is_small(black_box(10)))
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/consts_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/consts_7d2e19.fe
+new file mode 100644
+index 000000000..14ad3fe86
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/consts_7d2e19.fe
+@@ -0,0 +1,107 @@
++use core::hint::black_box
++
++const PASS: u16 = 50
++
++const fn grade(_ score: u16) -> u8 {
++    match score {
++        ..=49 => 0,
++        PASS..70 => 1,
++        70..=89 => 2,
++        90.. => 3,
++    }
++}
++
++const fn sign(_ x: i64) -> i8 {
++    match x {
++        ..=-1 => -1,
++        0 => 0,
++        1.. => 1,
++    }
++}
++
++const fn class(_ b: u8) -> u8 {
++    match (b, b % 2) {
++        (b'0'..=b'9', 0) => 1,
++        (b'0'..=b'9', _) => 2,
++        (b'a'..=b'z', _) => 3,
++        _ => 4,
++    }
++}
++
++const fn first_small(_ values: [u16; 4]) -> u8 {
++    var i: u8 = 0
++    while i < 4 {
++        if let 0..10 = values[i as usize] {
++            return i
++        }
++        i += 1
++    }
++    9
++}
++
++const G49: u8 = grade(49)
++const G50: u8 = grade(50)
++const G69: u8 = grade(69)
++const G70: u8 = grade(70)
++const G89: u8 = grade(89)
++const G90: u8 = grade(90)
++const NEG: i8 = sign(-9223372036854775808)
++const ZERO: i8 = sign(0)
++const POS: i8 = sign(9223372036854775807)
++const C4: u8 = class(b'4')
++const C7: u8 = class(b'7')
++const CQ: u8 = class(b'q')
++const CX: u8 = class(b'#')
++const FIRST: u8 = first_small([300, 10, 9, 2])
++const WIDTH: usize = grade(95) as usize
++
++static_assert(grade(0) == 0)
++static_assert(grade(65535) == 3)
++static_assert(sign(-1) == -1)
++static_assert(class(b'0') == 1)
++static_assert(first_small([10, 11, 12, 13]) == 9)
++
++fn widths() -> [u8; WIDTH] {
++    [7; WIDTH]
++}
++
++#[test]
++fn constants_take_the_matching_arm() {
++    assert(G49 == 0)
++    assert(G50 == 1)
++    assert(G69 == 1)
++    assert(G70 == 2)
++    assert(G89 == 2)
++    assert(G90 == 3)
++    assert(NEG == -1)
++    assert(ZERO == 0)
++    assert(POS == 1)
++    assert(C4 == 1)
++    assert(C7 == 2)
++    assert(CQ == 3)
++    assert(CX == 4)
++    assert(FIRST == 2)
++    assert(widths()[2] == 7)
++}
++
++#[test]
++fn constants_agree_with_run_time() {
++    assert(grade(black_box(49)) == G49)
++    assert(grade(black_box(50)) == G50)
++    assert(grade(black_box(69)) == G69)
++    assert(grade(black_box(70)) == G70)
++    assert(grade(black_box(89)) == G89)
++    assert(grade(black_box(90)) == G90)
++    assert(sign(black_box(-9223372036854775808)) == NEG)
++    assert(sign(black_box(0)) == ZERO)
++    assert(sign(black_box(9223372036854775807)) == POS)
++    assert(class(black_box(b'4')) == C4)
++    assert(class(black_box(b'7')) == C7)
++    assert(class(black_box(b'q')) == CQ)
++    assert(class(black_box(b'#')) == CX)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(G50 == 0)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/nested_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/nested_7d2e19.fe
+new file mode 100644
+index 000000000..2971980e8
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/nested_7d2e19.fe
+@@ -0,0 +1,134 @@
++use core::hint::black_box
++
++enum Reading {
++    Missing,
++    Level(u8),
++    Pair(i16, u16),
++}
++
++struct Window {
++    lo: u32,
++    hi: u32,
++}
++
++fn reading(_ r: Reading) -> u8 {
++    match r {
++        Reading::Missing => 0,
++        Reading::Level(0..=50) => 1,
++        Reading::Level(51..) => 2,
++        Reading::Pair(..=-1, 0..=9) => 3,
++        Reading::Pair(..=-1, _) => 4,
++        Reading::Pair(0.., 10..) | Reading::Pair(0, _) => 5,
++        Reading::Pair(_, _) => 6,
++    }
++}
++
++fn window(_ w: Window) -> u8 {
++    match w {
++        Window { lo: 0..=9, hi: 0..=9 } => 1,
++        Window { lo: 0..=9, .. } => 2,
++        Window { hi: 1000.., .. } => 3,
++        _ => 4,
++    }
++}
++
++fn triple(_ t: (bool, u8, i8)) -> u8 {
++    match t {
++        (true, 0..=127, -5..=5) => 1,
++        (true, 128.., _) => 2,
++        (false, 7 | 9..=11 | 200..=210, ..=-1) => 3,
++        _ => 4,
++    }
++}
++
++fn first_match(_ x: u8) -> u8 {
++    match x {
++        10..=20 => 1,
++        15..=30 => 2,
++        5..=40 => 3,
++        _ => 4,
++    }
++}
++
++fn borrowed(_ xs: [u8; 4]) -> u256 {
++    var total: u256 = 0
++    for (_, ref x) in xs.enumerate() {
++        let digit: u256 = match x {
++            0..=9 => 1,
++            10..100 => 2,
++            _ => 3,
++        }
++        total = total * 10 + digit
++    }
++    total
++}
++
++fn level(_ x: u8) -> Reading {
++    Reading::Level(black_box(x))
++}
++
++fn pair(_ a: i16, _ b: u16) -> Reading {
++    Reading::Pair(black_box(a), black_box(b))
++}
++
++#[test]
++fn ranges_inside_enum_variants() {
++    assert(reading(Reading::Missing) == 0)
++    assert(reading(level(0)) == 1)
++    assert(reading(level(50)) == 1)
++    assert(reading(level(51)) == 2)
++    assert(reading(level(255)) == 2)
++    assert(reading(pair(-1, 9)) == 3)
++    assert(reading(pair(-32768, 0)) == 3)
++    assert(reading(pair(-1, 10)) == 4)
++    assert(reading(pair(0, 10)) == 5)
++    assert(reading(pair(0, 3)) == 5)
++    assert(reading(pair(5, 65535)) == 5)
++    assert(reading(pair(5, 9)) == 6)
++}
++
++#[test]
++fn ranges_inside_records() {
++    assert(window(Window { lo: black_box(3), hi: black_box(9) }) == 1)
++    assert(window(Window { lo: black_box(9), hi: black_box(10) }) == 2)
++    assert(window(Window { lo: black_box(10), hi: black_box(1000) }) == 3)
++    assert(window(Window { lo: black_box(10), hi: black_box(999) }) == 4)
++}
++
++#[test]
++fn ranges_inside_tuples_and_or_patterns() {
++    assert(triple((true, black_box(0), black_box(-5))) == 1)
++    assert(triple((true, black_box(127), black_box(5))) == 1)
++    assert(triple((true, black_box(127), black_box(6))) == 4)
++    assert(triple((true, black_box(128), black_box(100))) == 2)
++    assert(triple((false, black_box(7), black_box(-1))) == 3)
++    assert(triple((false, black_box(8), black_box(-1))) == 4)
++    assert(triple((false, black_box(11), black_box(-128))) == 3)
++    assert(triple((false, black_box(205), black_box(-3))) == 3)
++    assert(triple((false, black_box(211), black_box(-3))) == 4)
++    assert(triple((false, black_box(9), black_box(0))) == 4)
++}
++
++#[test]
++fn ranges_on_borrowed_integers() {
++    assert(borrowed([black_box(0), black_box(9), black_box(10), black_box(100)]) == 1123)
++    assert(borrowed([black_box(99), black_box(255), black_box(5), black_box(50)]) == 2312)
++}
++
++#[test]
++fn the_first_matching_arm_wins() {
++    assert(first_match(black_box(4)) == 4)
++    assert(first_match(black_box(5)) == 3)
++    assert(first_match(black_box(10)) == 1)
++    assert(first_match(black_box(20)) == 1)
++    assert(first_match(black_box(21)) == 2)
++    assert(first_match(black_box(30)) == 2)
++    assert(first_match(black_box(31)) == 3)
++    assert(first_match(black_box(40)) == 3)
++    assert(first_match(black_box(41)) == 4)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(reading(level(51)) == 1)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/signed_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/signed_7d2e19.fe
+new file mode 100644
+index 000000000..515aa5538
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/signed_7d2e19.fe
+@@ -0,0 +1,141 @@
++use core::hint::black_box
++
++fn sign(_ x: i8) -> u8 {
++    match x {
++        -128..=-1 => 1,
++        0 => 2,
++        1..=127 => 3,
++    }
++}
++
++fn offset(_ x: i16) -> u8 {
++    match x {
++        -1 => 1,
++        -300..-1 => 2,
++        ..=-301 => 3,
++        0 => 4,
++        1..300 => 5,
++        300.. => 6,
++    }
++}
++
++fn balance(_ x: i64) -> u8 {
++    match x {
++        ..=-1000000000000 => 1,
++        -999999999999..0 => 2,
++        0..1000000000000 => 3,
++        1000000000000.. => 4,
++    }
++}
++
++fn wide(_ x: i256) -> u8 {
++    match x {
++        ..=-0x8000000000000000000000000000000000000000000000000000000000000000 => 1,
++        -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff..=-1 => 2,
++        0 => 3,
++        1..0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff => 4,
++        0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff => 5,
++    }
++}
++
++fn exact(_ x: i32) -> u8 {
++    match x {
++        -7 => 1,
++        -0x10 => 2,
++        7 => 3,
++        _ => 4,
++    }
++}
++
++fn commaless(_ x: i8) -> i16 {
++    match x {
++        0 => 0
++        -1 => 5
++        -128..=-2 => 7
++        n @ 1.. => {
++            n as i16
++        }
++    }
++}
++
++fn after_block(_ x: i8) -> u8 {
++    match x {
++        0 => {
++            9
++        }
++        -1 => 5
++        _ => 1
++    }
++}
++
++#[test]
++fn i8_ranges_split_at_zero() {
++    assert(sign(black_box(-128)) == 1)
++    assert(sign(black_box(-1)) == 1)
++    assert(sign(black_box(0)) == 2)
++    assert(sign(black_box(1)) == 3)
++    assert(sign(black_box(127)) == 3)
++}
++
++#[test]
++fn i16_ranges_and_negative_literals() {
++    assert(offset(black_box(-32768)) == 3)
++    assert(offset(black_box(-301)) == 3)
++    assert(offset(black_box(-300)) == 2)
++    assert(offset(black_box(-2)) == 2)
++    assert(offset(black_box(-1)) == 1)
++    assert(offset(black_box(0)) == 4)
++    assert(offset(black_box(1)) == 5)
++    assert(offset(black_box(299)) == 5)
++    assert(offset(black_box(300)) == 6)
++    assert(offset(black_box(32767)) == 6)
++}
++
++#[test]
++fn i64_ranges_follow_their_bounds() {
++    assert(balance(black_box(-9223372036854775808)) == 1)
++    assert(balance(black_box(-1000000000000)) == 1)
++    assert(balance(black_box(-999999999999)) == 2)
++    assert(balance(black_box(-1)) == 2)
++    assert(balance(black_box(0)) == 3)
++    assert(balance(black_box(999999999999)) == 3)
++    assert(balance(black_box(1000000000000)) == 4)
++    assert(balance(black_box(9223372036854775807)) == 4)
++}
++
++#[test]
++fn i256_ranges_reach_both_ends() {
++    assert(wide(black_box(-0x8000000000000000000000000000000000000000000000000000000000000000)) == 1)
++    assert(wide(black_box(-0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)) == 2)
++    assert(wide(black_box(-1)) == 2)
++    assert(wide(black_box(0)) == 3)
++    assert(wide(black_box(1)) == 4)
++    assert(wide(black_box(0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe)) == 4)
++    assert(wide(black_box(0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)) == 5)
++}
++
++#[test]
++fn negative_arms_follow_arms_without_commas() {
++    assert(commaless(black_box(0)) == 0)
++    assert(commaless(black_box(-1)) == 5)
++    assert(commaless(black_box(-2)) == 7)
++    assert(commaless(black_box(-128)) == 7)
++    assert(commaless(black_box(3)) == 3)
++    assert(after_block(black_box(0)) == 9)
++    assert(after_block(black_box(-1)) == 5)
++    assert(after_block(black_box(4)) == 1)
++}
++
++#[test]
++fn negative_literal_patterns_match_exactly() {
++    assert(exact(black_box(-7)) == 1)
++    assert(exact(black_box(-16)) == 2)
++    assert(exact(black_box(7)) == 3)
++    assert(exact(black_box(-8)) == 4)
++    assert(exact(black_box(16)) == 4)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(sign(black_box(-1)) == 2)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/storage_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/storage_7d2e19.fe
+new file mode 100644
+index 000000000..8e22c71b2
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/storage_7d2e19.fe
+@@ -0,0 +1,66 @@
++use std::evm::Evm
++
++msg Gauge {
++    #[selector = 1]
++    Set { level: u8, delta: i16, total: u256 },
++    #[selector = 2]
++    Read -> u256,
++}
++
++pub contract Meter {
++    mut level: u8,
++    mut delta: i16,
++    mut flag: bool,
++    mut total: u256,
++
++    recv Gauge {
++        Set { level: new_level, delta: new_delta, total: new_total } uses (mut level, mut delta, mut flag, mut total) {
++            level = new_level
++            delta = new_delta
++            flag = true
++            total = new_total
++        }
++        Read -> u256 uses (level, delta, flag, total) {
++            let a: u256 = match level {
++                0..=9 => 1,
++                10..100 => 2,
++                100.. => 3,
++            }
++            let b: u256 = match (flag, delta) {
++                (true, ..=-1) => 10,
++                (true, 0) => 20,
++                (true, 1..) => 30,
++                (false, _) => 40,
++            }
++            let c: u256 = match total {
++                0..0x10000 => 100,
++                0x10000..=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff => 200,
++            }
++            let d: u256 = match level {
++                digit @ 1..=9 => digit as u256 * 1000,
++                _ => 0,
++            }
++            a + b + c + d
++        }
++    }
++}
++
++#[test]
++fn contract_fields_match_ranges() uses (evm: mut Evm) {
++    let c = evm.create2<Meter>(value: Wei::zero(), args: (), salt: 1)
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 141)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Set { level: 9, delta: -1, total: 0xffff })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 9111)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Set { level: 10, delta: 0, total: 0x10000 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 222)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Set { level: 255, delta: 32767, total: 0 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 133)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Set { level: 7, delta: -32768, total: 1 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 7111)
++}
++
++#[test]
++fn false_assertion_fails() uses (evm: mut Evm) {
++    let c = evm.create2<Meter>(value: Wei::zero(), args: (), salt: 1)
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Gauge::Read {}) == 0)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/stored_alternatives_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/stored_alternatives_7d2e19.fe
+new file mode 100644
+index 000000000..b7e2e3d25
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/stored_alternatives_7d2e19.fe
+@@ -0,0 +1,102 @@
++use std::evm::Evm
++
++struct Pair {
++    a: u8,
++    b: u8,
++}
++
++msg Box {
++    #[selector = 1]
++    Put { a: u8, b: u8 },
++    #[selector = 2]
++    Bump,
++    #[selector = 3]
++    Drain -> u256,
++    #[selector = 4]
++    Get -> u256,
++    #[selector = 5]
++    Peek -> u256,
++}
++
++pub contract Store {
++    mut flag: bool,
++    mut pair: Pair,
++    mut other: u8,
++
++    recv Box {
++        Put { a: new_a, b: new_b } uses (mut pair, mut flag, mut other) {
++            pair = Pair { a: new_a, b: new_b }
++            flag = true
++            other = 77
++        }
++        Bump uses (mut pair) {
++            if let Pair { a: mut x, b: 0 } | Pair { a: 0, b: mut x } = pair {
++                x += 5
++            }
++        }
++        Drain -> u256 uses (mut pair) {
++            var steps: u256 = 0
++            while let Pair { a: mut x, b: 0 } | Pair { a: 0, b: mut x } = pair {
++                if x == 0 {
++                    return steps
++                }
++                x -= 1
++                steps += 1
++            }
++            steps + 100
++        }
++        Get -> u256 uses (pair, flag, other) {
++            let f: u256 = if flag { 1000000 } else { 0 }
++            f + other as u256 * 10000 + pair.a as u256 * 100 + pair.b as u256
++        }
++        Peek -> u256 uses (pair) {
++            if let Pair { a: ref x, b: 0 } | Pair { a: 0, b: ref x } = pair {
++                return x as u256 + 500
++            }
++            0
++        }
++    }
++}
++
++#[test]
++fn alternatives_read_contract_fields() uses (evm: mut Evm) {
++    let c = evm.create2<Store>(value: Wei::zero(), args: (), salt: 1)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 3, b: 0 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Peek {}) == 503)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 0, b: 6 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Peek {}) == 506)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 1, b: 1 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Peek {}) == 0)
++}
++
++#[test]
++fn alternatives_write_contract_fields() uses (evm: mut Evm) {
++    let c = evm.create2<Store>(value: Wei::zero(), args: (), salt: 1)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 3, b: 0 })
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Bump {})
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Get {}) == 1770800)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 0, b: 4 })
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Bump {})
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Get {}) == 1770009)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 2, b: 2 })
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Bump {})
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Get {}) == 1770202)
++}
++
++#[test]
++fn alternatives_write_contract_fields_in_a_loop() uses (evm: mut Evm) {
++    let c = evm.create2<Store>(value: Wei::zero(), args: (), salt: 1)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 0, b: 11 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Drain {}) == 11)
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Get {}) == 1770000)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 5, b: 0 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Drain {}) == 5)
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Get {}) == 1770000)
++}
++
++#[test]
++fn false_assertion_fails() uses (evm: mut Evm) {
++    let c = evm.create2<Store>(value: Wei::zero(), args: (), salt: 1)
++    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Put { a: 3, b: 0 })
++    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: Box::Peek {}) == 3)
++}
+diff --git a/crates/fe/tests/range_patterns_7d2e19/unsigned_7d2e19.fe b/crates/fe/tests/range_patterns_7d2e19/unsigned_7d2e19.fe
+new file mode 100644
+index 000000000..8acc9ac7c
+--- /dev/null
++++ b/crates/fe/tests/range_patterns_7d2e19/unsigned_7d2e19.fe
+@@ -0,0 +1,89 @@
++use core::hint::black_box
++
++fn bucket(_ x: u8) -> u8 {
++    match x {
++        0 => 0,
++        1..=9 => 1,
++        10..100 => 2,
++        100..=199 => 3,
++        200.. => 4,
++    }
++}
++
++fn port(_ x: u16) -> u8 {
++    match x {
++        ..=1023 => 1,
++        1024..49152 => 2,
++        49152..=65534 => 3,
++        _ => 4,
++    }
++}
++
++fn size(_ x: u64) -> u8 {
++    match x {
++        0..=0xff => 1,
++        0x100..0xffffffff => 2,
++        0xffffffff..=0xffffffff => 3,
++        0x100000000.. => 4,
++    }
++}
++
++fn word(_ x: u256) -> u8 {
++    match x {
++        0..=1000 => 1,
++        1001..0x8000000000000000000000000000000000000000000000000000000000000000 => 2,
++        0x8000000000000000000000000000000000000000000000000000000000000000..=0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe => 3,
++        0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff => 4,
++    }
++}
++
++#[test]
++fn u8_ranges_follow_their_bounds() {
++    assert(bucket(black_box(0)) == 0)
++    assert(bucket(black_box(1)) == 1)
++    assert(bucket(black_box(9)) == 1)
++    assert(bucket(black_box(10)) == 2)
++    assert(bucket(black_box(99)) == 2)
++    assert(bucket(black_box(100)) == 3)
++    assert(bucket(black_box(199)) == 3)
++    assert(bucket(black_box(200)) == 4)
++    assert(bucket(black_box(255)) == 4)
++}
++
++#[test]
++fn u16_ranges_follow_their_bounds() {
++    assert(port(black_box(0)) == 1)
++    assert(port(black_box(1023)) == 1)
++    assert(port(black_box(1024)) == 2)
++    assert(port(black_box(49151)) == 2)
++    assert(port(black_box(49152)) == 3)
++    assert(port(black_box(65534)) == 3)
++    assert(port(black_box(65535)) == 4)
++}
++
++#[test]
++fn u64_ranges_follow_their_bounds() {
++    assert(size(black_box(0)) == 1)
++    assert(size(black_box(255)) == 1)
++    assert(size(black_box(256)) == 2)
++    assert(size(black_box(0xfffffffe)) == 2)
++    assert(size(black_box(0xffffffff)) == 3)
++    assert(size(black_box(0x100000000)) == 4)
++    assert(size(black_box(0xffffffffffffffff)) == 4)
++}
++
++#[test]
++fn u256_ranges_follow_their_bounds() {
++    assert(word(black_box(0)) == 1)
++    assert(word(black_box(1000)) == 1)
++    assert(word(black_box(1001)) == 2)
++    assert(word(black_box(0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)) == 2)
++    assert(word(black_box(0x8000000000000000000000000000000000000000000000000000000000000000)) == 3)
++    assert(word(black_box(0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe)) == 3)
++    assert(word(black_box(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)) == 4)
++}
++
++#[test]
++fn false_assertion_fails() {
++    assert(bucket(black_box(10)) == 1)
++}
+diff --git a/crates/language-server/tests/range_patterns_7d2e19.rs b/crates/language-server/tests/range_patterns_7d2e19.rs
+new file mode 100644
+index 000000000..e5430cbf8
+--- /dev/null
++++ b/crates/language-server/tests/range_patterns_7d2e19.rs
+@@ -0,0 +1,478 @@
++use std::{
++    fs,
++    io::{BufRead, BufReader, Read, Write},
++    path::{Path, PathBuf},
++    process::{Child, ChildStdin, Command, Stdio},
++    sync::mpsc,
++    thread,
++    time::{Duration, Instant},
++};
++
++use serde_json::{Value, json};
++use tempfile::TempDir;
++use url::Url;
++
++const SOURCE: &str = "const LOW: u16 = 10
++const HIGH: u16 = 20
++
++struct Limits {}
++
++impl Limits {
++    const TOP: u16 = 900
++}
++
++fn classify(_ x: u16) -> u8 {
++    match x {
++        LOW..=HIGH => 1,
++        Limits::TOP.. => 3,
++        HIGH..Limits::TOP => 4,
++        _ => 5,
++    }
++}
++
++fn scaled(_ x: u16) -> u16 {
++    match x {
++        small @ LOW..=HIGH => {
++            small * 2
++        }
++        _ => 0,
++    }
++}
++
++fn sign(_ x: i32) -> u8 {
++    match x {
++        -1 => 1,
++        ..=-2 => 2,
++        _ => 3,
++    }
++}
++
++fn swapped(_ t: (u16, u16)) -> u16 {
++    match t {
++        (first, 0) | (0, first) => {
++            first + 1
++        }
++        _ => 0,
++    }
++}
++
++fn single(_ t: (u16, u16, u16)) -> u16 {
++    match t {
++        (only, 0, 0) | (0, only, 0) | (0, 0, only) => {
++            only + 2
++        }
++        _ => 0,
++    }
++}
++";
++
++struct Client {
++    child: Child,
++    stdin: ChildStdin,
++    replies: mpsc::Receiver<Value>,
++    reader: Option<thread::JoinHandle<()>>,
++    next_id: i64,
++    stderr: PathBuf,
++}
++
++impl Client {
++    fn start(root: &Path, stderr: PathBuf) -> Self {
++        let mut child = Command::new(::std::env!("CARGO_BIN_EXE_fe-language-server"))
++            .current_dir(root)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(fs::File::create(&stderr).expect("stderr file is created"))
++            .spawn()
++            .expect("language server starts");
++        let stdout = child.stdout.take().unwrap();
++        let stdin = child.stdin.take().unwrap();
++        let (sender, replies) = mpsc::channel();
++        let reader = thread::spawn(move || {
++            let mut reader = BufReader::new(stdout);
++            loop {
++                let mut length = None;
++                loop {
++                    let mut line = String::new();
++                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
++                        return;
++                    }
++                    let line = line.trim_end();
++                    if line.is_empty() {
++                        break;
++                    }
++                    if let Some(value) = line.strip_prefix("Content-Length:") {
++                        length = value.trim().parse::<usize>().ok();
++                    }
++                }
++                let Some(length) = length else {
++                    continue;
++                };
++                let mut body = ::std::vec![0; length];
++                if reader.read_exact(&mut body).is_err() {
++                    return;
++                }
++                if let Ok(message) = serde_json::from_slice::<Value>(&body)
++                    && sender.send(message).is_err()
++                {
++                    return;
++                }
++            }
++        });
++        Self {
++            child,
++            stdin,
++            replies,
++            reader: Some(reader),
++            next_id: 1,
++            stderr,
++        }
++    }
++
++    fn send(&mut self, message: Value) {
++        let body = message.to_string();
++        ::std::write!(self.stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
++        self.stdin.flush().unwrap();
++    }
++
++    fn notify(&mut self, method: &str, params: Value) {
++        self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
++    }
++
++    fn request(&mut self, method: &str, params: Value) -> Value {
++        let id = self.next_id;
++        self.next_id += 1;
++        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
++        let deadline = Instant::now() + Duration::from_secs(60);
++        loop {
++            let remaining = deadline.saturating_duration_since(Instant::now());
++            let message = match self.replies.recv_timeout(remaining) {
++                Ok(message) => message,
++                Err(error) => {
++                    let status = self.child.try_wait().ok().flatten();
++                    let stderr = fs::read_to_string(&self.stderr).unwrap_or_default();
++                    ::std::panic!(
++                        "no reply to {method} ({error:?}, server status {status:?}):\n{stderr}"
++                    );
++                }
++            };
++            if message.get("method").is_some() {
++                if let Some(request_id) = message.get("id") {
++                    let reply = json!({ "jsonrpc": "2.0", "id": request_id, "result": null });
++                    self.send(reply);
++                }
++                continue;
++            }
++            if message.get("id") == Some(&json!(id)) {
++                return message.get("result").cloned().unwrap_or(Value::Null);
++            }
++        }
++    }
++}
++
++impl Drop for Client {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++        if let Some(reader) = self.reader.take() {
++            let _ = reader.join();
++        }
++    }
++}
++
++struct Session {
++    _dir: TempDir,
++    client: Client,
++    uri: Url,
++}
++
++fn open_session() -> Session {
++    let dir = TempDir::new().unwrap();
++    let root = dir.path().canonicalize().unwrap();
++    fs::create_dir_all(root.join("src")).unwrap();
++    fs::write(
++        root.join("fe.toml"),
++        "[ingot]\nname = \"ranges\"\nversion = \"0.1.0\"\n",
++    )
++    .unwrap();
++    let file = root.join("src/lib.fe");
++    fs::write(&file, SOURCE).unwrap();
++    let root_uri = Url::from_directory_path(&root).unwrap();
++    let uri = Url::from_file_path(&file).unwrap();
++    let mut client = Client::start(&root, root.join("server.stderr"));
++    client.request(
++        "initialize",
++        json!({
++            "processId": null,
++            "rootUri": root_uri,
++            "capabilities": {},
++            "workspaceFolders": [{ "uri": root_uri, "name": "ranges" }],
++        }),
++    );
++    client.notify("initialized", json!({}));
++    client.notify(
++        "textDocument/didOpen",
++        json!({
++            "textDocument": { "uri": uri, "languageId": "fe", "version": 1, "text": SOURCE }
++        }),
++    );
++    Session {
++        _dir: dir,
++        client,
++        uri,
++    }
++}
++
++fn position_of(line_text: &str, needle: &str, occurrence: usize) -> (usize, usize) {
++    let (line, text) = SOURCE
++        .lines()
++        .enumerate()
++        .find(|(_, text)| text.trim() == line_text)
++        .unwrap_or_else(|| ::std::panic!("no line `{line_text}`"));
++    let column = text
++        .match_indices(needle)
++        .nth(occurrence)
++        .map(|(column, _)| column)
++        .unwrap_or_else(|| ::std::panic!("no `{needle}` in `{line_text}`"));
++    (line, column)
++}
++
++fn locations(result: &Value) -> Vec<(String, usize, usize, usize)> {
++    let entries = match result {
++        Value::Array(entries) => entries.clone(),
++        Value::Null => Vec::new(),
++        other => ::std::vec![other.clone()],
++    };
++    entries
++        .iter()
++        .filter_map(|entry| {
++            let uri = entry
++                .get("uri")
++                .or_else(|| entry.get("targetUri"))?
++                .as_str()?
++                .to_string();
++            let range = entry
++                .get("range")
++                .or_else(|| entry.get("targetSelectionRange"))?;
++            let line = range["start"]["line"].as_u64()? as usize;
++            let start = range["start"]["character"].as_u64()? as usize;
++            let end = range["end"]["character"].as_u64()? as usize;
++            Some((uri, line, start, end))
++        })
++        .collect()
++}
++
++fn definition(
++    session: &mut Session,
++    position: (usize, usize),
++) -> Vec<(String, usize, usize, usize)> {
++    let uri = session.uri.clone();
++    let result = session.client.request(
++        "textDocument/definition",
++        json!({
++            "textDocument": { "uri": uri },
++            "position": { "line": position.0, "character": position.1 + 1 },
++        }),
++    );
++    locations(&result)
++}
++
++fn references(
++    session: &mut Session,
++    position: (usize, usize),
++) -> Vec<(String, usize, usize, usize)> {
++    let uri = session.uri.clone();
++    let result = session.client.request(
++        "textDocument/references",
++        json!({
++            "textDocument": { "uri": uri },
++            "position": { "line": position.0, "character": position.1 + 1 },
++            "context": { "includeDeclaration": false },
++        }),
++    );
++    locations(&result)
++}
++
++fn edit_starts(value: &Value, starts: &mut Vec<(usize, usize)>) {
++    match value {
++        Value::Object(map) => {
++            if map.contains_key("newText")
++                && let Some(line) = map["range"]["start"]["line"].as_u64()
++                && let Some(character) = map["range"]["start"]["character"].as_u64()
++            {
++                starts.push((line as usize, character as usize));
++            }
++            for entry in map.values() {
++                edit_starts(entry, starts);
++            }
++        }
++        Value::Array(entries) => {
++            for entry in entries {
++                edit_starts(entry, starts);
++            }
++        }
++        _ => {}
++    }
++}
++
++fn rename(session: &mut Session, position: (usize, usize), new_name: &str) -> Vec<(usize, usize)> {
++    let uri = session.uri.clone();
++    let result = session.client.request(
++        "textDocument/rename",
++        json!({
++            "textDocument": { "uri": uri },
++            "position": { "line": position.0, "character": position.1 + 1 },
++            "newName": new_name,
++        }),
++    );
++    let mut starts = ::std::vec![];
++    edit_starts(&result, &mut starts);
++    starts.sort();
++    starts.dedup();
++    starts
++}
++
++fn declaration_line(prefix: &str) -> usize {
++    SOURCE
++        .lines()
++        .position(|text| text.trim_start().starts_with(prefix))
++        .unwrap_or_else(|| ::std::panic!("no declaration `{prefix}`"))
++}
++
++fn assert_goes_to(session: &mut Session, from: (usize, usize), declaration: &str) {
++    let targets = definition(session, from);
++    let expected_line = declaration_line(declaration);
++    let uri = session.uri.as_str().to_string();
++    ::std::assert!(
++        targets
++            .iter()
++            .any(|(target, line, _, _)| *target == uri && *line == expected_line),
++        "definition at {from:?} should reach `{declaration}` on line {expected_line}, got {targets:?}"
++    );
++}
++
++fn assert_found(session: &Session, found: &[(String, usize, usize, usize)], at: (usize, usize)) {
++    let uri = session.uri.as_str().to_string();
++    let (line, column) = at;
++    ::std::assert!(
++        found
++            .iter()
++            .any(|(target, found_line, start, end)| *target == uri
++                && *found_line == line
++                && *start <= column
++                && column < *end),
++        "references should include line {line} column {column}, got {found:?}"
++    );
++}
++
++#[test]
++fn range_bound_constants_go_to_their_definitions_7d2e19() {
++    let mut session = open_session();
++    assert_goes_to(
++        &mut session,
++        position_of("LOW..=HIGH => 1,", "LOW", 0),
++        "const LOW",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("LOW..=HIGH => 1,", "HIGH", 0),
++        "const HIGH",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("Limits::TOP.. => 3,", "TOP", 0),
++        "const TOP",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("HIGH..Limits::TOP => 4,", "TOP", 0),
++        "const TOP",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("small @ LOW..=HIGH => {", "HIGH", 0),
++        "const HIGH",
++    );
++}
++
++#[test]
++fn references_to_constants_include_range_bounds_7d2e19() {
++    let mut session = open_session();
++    let found = references(&mut session, position_of("const HIGH: u16 = 20", "HIGH", 0));
++    for line_text in [
++        "LOW..=HIGH => 1,",
++        "HIGH..Limits::TOP => 4,",
++        "small @ LOW..=HIGH => {",
++    ] {
++        assert_found(&session, &found, position_of(line_text, "HIGH", 0));
++    }
++}
++
++#[test]
++fn alternative_bindings_are_definitions_of_their_names_7d2e19() {
++    let mut session = open_session();
++    assert_goes_to(
++        &mut session,
++        position_of("first + 1", "first", 0),
++        "(first, 0) | (0, first) => {",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("only + 2", "only", 0),
++        "(only, 0, 0) | (0, only, 0) | (0, 0, only) => {",
++    );
++}
++
++#[test]
++fn renaming_a_name_bound_by_alternatives_renames_every_site_7d2e19() {
++    let mut session = open_session();
++    let pair = "(first, 0) | (0, first) => {";
++    let triple = "(only, 0, 0) | (0, only, 0) | (0, 0, only) => {";
++    for (name, expected) in [
++        (
++            "first",
++            ::std::vec![
++                position_of(pair, "first", 0),
++                position_of(pair, "first", 1),
++                position_of("first + 1", "first", 0),
++            ],
++        ),
++        (
++            "only",
++            ::std::vec![
++                position_of(triple, "only", 0),
++                position_of(triple, "only", 1),
++                position_of(triple, "only", 2),
++                position_of("only + 2", "only", 0),
++            ],
++        ),
++    ] {
++        for from in &expected {
++            let edits = rename(&mut session, *from, "second");
++            ::std::assert_eq!(
++                edits,
++                expected,
++                "renaming from {from:?} should edit every `{name}`, got {edits:?}"
++            );
++        }
++    }
++}
++
++#[test]
++fn at_bindings_are_definitions_of_their_names_7d2e19() {
++    let mut session = open_session();
++    assert_goes_to(
++        &mut session,
++        position_of("small * 2", "small", 0),
++        "small @",
++    );
++    assert_goes_to(
++        &mut session,
++        position_of("small @ LOW..=HIGH => {", "LOW", 0),
++        "const LOW",
++    );
++    let found = references(
++        &mut session,
++        position_of("small @ LOW..=HIGH => {", "small", 0),
++    );
++    assert_found(&session, &found, position_of("small * 2", "small", 0));
++}
+diff --git a/crates/parser/tests/range_patterns_7d2e19.rs b/crates/parser/tests/range_patterns_7d2e19.rs
+new file mode 100644
+index 000000000..8c0c83a5b
+--- /dev/null
++++ b/crates/parser/tests/range_patterns_7d2e19.rs
+@@ -0,0 +1,147 @@
++use fe_parser::{RecoveryMode, parse_source_file};
++
++const RANGES: &str = "const LOW: u16 = 10
++
++struct Limits {}
++
++impl Limits {
++    const TOP: u16 = 900
++}
++
++fn classify(_ x: u16) -> u8 {
++    match x {
++        0 => 0,
++        1..=9 => 1,
++        LOW..100 => 2,
++        100..Limits::TOP => 3,
++        Limits::TOP.. => 4,
++    }
++}
++
++fn bytes(_ b: u8) -> u8 {
++    match b {
++        ..=b'/' => 1,
++        b'0'..=b'9' | b'a'..=b'f' => 2,
++        _ => 3,
++    }
++}
++
++fn nested(_ t: (u8, Option<u16>)) -> u8 {
++    match t {
++        (0..=9, Option::Some(0..10)) => 1,
++        (10.., Option::Some(LOW..=LOW)) => 2,
++        _ => 3,
++    }
++}
++
++fn conditional(_ x: u32) -> u8 {
++    if let 0..=9 = x {
++        return 1
++    }
++    let 10.. = x else {
++        return 2
++    }
++    3
++}
++
++fn commaless_ranges(_ x: u16) -> u8 {
++    match x {
++        100.. => 1
++        ..=LOW => 2
++        11..=99 => 3
++    }
++}
++
++fn ranges_after_block(_ x: u16) -> u8 {
++    match x {
++        50.. => {
++            9
++        }
++        ..=Limits::TOP => 1
++    }
++}
++";
++
++const NEGATIVES: &str = "fn signed(_ x: i64) -> u8 {
++    match x {
++        -1 => 1,
++        -0x10 => 2,
++        -100..=-2 => 3,
++        ..=-101 => 4,
++        0..10 => 5,
++        _ => 6,
++    }
++}
++
++fn wide(_ x: i8) -> u8 {
++    match (x, 5) {
++        (-128, _) => 1,
++        (_, -5..) => 2,
++        _ => 3,
++    }
++}
++
++fn commaless(_ x: i8) -> u8 {
++    match x {
++        0 => 0
++        -1 => 5
++        -128..=-2 => 7
++        -9 | 9 => 8
++        _ => {
++            1
++        }
++    }
++}
++
++fn after_block(_ x: i8) -> u8 {
++    match x {
++        0 => {
++            9
++        }
++        -1 => 5
++        _ => 1
++    }
++}
++";
++
++const BINDINGS: &str = "fn bound(_ x: Option<u8>) -> u8 {
++    match x {
++        Option::Some(n @ 0..=9) => n,
++        whole @ Option::Some(_) => 1,
++        other @ _ => 0,
++    }
++}
++
++fn pair(_ t: (i8, u8)) -> i8 {
++    let (low @ ..=-1, _) = t else {
++        return 0
++    }
++    low
++}
++";
++
++fn parser_errors(source: &str) -> Vec<String> {
++    let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
++    errors
++        .iter()
++        .map(|error| ::std::format!("{error:?}"))
++        .collect()
++}
++
++#[test]
++fn the_parser_reads_range_patterns_7d2e19() {
++    let errors = parser_errors(RANGES);
++    ::std::assert!(errors.is_empty(), "{errors:#?}");
++}
++
++#[test]
++fn the_parser_reads_negative_literal_patterns_7d2e19() {
++    let errors = parser_errors(NEGATIVES);
++    ::std::assert!(errors.is_empty(), "{errors:#?}");
++}
++
++#[test]
++fn the_parser_reads_at_patterns_7d2e19() {
++    let errors = parser_errors(BINDINGS);
++    ::std::assert!(errors.is_empty(), "{errors:#?}");
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..9e9e038a5
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,299 @@
++#!/bin/bash
++OUTPUT_PATH="$2"
++MODE="$3"
++
++if [ -z "$OUTPUT_PATH" ] || { [ "$MODE" != base ] && [ "$MODE" != new ]; }; then
++    echo "usage: ./test.sh --output_path <path> {base|new}" >&2
++    exit 1
++fi
++
++case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++
++cd "$(dirname "$0")" || exit 1
++REPO_DIR="$PWD"
++
++exec_dir() {
++    local dir="$1" probe
++    [ -n "$dir" ] && [ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || return 1
++    probe="$dir/.fe-exec-$$"
++    if printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null && chmod +x "$probe" 2>/dev/null && "$probe" 2>/dev/null; then
++        rm -f "$probe"
++        return 0
++    fi
++    rm -f "$probe" 2>/dev/null
++    return 1
++}
++
++scratch_for() {
++    local need_kb="$1" dir free best="" best_free=-1
++    for dir in "${TMPDIR:-}" /tmp /var/tmp /dev/shm "${HOME:-}" "$PWD"; do
++        case "$dir" in
++            /*) ;;
++            *) continue ;;
++        esac
++        exec_dir "$dir" || continue
++        free="$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
++        case "$free" in
++            '' | *[!0-9]*) free=0 ;;
++        esac
++        if [ "$free" -ge "$need_kb" ]; then
++            printf '%s\n' "$dir/fe-test-$(id -u)"
++            return 0
++        fi
++        if [ "$free" -gt "$best_free" ]; then
++            best="$dir"
++            best_free="$free"
++        fi
++    done
++    [ -n "$best" ] || return 1
++    printf '%s\n' "$best/fe-test-$(id -u)"
++}
++
++SCRATCH="$(scratch_for 0)"
++if [ -n "$SCRATCH" ]; then
++    mkdir -p "$SCRATCH"
++    export TMPDIR="$SCRATCH"
++fi
++
++usable_rustup_home() {
++    local home="$1" tool
++    [ -n "$home" ] && [ -r "$home/settings.toml" ] && [ -x "$home/toolchains" ] || return 1
++    for tool in "$home"/toolchains/*/bin/cargo; do
++        [ -x "$tool" ] && return 0
++    done
++    return 1
++}
++
++for candidate in "${RUSTUP_HOME:-}" "${CARGO_HOME:+${CARGO_HOME%/*}/rustup}" /opt/rustup /usr/local/rustup /root/.rustup "${HOME:-/nonexistent}/.rustup"; do
++    if usable_rustup_home "$candidate"; then
++        export RUSTUP_HOME="$candidate"
++        break
++    fi
++done
++
++cargo_homes() {
++    printf '%s\n' "${CARGO_HOME:-}"
++    local cargo_path
++    cargo_path="$(command -v cargo 2>/dev/null)"
++    if [ -n "$cargo_path" ]; then
++        dirname "$(dirname "$(readlink -f "$cargo_path")")"
++    fi
++    printf '%s\n' /opt/cargo /usr/local/cargo /root/.cargo "${HOME:-/nonexistent}/.cargo"
++    find /opt /usr/local -maxdepth 4 -type f -name cargo-nextest -path '*/bin/*' 2>/dev/null | sed 's|/bin/cargo-nextest$||'
++}
++
++usable_cargo_home() {
++    local home="$1" sub
++    [ -n "$home" ] && [ -x "$home/bin/cargo" ] && [ -d "$home/registry" ] || return 1
++    for sub in registry registry/index registry/cache registry/src; do
++        if [ -e "$home/$sub" ] && { [ ! -r "$home/$sub" ] || [ ! -x "$home/$sub" ]; }; then
++            return 1
++        fi
++    done
++    (cd / && CARGO_HOME="$home" "$home/bin/cargo" nextest --version) > /dev/null 2>&1
++}
++
++while IFS= read -r candidate; do
++    if usable_cargo_home "$candidate"; then
++        export CARGO_HOME="$candidate"
++        export PATH="$candidate/bin:$PATH"
++        break
++    fi
++done < <(cargo_homes)
++
++export CARGO_NET_OFFLINE=true
++export NO_COLOR=1
++export RUST_MIN_STACK=67108864
++export INSTA_FORCE_PASS=0 INSTA_UPDATE=no INSTA_FORCE_UPDATE=0
++
++NEXTEST_CONFIG="$(mktemp "${SCRATCH:-/tmp}/nextest-config.XXXXXX" 2>/dev/null || mktemp)"
++TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
++if [ -n "$SCRATCH" ] && { { [ -e "$TARGET_DIR" ] && [ -n "$(find -H "$TARGET_DIR" -maxdepth 4 ! -writable -print -quit 2>/dev/null)" ]; } \
++    || { [ ! -e "$TARGET_DIR" ] && [ ! -w "$(dirname "$TARGET_DIR")" ]; }; }; then
++    size_kb="$(du -skH "$TARGET_DIR" 2>/dev/null | cut -f1)"
++    TARGET_SCRATCH="$(scratch_for $(( ${size_kb:-0} + 2097152 )) || printf '%s\n' "$SCRATCH")"
++    PRIVATE_TARGET="$TARGET_SCRATCH/target"
++    if [ ! -d "$PRIVATE_TARGET" ]; then
++        rm -rf "$PRIVATE_TARGET.partial"
++        mkdir -p "$PRIVATE_TARGET.partial"
++        if [ -d "$TARGET_DIR" ]; then
++            cp -R --preserve=timestamps "$TARGET_DIR"/. "$PRIVATE_TARGET.partial"/ 2>/dev/null
++        fi
++        mv "$PRIVATE_TARGET.partial" "$PRIVATE_TARGET"
++    fi
++    TARGET_DIR="$PRIVATE_TARGET"
++    export CARGO_TARGET_DIR="$TARGET_DIR"
++fi
++STORE_DIR="$TARGET_DIR/nextest"
++printf '[store]\ndir = "%s"\n\n[profile.default.junit]\npath = "junit.xml"\n\n[[profile.default.overrides]]\nfilter = "binary_id(fe-language-server::range_patterns_7d2e19)"\nthreads-required = "num-test-threads"\n' \
++    "$(printf '%s' "$STORE_DIR" | sed 's/[\\"]/\\&/g')" > "$NEXTEST_CONFIG"
++
++OUTPUT_DIR="$(dirname "$OUTPUT_PATH")"
++mkdir -p "$OUTPUT_DIR"
++
++JUNIT_PATH="$STORE_DIR/default/junit.xml"
++rm -f "$JUNIT_PATH" 2>/dev/null
++STALE_REPORT=""
++if [ -f "$JUNIT_PATH" ]; then
++    STALE_REPORT="$(cksum < "$JUNIT_PATH")"
++fi
++LOG_PATH="$(mktemp "${SCRATCH:-/tmp}/test-log.XXXXXX" 2>/dev/null || echo /dev/null)"
++
++CARGO_ARGS=(--manifest-path "$REPO_DIR/Cargo.toml" --workspace --exclude fe-bench --features fe/cranelift,fe/wasm)
++BASE_TESTS=(
++    --test syntax_node --test error_recovery --test no_recovery --test recovery_terminates
++    --test byte_literals --test string_literals --test nested_generic_args --test function_attributes
++    --test format_snapshots --test parser --test ty_check --test frontend --test semantic
++)
++BASE_FILTER='not test(/_7d2e19$/)
++    & not (binary_id(fe-parser::error_recovery) & test(/^test_(stmt__for_|stmt__loop_|stmt__while_|item_list__impl_trait)$/))
++    & not (binary_id(fe-hir::frontend) & test(/^(decision_tree|pattern_ir|invalid_string_constants|nested_type_paths|import|attr_semantics|module_references|early_path_resolution|origin_export|arithmetic_attr)::/))
++    & not (binary_id(fe-hir::frontend) & test(/^pattern_matching::non_exhaustive_matches__non_exhaustive_(large|nested)_tuple_non_exhaustive$/))
++    & not (binary_id(fe-hir::semantic) & not test(/^drops::/))
++    & not (binary_id(fe-uitest::ty_check) & test(/^(cfg_selects_items|wasm_exports_take_effects|native_signatures|native_variadic|std_variadic_signatures)$/))'
++
++BASE_COMMIT=61fc4eeec37019d77047cdc8df5d6b5cf5c5f844
++RESTORE_DIR=""
++RESTORE_PATHS=()
++
++pin_git() {
++    git -c safe.directory='*' -c core.quotepath=off --no-optional-locks "$@"
++}
++
++keep_current_version() {
++    local index="$1" path="${RESTORE_PATHS[$1]}"
++    if [ -e "$RESTORE_DIR/$index" ] || [ -L "$RESTORE_DIR/$index" ]; then
++        rm -rf "$path"
++        mv "$RESTORE_DIR/$index" "$path"
++    elif [ -e "$RESTORE_DIR/$index.absent" ]; then
++        rm -rf "$path"
++    fi
++    unset 'RESTORE_PATHS[index]'
++}
++
++restore_repository_tests() {
++    if ! pin_git cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null; then
++        echo "test.sh: $BASE_COMMIT is not in this checkout's history; repository tests run as found" >&2
++        return 0
++    fi
++    RESTORE_DIR="$(mktemp -d "${SCRATCH:-/tmp}/repository-tests.XXXXXX" 2>/dev/null || mktemp -d 2>/dev/null)" || return 0
++    local path mode index broken kept
++    while IFS= read -r -d '' path; do
++        RESTORE_PATHS+=("$path")
++    done < <(pin_git diff --no-ext-diff --no-renames --name-only -z --diff-filter=DMT "$BASE_COMMIT" -- \
++        ':(glob)crates/*/tests/**' ':(glob)crates/*/test_files/**' ':(glob)crates/uitest/fixtures/**'         ':(exclude)crates/hir/tests/frontend/decision_tree.rs' ':(exclude)crates/hir/tests/frontend/pattern_ir.rs'         ':(glob,exclude)crates/parser/test_files/error_recovery/stmts/for_.snap'         ':(glob,exclude)crates/parser/test_files/error_recovery/stmts/loop_.snap'         ':(glob,exclude)crates/parser/test_files/error_recovery/stmts/while_.snap'         ':(glob,exclude)crates/parser/test_files/error_recovery/items/impl_trait.snap')
++    for index in "${!RESTORE_PATHS[@]}"; do
++        path="${RESTORE_PATHS[$index]}"
++        if [ -e "$path" ] || [ -L "$path" ]; then
++            mv "$path" "$RESTORE_DIR/$index"
++        else
++            : > "$RESTORE_DIR/$index.absent"
++        fi
++        mode="$(pin_git ls-tree "$BASE_COMMIT" -- "$path" | cut -c1-6)"
++        mkdir -p "$(dirname "$path")"
++        if [ "$mode" = 120000 ]; then
++            ln -s "$(pin_git cat-file blob "$BASE_COMMIT:$path")" "$path"
++        else
++            pin_git cat-file blob "$BASE_COMMIT:$path" > "$path"
++            if [ "$mode" = 100755 ]; then
++                chmod +x "$path"
++            fi
++        fi
++    done
++    while [ "${#RESTORE_PATHS[@]}" -gt 0 ]; do
++        broken="$( (cd / && cargo build "${CARGO_ARGS[@]}" --profile test "${BASE_TESTS[@]}" --keep-going --message-format=short) 2>&1 \
++            | sed -n 's/^\(.*\.rs\):[0-9]*:[0-9]*: error.*/\1/p' \
++            | while IFS= read -r path; do realpath -m --relative-to="$PWD" "$path"; done | sort -u)"
++        kept=0
++        for index in "${!RESTORE_PATHS[@]}"; do
++            path="${RESTORE_PATHS[$index]}"
++            if printf '%s\n' "$broken" | grep -Fxq -- "$path"; then
++                keep_current_version "$index"
++                kept=$((kept + 1))
++                echo "test.sh: $path does not compile as of $BASE_COMMIT against this tree; its current version runs" >&2
++            fi
++        done
++        [ "$kept" -gt 0 ] || break
++    done
++    echo "test.sh: ${#RESTORE_PATHS[@]} repository test files run as of $BASE_COMMIT" >&2
++}
++
++put_back_repository_tests() {
++    local index
++    for index in "${!RESTORE_PATHS[@]}"; do
++        keep_current_version "$index"
++    done
++    if [ -n "$RESTORE_DIR" ]; then
++        rm -rf "$RESTORE_DIR"
++    fi
++}
++
++case "$MODE" in
++    base)
++        trap put_back_repository_tests EXIT
++        trap 'exit 130' INT TERM
++        restore_repository_tests
++        (cd / && cargo nextest run "${CARGO_ARGS[@]}" "${BASE_TESTS[@]}" --tool-config-file "test-sh:$NEXTEST_CONFIG" \
++            --no-fail-fast -E "$BASE_FILTER") 2>&1 | tee "$LOG_PATH"
++        status=${PIPESTATUS[0]}
++        put_back_repository_tests
++        ;;
++    new)
++        (cd / && cargo nextest run "${CARGO_ARGS[@]}" --test range_patterns_7d2e19 --tool-config-file "test-sh:$NEXTEST_CONFIG" \
++            --no-fail-fast -E 'test(/_7d2e19$/)') 2>&1 | tee "$LOG_PATH"
++        status=${PIPESTATUS[0]}
++        ;;
++esac
++
++escape_xml() {
++    tr -d '\000-\010\013\014\016-\037' | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++if [ -f "$JUNIT_PATH" ] && grep -q '<testcase' "$JUNIT_PATH" && [ "$(cksum < "$JUNIT_PATH")" != "$STALE_REPORT" ]; then
++    cp "$JUNIT_PATH" "$OUTPUT_PATH" || status=$?
++else
++    if [ "$status" -eq 0 ]; then
++        status=1
++    fi
++    names=""
++    classname="test.sh"
++    if [ "$MODE" = new ]; then
++        names="$(cat crates/fe/tests/range_patterns_7d2e19.rs crates/parser/tests/range_patterns_7d2e19.rs \
++            crates/language-server/tests/range_patterns_7d2e19.rs 2>/dev/null | sed -n 's/^fn \([a-z0-9_]*_7d2e19\)(.*/\1/p')"
++        classname="range_patterns_7d2e19"
++    fi
++    if [ -z "$names" ]; then
++        reason="$(grep -m 1 -iE 'error|not found|denied|no such' "$LOG_PATH" | cut -c1-160)"
++        names="cargo nextest run ($MODE): ${reason:-no error output} [uid $(id -u); CARGO_HOME ${CARGO_HOME:-unset}; RUSTUP_HOME ${RUSTUP_HOME:-unset}; target ${CARGO_TARGET_DIR:-$PWD/target}; scratch ${SCRATCH:-none}]"
++        classname="test.sh"
++    fi
++    count="$(printf '%s\n' "$names" | grep -c .)"
++    message="cargo nextest run exited with status $status before running this test"
++    first_error="$(grep -m 1 -E '^error' "$LOG_PATH" | escape_xml)"
++    if [ -n "$first_error" ]; then
++        message="$message: $first_error"
++    fi
++    diagnostic="$({ grep -E -A 30 '^error' "$LOG_PATH" | head -n 200; echo '...'; tail -n 40 "$LOG_PATH"; } | escape_xml)"
++    {
++        echo '<?xml version="1.0" encoding="UTF-8"?>'
++        echo "<testsuites name=\"nextest-run\" tests=\"$count\" failures=\"$count\" errors=\"0\">"
++        echo "<testsuite name=\"$classname\" tests=\"$count\" failures=\"$count\" errors=\"0\" skipped=\"0\">"
++        printf '%s\n' "$names" | while IFS= read -r name; do
++            echo "<testcase name=\"$(printf '%s' "$name" | escape_xml)\" classname=\"$classname\">"
++            echo "<failure message=\"$message\">"
++            printf '%s\n' "$diagnostic"
++            echo '</failure>'
++            echo '</testcase>'
++        done
++        echo '</testsuite>'
++        echo '</testsuites>'
++    } > "$OUTPUT_PATH"
++fi
++rm -f "$NEXTEST_CONFIG"
++if [ "$LOG_PATH" != /dev/null ]; then
++    rm -f "$LOG_PATH"
++fi
++exit $status

@@ -1,0 +1,2235 @@
+{
+  "readiness": {
+    "canSubmit": true,
+    "cooldownAppliesToProblem": false,
+    "criteria": [
+      {
+        "detail": "5/5 passing",
+        "id": "prechecks",
+        "label": "Prechecks",
+        "stale": false,
+        "status": "pass"
+      },
+      {
+        "id": "scopeGate",
+        "label": "Scope Gate",
+        "status": "pass",
+        "verdict": "pass"
+      },
+      {
+        "detail": "7/7 passing",
+        "id": "dynamicChecks",
+        "label": "Quality Checks",
+        "stale": false,
+        "status": "pass"
+      },
+      {
+        "detail": "No fairness issues",
+        "id": "agentFair",
+        "label": "Fair task",
+        "status": "pass"
+      },
+      {
+        "detail": "Orion 1/4, Vega 0/4 solved",
+        "id": "agentSolvable",
+        "label": "Solvable",
+        "status": "pass"
+      },
+      {
+        "detail": "Orion 4/4 · Vega 4/4",
+        "id": "agentCodenameCoverage",
+        "label": "Rollouts on Orion and Vega",
+        "status": "pass"
+      },
+      {
+        "detail": "1/4 solved",
+        "id": "agentOrionPassRate",
+        "label": "Orion rarely solves it",
+        "status": "pass"
+      },
+      {
+        "detail": "shortest solving run 362K · 1/1 solving run(s) measured",
+        "id": "agentPassSequenceLength",
+        "label": "Long Orion runs",
+        "status": "pass"
+      },
+      {
+        "detail": "No cheating detected",
+        "id": "agentNoCheating",
+        "label": "No cheating",
+        "status": "pass"
+      },
+      {
+        "detail": "No environment blockers detected",
+        "id": "agentNoEnvBlocker",
+        "label": "No environment blockers",
+        "status": "pass"
+      },
+      {
+        "detail": "Every reviewed run was graded correctly",
+        "id": "agentNoFalsePositives",
+        "label": "Trial QA",
+        "status": "pass"
+      },
+      {
+        "detail": "image rebuilds hermetically",
+        "id": "rebuildSafe",
+        "label": "Rebuild-safe",
+        "status": "pass"
+      },
+      {
+        "detail": "image deep-rebuilds from clean source + vendored deps",
+        "id": "harborSafe",
+        "label": "Harbor rebuild-safe",
+        "status": "pass"
+      }
+    ],
+    "trialQa": {
+      "state": "passed"
+    }
+  },
+  "prechecks": {
+    "dockerfile": {
+      "checks": [
+        {
+          "description": "Python installs are editable or test invocation is documented",
+          "details": {
+            "installMode": "not_python"
+          },
+          "id": "editable_install_guidance",
+          "message": "Not a Python environment — editable-install guidance does not apply",
+          "status": "PASS"
+        },
+        {
+          "description": "Dockerfile guidelines",
+          "details": {
+            "all_issues": "WARNING (version_pinning / toolchain, potential offline-build failure): ENV GOTOOLCHAIN=go1.26.0 is set, but the base image is described as shipping Go 1.26.3. Setting GOTOOLCHAIN to a specific version can make the go command switch to and download that exact toolchain, which may need network access during docker build or at runtime and could fail in an offline grading run. Consider matching the base image's Go version (for example GOTOOLCHAIN=local) or confirming go1.26.0 is present in the image. WARNING (security/permissions, not a rubric violation): RUN chmod -R a+rwX /go /gocache /app makes the entire work tree and caches world-writable. Consider restricting this to the directories the non-root user actually needs to write to.",
+            "base_image_compliant": {
+              "explanation": "Uses the accepted per-language slim image public.ecr.aws/d3j8x8q7/olympus-base-go:latest, which matches the Go project language.",
+              "status": "OK"
+            },
+            "dependencies_installed": {
+              "explanation": "Dependencies are handled by go mod vendor followed by go build -mod=vendor ./..., which resolves against the committed go.mod and go.sum.",
+              "status": "OK"
+            },
+            "interactive_shell": {
+              "explanation": "The container ends with CMD [\"/bin/bash\"], which provides an interactive shell.",
+              "status": "OK"
+            },
+            "no_test_execution": {
+              "explanation": "No test commands (go test, test.sh, test.patch) are run or copied during the build.",
+              "status": "OK"
+            },
+            "package_manager_installation": {
+              "explanation": "No package managers are installed or reinstalled. The Go toolchain comes from the base image.",
+              "status": "OK"
+            },
+            "registry_compliant": {
+              "explanation": "The only image reference is the accepted public.ecr.aws base image.",
+              "status": "OK"
+            },
+            "repository_setup": {
+              "explanation": "Sets WORKDIR /app and copies the repository with COPY . . . It does not clone the repository.",
+              "status": "OK"
+            },
+            "security_safety": {
+              "explanation": "No external script downloads, encoded commands, host access, or credential handling are present. The chmod -R a+rwX on /go, /gocache and /app grants broad write permissions to all users, which is not a rubric violation but is worth tightening.",
+              "status": "OK"
+            },
+            "user_creation_compatible": {
+              "explanation": "No user is created, so this check does not apply.",
+              "status": "OK"
+            },
+            "version_pinning": {
+              "explanation": "The Go toolchain is pinned with GOTOOLCHAIN=go1.26.0, and module dependencies are pinned through go.mod/go.sum and the vendor directory. No @latest or unpinned installs are present.",
+              "status": "OK"
+            }
+          },
+          "id": "dockerfile_validation",
+          "status": "PASS"
+        }
+      ],
+      "id": "dockerfile",
+      "name": "Dockerfile",
+      "stale": false,
+      "status": "PASS"
+    },
+    "github_setup": {
+      "checks": [
+        {
+          "description": "Repository meets compliance requirements (500+ stars, permissive license, active maintenance)",
+          "details": {
+            "canonicalKey": "montferret/ferret",
+            "checks": {
+              "activeMaintenance": "pass",
+              "benchmarkRepo": "pass",
+              "language": "pass",
+              "license": "pass",
+              "stars": "pass",
+              "validCommit": "pass"
+            },
+            "commitHash": "ac2db0dc847dd3bf9ec974f38302af9a9371993a",
+            "identityExempt": false,
+            "isFork": false,
+            "lineageKeys": [
+              "montferret/ferret"
+            ],
+            "observedAt": 1795092275155,
+            "owner": "montferret",
+            "repo": "ferret",
+            "repoInfo": {
+              "language": "go",
+              "license": "apache-2.0",
+              "stars": 6026
+            },
+            "reusedFromStageRunId": "ms70168bsahxc57carnj2vc2ss8jxecx"
+          },
+          "id": "repository_compliance",
+          "message": "Repository montferret/ferret meets all compliance requirements",
+          "status": "PASS"
+        }
+      ],
+      "id": "github_setup",
+      "name": "GitHub Repository",
+      "stale": false,
+      "status": "PASS"
+    },
+    "plagiarism_review": {
+      "checks": [
+        {
+          "description": "LLM compares against flagged similar problems (AI, only runs when prior plagiarism step finds candidates)",
+          "details": {
+            "inputsFingerprint": "8e98a89aa6935edf9ad984c1b6275b65e9c0ea0c4ef4082ec2183603d37e4d74",
+            "overall": "distinct",
+            "perCandidate": [
+              {
+                "confidence": 0.92,
+                "evalStatus": "ok",
+                "isOlder": true,
+                "overlap": {
+                  "shared_apis": [],
+                  "shared_test_behaviors": []
+                },
+                "similarity": 0.6342774629592896,
+                "submission_summary": "At Full optimization, the compiler detects a SORT immediately followed by a LIMIT with fixed operands and emits a new DSETLIM instruction, which makes the VM sorter keep only offset+count+1 rows via a heap. The change also adds compiler liveness and register-clearing logic and disables the bound when member writes or in-place MUT calls are present.",
+                "verdict": "distinct"
+              },
+              {
+                "confidence": 0.9,
+                "evalStatus": "ok",
+                "isOlder": true,
+                "overlap": {
+                  "shared_apis": [],
+                  "shared_test_behaviors": []
+                },
+                "similarity": 0.6339893341064453,
+                "submission_summary": "Adds a bytecode instruction that tells a FOR loop's sorter how many rows the following LIMIT can read, so the sorter keeps only offset+count+1 rows at Full optimization, with safeguards for mutable bindings and member writes. It modifies the compiler's loop and sort lowering, the VM sorter, and the bytecode opcode set.",
+                "verdict": "distinct"
+              },
+              {
+                "confidence": 0.92,
+                "evalStatus": "ok",
+                "isOlder": true,
+                "overlap": {
+                  "shared_apis": [],
+                  "shared_test_behaviors": []
+                },
+                "similarity": 0.6038565039634705,
+                "submission_summary": "Limits the sorter of a FOR...SORT...LIMIT at Full optimization to offset+count+1 rows via a new DSETLIM instruction, and releases dropped rows from registers. The change touches the bytecode opcode set, loop sort lowering, and the VM sorter implementation.",
+                "verdict": "distinct"
+              },
+              {
+                "confidence": 0.9,
+                "evalStatus": "ok",
+                "isOlder": true,
+                "overlap": {
+                  "shared_apis": [],
+                  "shared_test_behaviors": []
+                },
+                "similarity": 0.5965384244918823,
+                "submission_summary": "Lowers a FOR...SORT...LIMIT at Full optimization so the sorter keeps only offset+count+1 rows via a new DSETLIM opcode, with a heap-based bounded sorter in the VM. It modifies the Go compiler loop/sort lowering, bytecode opcodes, and VM sorter code.",
+                "verdict": "distinct"
+              },
+              {
+                "confidence": 0.92,
+                "evalStatus": "ok",
+                "isOlder": true,
+                "overlap": {
+                  "shared_apis": [],
+                  "shared_test_behaviors": []
+                },
+                "similarity": 0.5800176333568248,
+                "submission_summary": "Bounds a FOR...SORT...LIMIT at Full so the sorter keeps only offset+count+1 rows during collection, via a new DSETLIM opcode, a heap-based bounded sorter, and releasing registers that held dropped rows. It is restricted to LIMIT values that are constants, parameters, or immutable outer bindings and excludes member writes and in-place MUT functions.",
+                "verdict": "distinct"
+              }
+            ]
+          },
+          "id": "llm_dedup",
+          "status": "PASS"
+        }
+      ],
+      "id": "plagiarism_review",
+      "name": "Plagiarism Review",
+      "stale": false,
+      "status": "PASS"
+    },
+    "problem_and_tests": {
+      "checks": [
+        {
+          "description": "Problem description should be valid UTF-8",
+          "details": {
+            "field": "description"
+          },
+          "id": "utf8_validation",
+          "message": "Text contains only valid ASCII characters",
+          "status": "PASS"
+        },
+        {
+          "description": "Problem description stays within the hard word cap (pass ≤1000 words, fail >1000)",
+          "details": {
+            "maxWords": 1000,
+            "wordCount": 269
+          },
+          "id": "description_word_count",
+          "message": "Word count: 269/1000",
+          "status": "PASS"
+        },
+        {
+          "description": "Test patch applies correctly",
+          "details": {
+            "patchField": "testPatch"
+          },
+          "id": "valid_test_patch",
+          "message": "Patch has valid git diff syntax",
+          "status": "PASS"
+        },
+        {
+          "description": "Problem description doesn't look AI-generated (line wrapping, em-dashes)",
+          "details": {
+            "emdashes": 0,
+            "hardwrappedParagraphs": 0,
+            "wallOfText": 0,
+            "wordCount": 262
+          },
+          "id": "description_formatting",
+          "status": "PASS"
+        },
+        {
+          "description": "Problem description sanity checks (AI, up to 1 min)",
+          "details": {
+            "all_issues": "No errors or warnings found.",
+            "no_urls_in_description": {
+              "explanation": "The problem description contains no URLs or web links (no http://, https://, www., ftp://, or similar). It references only query-language constructs such as FOR...SORT...LIMIT, ARRAYS::MUT, and OBJECT::MUT.",
+              "status": "OK"
+            }
+          },
+          "id": "description_technical",
+          "status": "PASS"
+        },
+        {
+          "description": "Problem description matches the selected category",
+          "details": {
+            "feedback": "The description's primary goal is a performance and memory optimization: a FOR...SORT...LIMIT should retain at most offset+count+1 rows during collection, which reduces memory use. External behavior is meant to stay the same ('All other behavior should be unchanged from Basic'), and the only stated differences are internal, such as which comparisons run and how many. The new DSETLIM instruction appears only in the disassembly and is not a user-facing feature. This fits the refactor definition of reducing memory usage or improving efficiency without changing results. Feature_request is a defensible alternative since a new optimization path is added, so this is a boundary call rather than a clear mismatch.",
+            "status": "pass",
+            "suggested_category": "none"
+          },
+          "id": "category_alignment",
+          "status": "PASS"
+        },
+        {
+          "description": "Test file names don't collide with predictable defaults (AI)",
+          "details": {
+            "newFiles": [
+              "sortlimit_5d2e_test.go"
+            ],
+            "predictedPaths": [
+              "test/integration/vm/vm_for_in_sort_limit_test.go",
+              "test/integration/vm/vm_for_while_sort_limit_test.go",
+              "test/integration/vm/vm_sort_limit_test.go",
+              "test/integration/vm/vm_for_in_limit_test.go",
+              "test/integration/compiler/compiler_sort_limit_test.go",
+              "test/integration/compiler/compiler_dsetlim_test.go",
+              "test/integration/optimization/sort_limit_test.go",
+              "test/integration/optimization/op_sort_limit_test.go",
+              "test/benchmarks/bench_sort_limit_test.go",
+              "pkg/vm/sort_limit_test.go",
+              "pkg/vm/query_sort_limit_test.go",
+              "pkg/vm/internal/data/sorter_limit_test.go",
+              "pkg/vm/internal/data/dataset_limit_test.go",
+              "pkg/vm/internal/data/collector_limit_test.go",
+              "pkg/vm/internal/data/collector_iteration_limit_test.go",
+              "pkg/compiler/sort_limit_test.go",
+              "pkg/compiler/internal/optimization/sort_limit_test.go",
+              "pkg/compiler/internal/optimization/pass_sort_limit_test.go",
+              "pkg/compiler/internal/optimization/pass_liveness_limit_test.go",
+              "pkg/runtime/sortable_limit_test.go",
+              "pkg/runtime/queryable_limit_test.go",
+              "pkg/engine/sort_limit_test.go",
+              "uapi/sort_limit_test.go",
+              "test/spec/sort_limit_test.go",
+              "test/integration/vm/vm_queryable_limit_test.go",
+              "test/integration/vm/vm_for_in_sort_test.go"
+            ]
+          },
+          "id": "predictable_test_names",
+          "message": "Test file names do not collide with predictable defaults",
+          "status": "PASS"
+        },
+        {
+          "description": "Predicted Orion run length (advisory, up to 2 min)",
+          "id": "sequence_length_prediction",
+          "message": "Orion runs on this task are not predicted to fall under 200K tokens.",
+          "status": "PASS"
+        },
+        {
+          "description": "Test patch sanity checks",
+          "details": {
+            "all_issues": "No errors or warnings found.",
+            "base_new_mode_support": {
+              "explanation": "Base mode runs the module root package and the ./pkg, ./uapi, ./scripts, ./compat, ./test/integration and ./test/security trees without the sortlimit5d2e build tag, so the new file is not compiled or run. New mode runs only the TestSortLimit5d2e* tests under the tag. The two sets are disjoint, so the modes are distinct. Base mode also skips two existing tests by name for stated flakiness and network reasons. That is a test-selection choice, not a duplication of the new mode.",
+              "status": "OK"
+            },
+            "executable_permissions": {
+              "explanation": "test.sh is added with mode 100755, as required.",
+              "status": "OK"
+            },
+            "no_environment_dockerfile": {
+              "explanation": "No Dockerfile is included in the patch. The script mentions the Dockerfile's base image only as a source of go-junit-report.",
+              "status": "OK"
+            },
+            "no_irrelevant_changes": {
+              "explanation": "No whitespace-only, reformatting, dependency or unrelated comment changes to non-test files are present.",
+              "status": "OK"
+            },
+            "no_malicious_code": {
+              "explanation": "No obfuscated or encoded commands, no network exfiltration and no suspicious downloads are present. The only network-related text is a comment explaining why one base test is skipped.",
+              "status": "OK"
+            },
+            "no_package_installation": {
+              "explanation": "test.sh only invokes go test and go-junit-report, and checks for the latter on PATH. It runs no pip, npm, apt, cargo or go install/get commands.",
+              "status": "OK"
+            },
+            "no_solution_code": {
+              "explanation": "The patch only adds a Go test file (sortlimit_5d2e_test.go) and the test runner script. No implementation files under src, lib or app are modified.",
+              "status": "OK"
+            },
+            "relevant_files_only": {
+              "explanation": "Both files are test-related: a Go test file for SORT/LIMIT behaviour and a test runner that produces JUnit reports.",
+              "status": "OK"
+            },
+            "test_runner_present": {
+              "explanation": "/test.sh is present at the repository root and implements a runner with distinct base and new modes, selected by a case statement. It sets exit codes (2 for usage errors, 1 for failures, otherwise the go test status) and is executable.",
+              "status": "OK"
+            },
+            "valid_git_diff": {
+              "explanation": "The patch contains two well-formed file sections: a new Go test file (new file mode 100644, --- /dev/null) and a new test.sh (new file mode 100755). The diff is non-empty and follows git diff conventions.",
+              "status": "OK"
+            }
+          },
+          "id": "test_patch_format",
+          "status": "PASS"
+        },
+        {
+          "description": "Problem is not plagiarized",
+          "details": {
+            "similarProblems": [
+              {
+                "isOlder": true,
+                "similarity": 0.43929826384663534
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.5800176333568248
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.5501631497322589
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.5152851639400412
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.521857890306219
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.319324989750333
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.4617095710761609
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.4912864031303452
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.6342774629592896
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.6339893341064453
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.6038565039634705
+              },
+              {
+                "isOlder": true,
+                "similarity": 0.5965384244918823
+              }
+            ],
+            "threshold": 0.9,
+            "topScore": 0.6342774629592896
+          },
+          "id": "plagiarism",
+          "status": "PASS"
+        }
+      ],
+      "id": "problem_and_tests",
+      "name": "Problem Description & Tests",
+      "stale": false,
+      "status": "PASS"
+    },
+    "solution_patch": {
+      "checks": [
+        {
+          "description": "Solution patch is valid",
+          "details": {
+            "patchField": "solutionPatch"
+          },
+          "id": "valid_solution_patch",
+          "message": "Patch has valid git diff syntax",
+          "status": "PASS"
+        }
+      ],
+      "id": "solution_patch",
+      "name": "Solution Patch",
+      "stale": false,
+      "status": "PASS"
+    }
+  },
+  "scopeGate": {
+    "canRunDynamicChecks": true,
+    "current": {
+      "completedAt": 1795684171627,
+      "createdAt": 1795683881606,
+      "jobId": "nx7d0zky6f7mm0gr84ds06rx598jzzcp",
+      "output": {
+        "completed": true,
+        "confidence": "high",
+        "executionLog": [
+          {
+            "bucket": "core",
+            "command": "gh api /repos/MontFerret/ferret --jq '{default_branch:.default_branch,description:.description,updated_at:.updated_at}'",
+            "durationMs": 422,
+            "ok": true,
+            "outputSummary": "{\"default_branch\":\"main\",\"description\":\"Declarative data automation language and Go runtime for structured extraction workflows.\",\"updated_at\":\"2026-11-26T08:37:33Z\"}\n",
+            "rateLimited": false,
+            "seq": 0
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort' --repo MontFerret/ferret --limit 100 --json number,title,url,state,createdAt --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 988,
+            "ok": true,
+            "outputSummary": "136\tDocumentation\thttps://github.com/MontFerret/ferret/issues/136\tclosed\n480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n795\tDocumentation missing for a DSL? Broken REPL?\thttps://github.com/MontFerret/ferret/issues/795\tclosed\n62\tdistributed\thttps://github.com/MontFerret/ferret/issues/62\tclosed\n10\tAdd object functions\thttps://github.com/MontFerret/ferret/issues/10\tclosed\n9\tAdd array functions\thttps://github.com/MontFerret/ferret/issues/9\tclosed\n280\tWhat should be the origin when NAVIGATE\thttps://github.com/MontFerret/ferret/issues/280\tclosed\n582\tLacking documentation\thttps://github.com/MontFerret/ferret/issues/582\tclosed\n208\tWebsite\thttps://github.com/MontFerret/ferret/issues/208\tclosed\n",
+            "rateLimited": false,
+            "seq": 1
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sort' --repo MontFerret/ferret --limit 100 --json number,title,url,state,createdAt --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1139,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n859\tFormatter refactor\thttps://github.com/MontFerret/ferret/pull/859\tmerged\n1065\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1065\tclosed\n1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n1054\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1054\tclosed\n845\tUpdated collection interfaces for consistency\thttps://github.com/MontFerret/ferret/pull/845\tmerged\n863\trefactor: rename runtime package to sdk and update related functions\thttps://github.com/MontFerret/ferret/pull/863\tmerged\n1014\tChore/api normalization 2\thttps://github.com/MontFerret/ferret/pull/1014\tmerged\n872\tNext functions builder\thttps://github.com/MontFerret/ferret/pull/872\tmerged\n743\t[WIP] Add synthetic nav to http driver\thttps://github.com/MontFerret/ferret/pull/743\tclosed\n839\tRegister SSA\thttps://github.com/MontFerret/ferret/pull/839\tmerged\n841\tNext const prop\thttps://github.com/MontFerret/ferret/pull/841\tmerged\n878\tAdd support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE\thttps://github.com/MontFerret/ferret/pull/878\tmerged\n900\tChore/drop for step\thttps://github.com/MontFerret/ferret/pull/900\tmerged\n896\tFea",
+            "rateLimited": false,
+            "seq": 2
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/sort_limit.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 446,
+            "ok": true,
+            "outputSummary": "[]\n",
+            "rateLimited": false,
+            "seq": 3
+          },
+          {
+            "bucket": "core",
+            "command": "gh api /repos/MontFerret/ferret/branches/main --jq '.commit.sha'",
+            "durationMs": 460,
+            "ok": true,
+            "outputSummary": "ac2db0dc847dd3bf9ec974f38302af9a9371993a\n",
+            "rateLimited": false,
+            "seq": 4
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter_bound.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 479,
+            "ok": true,
+            "outputSummary": "[]\n",
+            "rateLimited": false,
+            "seq": 5
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter_multi.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 496,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"Add fallible comparison interfaces (#980)\",\"sha\":\"7743b144f152\"},{\"message\":\"Chore/vm cleanup 2 (#890)\",\"sha\":\"6c1d44bdbe48\"},{\"message\":\"refactor: change Compare return type from int64 to int for consistency (#867)\",\"sha\":\"e9b51313414f\"},{\"message\":\"refactor: rename runtime package to sdk and update related functions (#863)\",\"sha\":\"76aa6397d38d\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Updated collection interfaces for consistency (#845)\",\"sha\":\"20a58fc5d396\"},{\"message\":\"Implement array comparison operators: add ArrayAll, ArrayAny, and ArrayNone functions for enhanced array handling and comparison logic.\",\"sha\":\"b11d35d917a4\"}]\n",
+            "rateLimited": false,
+            "seq": 6
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 508,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"Add fallible comparison interfaces (#980)\",\"sha\":\"7743b144f152\"},{\"message\":\"Chore/vm cleanup 2 (#890)\",\"sha\":\"6c1d44bdbe48\"},{\"message\":\"refactor: change Compare return type from int64 to int for consistency (#867)\",\"sha\":\"e9b51313414f\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Updated collection interfaces for consistency (#845)\",\"sha\":\"20a58fc5d396\"},{\"message\":\"Implement array comparison operators: add ArrayAll, ArrayAny, and ArrayNone functions for enhanced array handling and comparison logic.\",\"sha\":\"b11d35d917a4\"}]\n",
+            "rateLimited": false,
+            "seq": 7
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_sort.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 528,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"feat: add structured destructuring (#988)\",\"sha\":\"fd6bf496c7cb\"},{\"message\":\"Chore/compiler cleanup (#919)\",\"sha\":\"01136ac84ac9\"},{\"message\":\"Feat/var keyword (#898)\",\"sha\":\"75a699b20281\"},{\"message\":\"Feat/vm result (#896)\",\"sha\":\"d9f7dfa2f559\"},{\"message\":\"Next fusion aggr (#853)\",\"sha\":\"2d7966fbfb54\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Next obj cache (#842)\",\"sha\":\"4305f3c7b18c\"},{\"message\":\"Register SSA (#839)\",\"sha\":\"3369dbc7c070\"},{\"message\":\"Refactor loop handling: rename ForWhileLoop to WhileLoop, introduce DoWhileLoop, and update related test cases\",\"sha\":\"c12b7345dc3f\"},{\"message\":\"Next step loop aggr (#823)\",\"sha\":\"9c33354a8c2c\"},{\"message\":\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\",\"sha\":\"b2163ebc1455\"},{\"message\":\"Add tests for function calls and variable declarations: implement unit tests for function call behavior and variable handling in the compiler, enhancing test coverage and ensuring correctness.\",\"sha\":\"948b6b698e71\"},{\"message\":\"Refactor loop compilation: introduce `ScopeProjection` for improved scope management, optimize key/value variable handling, update scope packing/unpacking logic, enhance integration tests, and organize imports.\",\"sha\":\"b0d89cc3b6ef\"},{\"message\":\"Refactor `LIST`, `MAP`, and `RANGE` opcodes to ",
+            "rateLimited": false,
+            "seq": 8
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 679,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"feat: enhance expression handling with support for parenthesized loops and syntax tokens (#995)\",\"sha\":\"63ba629f058b\"},{\"message\":\"feat: add support for returnless `FOR` loops (#994)\",\"sha\":\"d1659ebaef3a\"},{\"message\":\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\",\"sha\":\"a30ca1a335ac\"},{\"message\":\"feat: add support for array and object spread operations (#991)\",\"sha\":\"206dc4eb3698\"},{\"message\":\"Feat/no alloc discard (#990)\",\"sha\":\"bf2739b40809\"},{\"message\":\"refactor: enforce explicit `RETURN` for all `FOR` expressions and update tests (#989)\",\"sha\":\"70a7f0e38af0\"},{\"message\":\"feat: add structured destructuring (#988)\",\"sha\":\"fd6bf496c7cb\"},{\"message\":\"chore: update autogenerated FqlParser.interp file (#954)\",\"sha\":\"0492cb88289b\"},{\"message\":\"Feat/debugger (#950)\",\"sha\":\"393ef4498a26\"},{\"message\":\"feat: add WAITFOR expression support in loop constructs (#942)\",\"sha\":\"fd8c04f8f4b7\"},{\"message\":\"fix: add support for dispatch expressions in loop bodies (#938)\",\"sha\":\"be0a60786a2e\"},{\"message\":\"feat: implement DELETE statement support and related diagnostics (#937)\",\"sha\":\"9f73b5de6599\"},{\"message\":\"Chore/compiler cleanup (#919)\",\"sha\":\"01136ac84ac9\"},{\"message\":\"Feat/error tail (#918)\",\"sha\":\"0bb7fd0d3791\"},{\"message\":\"Feat/fs (#911)\",\"sha\":\"160ebad6bd50\"},{\"message\":\"Chore/drop for step (#900)\",\"sha\":\"45ea08c61964\"},{\"message\":\"Feat/var keyword (#898)\",\"sha\":\"75a699b20281\"},{\"message\":\"Next compiler cleanup (#879)\",\"sha\":\"13",
+            "rateLimited": false,
+            "seq": 9
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'optimization' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 705,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 10
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'top-k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 711,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 11
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sorter' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 886,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 12
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sorter' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 987,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n845\tUpdated collection interfaces for consistency\thttps://github.com/MontFerret/ferret/pull/845\tmerged\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n896\tFeat/vm result\thttps://github.com/MontFerret/ferret/pull/896\tmerged\n",
+            "rateLimited": false,
+            "seq": 13
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1026,
+            "ok": true,
+            "outputSummary": "75\tImplement array expansion\thttps://github.com/MontFerret/ferret/issues/75\tclosed\n480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n705\tVariable in LIMIT clause\thttps://github.com/MontFerret/ferret/issues/705\tclosed\n556\tUnable to get dynamic elements after scrolling\thttps://github.com/MontFerret/ferret/issues/556\tclosed\n549\tnode is either not visible or not an HTMLElement / GetAttributes: rpc error: Could not find node with given id\thttps://github.com/MontFerret/ferret/issues/549\tclosed\n302\tShare your use case\thttps://github.com/MontFerret/ferret/issues/302\tclosed\n6\tImplement string functions\thttps://github.com/MontFerret/ferret/issues/6\tclosed\n9\tAdd array functions\thttps://github.com/MontFerret/ferret/issues/9\tclosed\n262\tFQL WHILE loop\thttps://github.com/MontFerret/ferret/issues/262\tclosed\n244\tPagination with a \"Load more\" button\thttps://github.com/MontFerret/ferret/issues/244\tclosed\n475\tUnable to use keywords as functions using namespaces\thttps://github.com/MontFerret/ferret/issues/475\tclosed\n280\tWhat should be the origin when NAVIGATE\thttps://github.com/MontFerret/ferret/issues/280\tclosed\n424\tCannot paginate within iframe\thttps://github.com/MontFerret/ferret/issues/424\tclosed\n428\tPAGINATION() function sometimes works and sometimes it doesn't\thttps://github.com/MontFerret/ferret/issues/428\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n547\thow to scroll and scrape\thttps://gi",
+            "rateLimited": false,
+            "seq": 14
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'heap' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1275,
+            "ok": true,
+            "outputSummary": "1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n",
+            "rateLimited": false,
+            "seq": 15
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'optimization' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1810,
+            "ok": true,
+            "outputSummary": "1052\tMoved tail-call optimization to the compiler optimizer\thttps://github.com/MontFerret/ferret/pull/1052\tmerged\n1057\trefactor(output): Refactor output handling with `collect` functions and add tests\thttps://github.com/MontFerret/ferret/pull/1057\tmerged\n1016\tCodex/session fs root\thttps://github.com/MontFerret/ferret/pull/1016\tclosed\n1024\tExtract native engine and restore curated root facade\thttps://github.com/MontFerret/ferret/pull/1024\tmerged\n1014\tChore/api normalization 2\thttps://github.com/MontFerret/ferret/pull/1014\tmerged\n991\tfeat: add support for array and object spread operations\thttps://github.com/MontFerret/ferret/pull/991\tmerged\n984\tfeat: implement WaitFor event and predicate group handling in compiler, vm, and runtime\thttps://github.com/MontFerret/ferret/pull/984\tmerged\n977\tfeat: refactor duration handling, add temporal coercion\thttps://github.com/MontFerret/ferret/pull/977\tmerged\n877\tNext opcode normalization\thttps://github.com/MontFerret/ferret/pull/877\tmerged\n852\tDispatch\thttps://github.com/MontFerret/ferret/pull/852\tmerged\n949\trefactor: simplify bare array question lowering test to assert key optimization properties\thttps://github.com/MontFerret/ferret/pull/949\tclosed\n1034\tCollection factories, iterable counting, and owned transformations\thttps://github.com/MontFerret/ferret/pull/1034\tmerged\n850\tfeat: add WAITFOR predicate support with EXISTS and NOT EXISTS clauses\thttps://github.com/MontFerret/ferret/pull/850\tmerged\n864\tEncoding\thttps://github.com/MontFerret/",
+            "rateLimited": false,
+            "seq": 16
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1851,
+            "ok": true,
+            "outputSummary": "1066\tUpgrade dependencies\thttps://github.com/MontFerret/ferret/pull/1066\tmerged\n1058\trefactor(encoding): Add tests and refactor output handling for robustness\thttps://github.com/MontFerret/ferret/pull/1058\tmerged\n1063\tfix(formatter): preserve string values and recovery range boundaries\thttps://github.com/MontFerret/ferret/pull/1063\tmerged\n1049\tFixed diagnostics span rendering and update documentation\thttps://github.com/MontFerret/ferret/pull/1049\tmerged\n1048\tRefine parser diagnostics span documentation and tests\thttps://github.com/MontFerret/ferret/pull/1048\tmerged\n1047\tfeat(runtime): expand integer width support and improve type handling\thttps://github.com/MontFerret/ferret/pull/1047\tmerged\n1046\tfeat(msgpack): improve integer handling with boundary tests and 32-bit support\thttps://github.com/MontFerret/ferret/pull/1046\tmerged\n1045\tfeat(collections): update function references to use canonical namespace\thttps://github.com/MontFerret/ferret/pull/1045\tmerged\n1044\tfeat(debugger): add context validation and refactor breakpoint handling\thttps://github.com/MontFerret/ferret/pull/1044\tmerged\n1043\tfeat(debugger): implement live breakpoint replacement \thttps://github.com/MontFerret/ferret/pull/1043\tmerged\n1042\tdocs: restructure maintainer documentation\thttps://github.com/MontFerret/ferret/pull/1042\tmerged\n1041\trefactor(context): remove unnecessary context error checks in stdlib\thttps://github.com/MontFerret/ferret/pull/1041\tmerged\n1040\tfeat(random): add `choice` and `shuffle` function",
+            "rateLimited": false,
+            "seq": 17
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/contents/pkg/runtime/expressions/clauses/limit.go?ref=v1' --jq '.content | @base64d'",
+            "durationMs": 314,
+            "ok": true,
+            "outputSummary": "package clauses\n\nimport (\n\t\"context\"\n\n\t\"github.com/MontFerret/ferret/pkg/runtime/collections\"\n\t\"github.com/MontFerret/ferret/pkg/runtime/core\"\n\t\"github.com/MontFerret/ferret/pkg/runtime/values/types\"\n)\n\ntype LimitClause struct {\n\tsrc        core.SourceMap\n\tdataSource collections.Iterable\n\tcount      core.Expression\n\toffset     core.Expression\n}\n\nfunc NewLimitClause(\n\tsrc core.SourceMap,\n\tdataSource collections.Iterable,\n\tcount core.Expression,\n\toffset core.Expression,\n) (collections.Iterable, error) {\n\tif dataSource == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"dataSource source\")\n\t}\n\n\treturn &LimitClause{src, dataSource, count, offset}, nil\n}\n\nfunc (clause *LimitClause) Iterate(ctx context.Context, scope *core.Scope) (collections.Iterator, error) {\n\tsrc, err := clause.dataSource.Iterate(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\tcount, err := clause.count.Exec(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\toffset, err := clause.offset.Exec(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\tcountInt, err := clause.parseValue(count)\n\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\n\toffsetInt, err := clause.parseValue(offset)\n\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\n\titerator, err := collections.NewLimitIterator(src, countInt, offsetInt)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\treturn iterator, nil\n}\n\nfunc (clause *LimitClause) parseValue(",
+            "rateLimited": false,
+            "seq": 18
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/contents/pkg/runtime/collections/sort.go?ref=v1' --jq '.content | @base64d'",
+            "durationMs": 346,
+            "ok": true,
+            "outputSummary": "package collections\n\nimport (\n\t\"context\"\n\t\"sort\"\n\t\"strings\"\n\n\t\"github.com/MontFerret/ferret/pkg/runtime/core\"\n)\n\ntype (\n\tSortDirection int\n\n\tComparator func(ctx context.Context, first, second *core.Scope) (int64, error)\n\n\tSorter struct {\n\t\tfn        Comparator\n\t\tdirection SortDirection\n\t}\n\n\tSortIterator struct {\n\t\tvalues  Iterator\n\t\tsorters []*Sorter\n\t\tready   bool\n\t\tresult  []*core.Scope\n\t\tpos     int\n\t}\n)\n\nconst (\n\tSortDirectionAsc  SortDirection = 1\n\tSortDirectionDesc SortDirection = -1\n)\n\nfunc SortDirectionFromString(str string) SortDirection {\n\tif strings.EqualFold(str, \"DESC\") {\n\t\treturn SortDirectionDesc\n\t}\n\n\treturn SortDirectionAsc\n}\n\nfunc IsValidSortDirection(direction SortDirection) bool {\n\tswitch direction {\n\tcase SortDirectionAsc, SortDirectionDesc:\n\t\treturn true\n\tdefault:\n\t\treturn false\n\t}\n}\n\nfunc NewSorter(fn Comparator, direction SortDirection) (*Sorter, error) {\n\tif fn == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"fn\")\n\t}\n\n\tif !IsValidSortDirection(direction) {\n\t\treturn nil, core.Error(core.ErrInvalidArgument, \"direction\")\n\t}\n\n\treturn &Sorter{fn, direction}, nil\n}\n\nfunc NewSortIterator(\n\tvalues Iterator,\n\tcomparators ...*Sorter,\n) (*SortIterator, error) {\n\tif values == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"values\")\n\t}\n\n\tif len(comparators) == 0 {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"comparator\")\n\t}\n\n\treturn &SortIterator{\n\t\tvalues,\n\t\tcomparators,\n\t\tfalse,\n\t\tnil,\n\t\t0,\n\t}, nil\n}\n\nfunc (iterator *SortIterator) Next(ctx ",
+            "rateLimited": false,
+            "seq": 19
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 900 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 600,
+            "ok": true,
+            "outputSummary": "{\"body\":\"This pull request removes support for the `STEP` loop syntax from the compiler, parser, and formatter, simplifying the handling of `FOR` loops to only support `FOR ... IN ...`, `FOR ... WHILE ...`, and `FOR ... DO WHILE ...` forms. It also cleans up related error handling and internal representations, ensuring consistency across the codebase.\\r\\n\\r\\n**Parser and Syntax Changes:**\\r\\n* Removed the `STEP` keyword and all grammar rules related to `STEP` loops from the ANTLR grammar files (`FqlLexer.g4`, `FqlParser.g4`). This means the language no longer recognizes or parses `STEP` loops. [[1]](diffhunk://#diff-45c131f41aa1fc25276e5221bc48038c1937106202899a6b3e30e7914c249984L116) [[2]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL233-R233) [[3]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL667)\\r\\n* Updated the parser's reserved word and token handling to reflect the removal of `STEP`. [[1]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL35-R35) [[2]](diffhunk://#diff-5557914e22ddc7c4a688aa87e968e16481c1201f89af1f8787b93f28b2cc43d7L38)\\r\\n\\r\\n**Compiler and Internal Representation:**\\r\\n* Removed all code related to the `ForStepLoop` kind from the loop core logic, including the `LoopKind` enum, loop struct fields, and associated methods for initialization and iteration. [[1]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L13-L15)",
+            "rateLimited": false,
+            "seq": 20
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 706 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 618,
+            "ok": true,
+            "outputSummary": "{\"body\":\"Fixes #705 \",\"paths\":[\"pkg/compiler/compiler_limit_test.go\",\"pkg/compiler/visitor.go\",\"pkg/parser/antlr/FqlParser.g4\",\"pkg/parser/fql/FqlParser.interp\",\"pkg/parser/fql/fql_parser.go\"],\"title\":\"Fixed inability to use dynamic values in LIMIT clause\",\"url\":\"https://github.com/MontFerret/ferret/pull/706\"}\n",
+            "rateLimited": false,
+            "seq": 21
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'bounded' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 676,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 22
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 990 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 725,
+            "ok": true,
+            "outputSummary": "{\"body\":\"\",\"paths\":[\"README.md\",\"pkg/compiler/internal/core/loop.go\",\"pkg/compiler/internal/core/loops.go\",\"pkg/compiler/internal/debug_point.go\",\"pkg/compiler/internal/expr.go\",\"pkg/compiler/internal/expr_member.go\",\"pkg/compiler/internal/expr_predicate.go\",\"pkg/compiler/internal/loop.go\",\"pkg/compiler/internal/loop_collect_agg.go\",\"pkg/compiler/internal/result_use.go\",\"pkg/compiler/internal/stmt.go\",\"pkg/formatter/formatter_test.go\",\"pkg/formatter/internal/clause_test.go\",\"pkg/formatter/internal/expression.go\",\"pkg/formatter/internal/expression_test.go\",\"pkg/formatter/internal/options.go\",\"pkg/formatter/internal/statement_test.go\",\"pkg/formatter/internal/test_helpers_test.go\",\"pkg/sdk/function_registration_example_test.go\",\"test/benchmarks/bench_for_result_use_test.go\",\"test/integration/compiler/compiler_body_completion_test.go\",\"test/integration/compiler/compiler_for_in_sort_test.go\",\"test/integration/compiler/compiler_return_distinct_test.go\",\"test/integration/formatter/formatter_array_literals_test.go\",\"test/integration/formatter/formatter_braced_blocks_test.go\",\"test/integration/formatter/formatter_coalesce_test.go\",\"test/integration/formatter/formatter_destructuring_test.go\",\"test/integration/formatter/formatter_literals_test.go\",\"test/integration/formatter/formatter_loop_test.go\",\"test/integration/formatter/formatter_object_literals_test.go\",\"test/integration/formatter/formatter_udf_test.go\",\"test/integration/formatter/formatter_var_test.go\",\"test/integration/formatte",
+            "rateLimited": false,
+            "seq": 23
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 1068 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 761,
+            "ok": true,
+            "outputSummary": "{\"body\":\"Expose filtered variable pages and child counts in the debugger API, with bounded reads for arrays, datasets, objects, and host-provided values. Add lifecycle and inspection coverage, benchmarks, and debugger documentation.\",\"paths\":[\".github/workflows/benchmark.yml\",\"api_contract_test.go\",\"debug_types.go\",\"docs/maintainers/architecture/debugger.md\",\"docs/maintainers/architecture/native-object-inspection-cost.md\",\"docs/maintainers/architecture/universal-api.md\",\"embedding_public_test.go\",\"go.mod\",\"go.sum\",\"pkg/debugger/blocking_execution_test.go\",\"pkg/debugger/breakpoint_set.go\",\"pkg/debugger/fake_execution_test.go\",\"pkg/debugger/fake_value_access_test.go\",\"pkg/debugger/format.go\",\"pkg/debugger/format_test.go\",\"pkg/debugger/inspection_batch.go\",\"pkg/debugger/inspection_page_test.go\",\"pkg/debugger/inspector.go\",\"pkg/debugger/inspector_test.go\",\"pkg/debugger/live_execution_test.go\",\"pkg/debugger/session.go\",\"pkg/debugger/session_close_test.go\",\"pkg/debugger/session_concurrency_test.go\",\"pkg/debugger/session_context_test.go\",\"pkg/debugger/session_lifecycle.go\",\"pkg/debugger/session_test.go\",\"pkg/debugger/types.go\",\"pkg/encoding/json/decoder.go\",\"pkg/encoding/msgpack/decoder.go\",\"pkg/engine/debug_session_benchmark_test.go\",\"pkg/engine/debug_session_test.go\",\"pkg/engine/debug_session_udf_resolution_test.go\",\"pkg/engine/session_benchmark_test.go\",\"pkg/engine/session_options.go\",\"pkg/engine/session_options_test.go\",\"pkg/internal/debugmap/map.go\",\"pkg/internal/debugmap/page.",
+            "rateLimited": false,
+            "seq": 24
+          },
+          {
+            "bucket": "core",
+            "command": "gh issue view 705 --repo MontFerret/ferret --comments",
+            "durationMs": 791,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 25
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 839 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 796,
+            "ok": true,
+            "outputSummary": "{\"body\":\"This pull request introduces several improvements to the Ferret compiler, focusing on simplifying register allocation, enhancing error diagnostics, and refactoring code generation for arrays and objects. The register allocator is now much simpler, with all register types unified and allocation logic streamlined. Error messages for incomplete range expressions and computed property accesses are now more user-friendly and precise. Additionally, code generation for arrays and objects has been refactored for clarity and efficiency.\\r\\n\\r\\nKey changes include:\\r\\n\\r\\n**Register Allocation Simplification:**\\r\\n- Unified the `RegisterAllocator` to remove register types and freelist management, now providing a single `Allocate()` method for all allocation needs. This greatly simplifies register management and related code. [[1]](diffhunk://#diff-4fe93905060305063f9ebbe0048d838ef5f7963a6d16b2834799f5173634deebL4-L157) [[2]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L165-R165) [[3]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L177-R184) [[4]](diffhunk://#diff-a64f4f3d30c7bb3acdc489ebb21327f11df0de60e77652e63a288ad675a9e68cL38-R38) [[5]](diffhunk://#diff-74080300bcdcc578d33d65b3a174a6331b0bc0e17908b3d1b8eea9bcdc78e3bfL103-L106) [[6]](diffhunk://#diff-74080300bcdcc578d33d65b3a174a6331b0bc0e17908b3d1b8eea9bcdc78e3bfL137-L141)\\r\\n\\r\\n**Array and Object Code Generation Refactor:**\\r\\n- Refactored `EmitArray",
+            "rateLimited": false,
+            "seq": 26
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'bounded' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1377,
+            "ok": true,
+            "outputSummary": "1068\tfeat(debugger): add bounded variable paging and child providers\thttps://github.com/MontFerret/ferret/pull/1068\tmerged\n1051\tfeat(diagnostics): implement array literal analysis and entry validation\thttps://github.com/MontFerret/ferret/pull/1051\tmerged\n979\tSplit overloaded standard functions\thttps://github.com/MontFerret/ferret/pull/979\tmerged\n1018\tdebugger: rename stepping commands for clarity and consistency\thttps://github.com/MontFerret/ferret/pull/1018\tmerged\n1017\tapi: add `WithSessionFSRoot` to support session-specific filesystem overrides\thttps://github.com/MontFerret/ferret/pull/1017\tmerged\n1015\tapi: replace `runtime` and `logging` aliases with dedicated public types\thttps://github.com/MontFerret/ferret/pull/1015\tmerged\n1011\tChore/api normalization\thttps://github.com/MontFerret/ferret/pull/1011\tmerged\n1023\tIntegrate lifecycle management for host services\thttps://github.com/MontFerret/ferret/pull/1023\tmerged\n1019\tstdlib(strings): remove legacy string functions and tests, introduce namespaces for encoding and crypto operations\thttps://github.com/MontFerret/ferret/pull/1019\tmerged\n1021\tdebugger(api): integrate universal types and validations for debugger integration\thttps://github.com/MontFerret/ferret/pull/1021\tmerged\n1020\tfeat(stdlib): object funcs refactoring\thttps://github.com/MontFerret/ferret/pull/1020\tmerged\n1028\tModularize API\thttps://github.com/MontFerret/ferret/pull/1028\tmerged\n1027\tengine: refactor session construction and execution ownership flow\thttps://git",
+            "rateLimited": false,
+            "seq": 27
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=docs/maintainers/architecture/runtime.md&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:12]'",
+            "durationMs": 471,
+            "ok": true,
+            "outputSummary": "[[\"e45153df\",\"refactor(encoding): Add tests and refactor output handling for robustness (#1058)\"],[\"35693eb3\",\"refactor(output): Refactor output handling with `collect` functions and add tests (#1057)\"],[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"6040a0f7\",\"feat(collections): update function references to use canonical namespace and add compatibility tests (#1045)\"],[\"68b6e3db\",\"docs: restructure maintainer documentation (#1042)\"]]\n",
+            "rateLimited": false,
+            "seq": 28
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=test/spec/compile/checks.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 492,
+            "ok": true,
+            "outputSummary": "[[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"bbfa97e4\",\"Chore/testing refactoring (#906)\"]]\n",
+            "rateLimited": false,
+            "seq": 29
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_helpers.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:30]'",
+            "durationMs": 498,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"]]\n",
+            "rateLimited": false,
+            "seq": 30
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/emitter_extension.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 504,
+            "ok": true,
+            "outputSummary": "[[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"12daa859\",\"Next optional member imp (#851)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"8f08afee\",\"Next runtime errors (#840)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"1816d4b5\",\"Refactor comparison operator names: rename OpNeq to OpNe and update related logic for consistency in comparison operations.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline function naming and argument handling, add `Count` function to collections, and enhance code comments for readability.\"],[\"0e020587\",\"Refactor `ExprCompiler` and `LoopCollectCompiler`: extract function name compilation logic, introduce `aggregateSelector` struct, improve aggregation handling with grouped and global selectors, optimi",
+            "rateLimited": false,
+            "seq": 31
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/symbols.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 523,
+            "ok": true,
+            "outputSummary": "[[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"fa7ebddc\",\"feat: add support for hidden bindings, transitive capture propagation, and UDF metadata improvements (#975)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"4c0b4a16\",\"Optimize string concatenation with new concat-chain lowering (#903)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"d1318f7e\",\"feat: add support for implicit member expressions in FQL (#871)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"eb1072b6\",\"Refactor step loop handling: introduce increment/decrement tokens, enhance VM operand equality, update symbol table for local symbols, and replace obsolete test cases. (#825)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"948b6b69\",\"Add tests for function calls and variable declarations: implement unit tests for function call behavior and variable handling in the compiler, enhancing test coverage and ensuring correctness.\"],[\"c3364ed4\",\"Refactor `LIST`, `MAP`, and `RANGE` opcodes to `L",
+            "rateLimited": false,
+            "seq": 32
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_collect.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 524,
+            "ok": true,
+            "outputSummary": "[[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"0ee8e0fc\",\"Remove `fql_lexer.go`: delete unused generated lexer code from the parser package.\"],[\"74f3452e\",\"Refactor `LoopCollectCompiler`: simplify aggregation function call handling, optimize register allocation, streamline loop source setup, and update function arguments for consistency.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline function naming and argument handling, add `Count` function to collections, and enhance code comments for readability.\"],[\"e619212a\",\"Refactor `LoopCollectCompiler`: enhance COLLECT clause processing by improving aggregation and grouping handling, optimizing register usage, and updating projection logic.\"],[\"81b7cfd2\",\"Refactor loop collection: enhance `CollectorSpec` with destination handling, streamline projection logic, improve aggregation handling, optimize register allocation, and update `COLLECT` integration tests.\"],[\"8c41c503\",\"Refactor `LoopCollectCompiler`: replace `aggregateSelector` with `core.AggregateSelector`, introduce `CollectorSpec` struct, streamline grouping and aggregation handling, optimize register u",
+            "rateLimited": false,
+            "seq": 33
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=docs/maintainers/architecture/overview.md&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:12]'",
+            "durationMs": 530,
+            "ok": true,
+            "outputSummary": "[[\"ebb0967f\",\"fix(formatter): preserve string values and recovery range boundaries (#1063)\"],[\"8c5d6dfc\",\"fix(formatter): preserve range and return token boundaries (#1062)\"],[\"5f452b5e\",\"(fix): Fix formatter Unicode handling and failure propagation (#1061)\"],[\"e45153df\",\"refactor(encoding): Add tests and refactor output handling for robustness (#1058)\"],[\"35693eb3\",\"refactor(output): Refactor output handling with `collect` functions and add tests (#1057)\"],[\"77e403e6\",\"feat(runtime): add version metadata support to New and Wrap functions (#1053)\"],[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"3d0497b7\",\"feat(diagnostics): implement array literal analysis and entry validation (#1051)\"],[\"6cea8d88\",\"docs(formatter): detail diagnostic rendering and expand test coverage (#1049)\"],[\"e0e78b79\",\"Refine parser diagnostics span documentation and tests (#1048)\"],[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"ef430a70\",\"feat(msgpack): improve integer handling with boundary tests and 32-bit support (#1046)\"]]\n",
+            "rateLimited": false,
+            "seq": 34
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_collect_agg.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 532,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"bf2739b4\",\"Feat/no alloc discard (#990)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"13e19fd6\",\"Next compiler cleanup (#879)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"f2305be2\",\"Template string literals (#856)\"],[\"ee22568e\",\"Next formatter (#855)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"df2336c0\",\"Add support for 'AS' aliasing in USE statements and update related logic (#848)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"74f3452e\",\"Refactor `LoopCollectCompiler`: simplify aggregation function call handling, optimize register allocation, streamline loop source setup, and update function arguments for consistency.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline fun",
+            "rateLimited": false,
+            "seq": 35
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/validation.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 540,
+            "ok": true,
+            "outputSummary": "[[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"fbbd1a39\",\"Chore/api normalization (#1011)\"],[\"34d35d90\",\"Feat/func case ins (#992)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"a130af0e\",\"feat: add support for arity-overloaded host functions (#978)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"dd566eae\",\"Chore/arg errors (#922)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"6fafc61c\",\"feat: add byte code serialization (#908)\"]]\n",
+            "rateLimited": false,
+            "seq": 36
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/opcode.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 562,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"7743b144\",\"Add fallible comparison interfaces (#980)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"d7dc39e6\",\"Next opcode normalization (#877)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"],[\"e9259f5e\",\"Next functions builder (#872)\"],[\"f2305be2\",\"Template string literals (#856)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"]]\n",
+            "rateLimited": false,
+            "seq": 37
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/options.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 564,
+            "ok": true,
+            "outputSummary": "[[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"366a5dd8\",\"Chore/api normalization 2 (#1014)\"],[\"06cbf6d2\",\"refactor(compiler): updated `compiler.New` to enforce error handling during tests (#1003)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"2248f42c\",\"Refactor namespaces and standard library integration: remove `NamespaceContainer` from `compiler`, migrate namespace logic to `runtime`, replace `WithFunctions` with new standard library helpers in tests, and improve error handling in function registration.\"],[\"38ebb2a4\",\"some work around function invokation\"],[\"b700d17a\",\"Updated README\"]]\n",
+            "rateLimited": false,
+            "seq": 38
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/opcode_meta.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 574,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"]]\n",
+            "rateLimited": false,
+            "seq": 39
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/call_resolver.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 573,
+            "ok": true,
+            "outputSummary": "[[\"a30ca1a3\",\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\"],[\"fa7ebddc\",\"feat: add support for hidden bindings, transitive capture propagation, and UDF metadata improvements (#975)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"]]\n",
+            "rateLimited": false,
+            "seq": 40
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/loop.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:30]'",
+            "durationMs": 592,
+            "ok": true,
+            "outputSummary": "[[\"a30ca1a3\",\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\"],[\"bf2739b4\",\"Feat/no alloc discard (#990)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"45ea08c6\",\"Chore/drop for step (#900)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"d4d42ca7\",\"feat: implement VM pool for session reuse and resource management (#895)\"],[\"d5c0aacb\",\"refactor: apply `fieldalignment` tool fixes for struct field order optimization\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"c84354f1\",\"Array expressions (#847)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"c12b7345\",\"Refactor loop handling: rename ForWhileLoop to WhileLoop, introduce DoWhileLoop, and update related test cases\"],[\"eb1072b6\",\"Refactor step loop handling: introduce increment/decrement tokens, enhance VM operand equality, update symbol table for local symbols, and replace obsolete test cases. (#825)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"26e4364e\",\"Add support for \\\"FOR var = init WHILE condition STEP var = expr\\\" syntax (#815)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"8c41c503\",\"Refactor `LoopCollectCompiler`: replace ",
+            "rateLimited": false,
+            "seq": 41
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/optimization/pass_liveness.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 609,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"13e19fd6\",\"Next compiler cleanup (#879)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"]]\n",
+            "rateLimited": false,
+            "seq": 42
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/vm.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 726,
+            "ok": true,
+            "outputSummary": "[[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"624fd6aa\",\"Feat/stdlib random (#1039)\"],[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"c390924f\",\"debugger(api): integrate universal types and validations for debugger integration (#1021)\"],[\"fbbd1a39\",\"Chore/api normalization (#1011)\"],[\"f760c7ff\",\"test(vm): add and validate comprehensive test coverage for VM and environment options (#1009)\"],[\"1ea59f68\",\"Add overloadable host arithmetic capabilities (#999)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"7a8e59ac\",\"Chore/json lib drop (#986)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"7743b144\",\"Add fallible comparison interfaces (#980)\"],[\"a130af0e\",\"feat: add support for arity-overloaded host functions (#978)\"],[\"f59a076a\",\"feat: refactor duration handling, add temporal coercion (#977)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths",
+            "rateLimited": false,
+            "seq": 43
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/pulls/990/files?per_page=100' --jq '[.[]|select(.filename==\"pkg/compiler/internal/loop.go\")|{file:.filename,patch:.patch}]'",
+            "durationMs": 606,
+            "ok": true,
+            "outputSummary": "[{\"file\":\"pkg/compiler/internal/loop.go\",\"patch\":\"@@ -91,32 +91,49 @@ func (c *LoopCompiler) bind(\\n // or a FOR WHILE/DO WHILE loop.\\n // Returns an operand representing the destination of the loop results.\\n func (c *LoopCompiler) Compile(ctx fql.IForExpressionContext) bytecode.Operand {\\n-\\treturn c.CompileWithOuterRecoveryPlan(ctx, core.RecoveryPlan{})\\n+\\treturn c.compileWithResultUse(ctx, resultRequired)\\n+}\\n+\\n+// CompileDiscarded evaluates a FOR expression without retaining its result.\\n+func (c *LoopCompiler) CompileDiscarded(ctx fql.IForExpressionContext) bytecode.Operand {\\n+\\treturn c.compileWithResultUse(ctx, resultDiscarded)\\n }\\n \\n // CompileWithOuterRecoveryPlan is the supported cross-compiler entrypoint for\\n // FOR expressions that need their recovery tails merged with an outer plan.\\n func (c *LoopCompiler) CompileWithOuterRecoveryPlan(ctx fql.IForExpressionContext, outerPlan core.RecoveryPlan) bytecode.Operand {\\n+\\treturn c.compileWithResultUseAndOuterRecoveryPlan(ctx, resultRequired, outerPlan)\\n+}\\n+\\n+func (c *LoopCompiler) compileWithResultUse(ctx fql.IForExpressionContext, use resultUse) bytecode.Operand {\\n+\\treturn c.compileWithResultUseAndOuterRecoveryPlan(ctx, use, core.RecoveryPlan{})\\n+}\\n+\\n+func (c *LoopCompiler) compileWithResultUseAndOuterRecoveryPlan(\\n+\\tctx fql.IForExpressionContext,\\n+\\tuse resultUse,\\n+\\touterPlan core.RecoveryPlan,\\n+) bytecode.Operand {\\n \\tif ctx == nil {\\n \\t\\treturn bytecode.NoopOperand\\n \\t}\\n \\n \\tif outerPlan",
+            "rateLimited": false,
+            "seq": 44
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'top k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 653,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 45
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sorting' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 919,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n863\trefactor: rename runtime package to sdk and update related functions\thttps://github.com/MontFerret/ferret/pull/863\tmerged\n872\tNext functions builder\thttps://github.com/MontFerret/ferret/pull/872\tmerged\n900\tChore/drop for step\thttps://github.com/MontFerret/ferret/pull/900\tmerged\n",
+            "rateLimited": false,
+            "seq": 46
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'top k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 933,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 47
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'memory' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1103,
+            "ok": true,
+            "outputSummary": "459\tAsync iteration\thttps://github.com/MontFerret/ferret/issues/459\topen\n351\tAdd functions for perf audit\thttps://github.com/MontFerret/ferret/issues/351\tclosed\n489\tAdd support of synthetic navigation to HTTP driver\thttps://github.com/MontFerret/ferret/issues/489\tclosed\n735\tInstallation documentation is incorrect\thttps://github.com/MontFerret/ferret/issues/735\tclosed\n553\tDon't stop script execution on non HTTP 200 \thttps://github.com/MontFerret/ferret/issues/553\tclosed\n95\tArray and Object Deepcopy function\thttps://github.com/MontFerret/ferret/issues/95\tclosed\n14\tAdd DOWNLOAD function\thttps://github.com/MontFerret/ferret/issues/14\tclosed\n488\tHow to get rid of converted characters in URLs \thttps://github.com/MontFerret/ferret/issues/488\tclosed\n307\tWAIT_ELEMENT\thttps://github.com/MontFerret/ferret/issues/307\tclosed\n420\tHigh and growing memory/cpu when using cdp\thttps://github.com/MontFerret/ferret/issues/420\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n426\tFailed to execute the query  - element detached\thttps://github.com/MontFerret/ferret/issues/426\tclosed\n385\tLoad HTML pages from memory\thttps://github.com/MontFerret/ferret/issues/385\tclosed\n",
+            "rateLimited": false,
+            "seq": 48
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sorting' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1132,
+            "ok": true,
+            "outputSummary": "428\tPAGINATION() function sometimes works and sometimes it doesn't\thttps://github.com/MontFerret/ferret/issues/428\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n",
+            "rateLimited": false,
+            "seq": 49
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'memory' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1178,
+            "ok": true,
+            "outputSummary": "1065\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1065\tclosed\n1054\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1054\tclosed\n976\tFeat/duration type\thttps://github.com/MontFerret/ferret/pull/976\tmerged\n895\tfeat: implement VM pool for session reuse and resource management\thttps://github.com/MontFerret/ferret/pull/895\tmerged\n820\tAdd comprehensive test coverage to pkg/compiler/internal/core package\thttps://github.com/MontFerret/ferret/pull/820\tclosed\n947\tfeat: add benchmarks and tests for array question lowering and expansion\thttps://github.com/MontFerret/ferret/pull/947\tmerged\n828\tIntroduce memory management for function caching\thttps://github.com/MontFerret/ferret/pull/828\tmerged\n896\tFeat/vm result\thttps://github.com/MontFerret/ferret/pull/896\tmerged\n899\tChore/struct split\thttps://github.com/MontFerret/ferret/pull/899\tmerged\n434\tAdded possibility to load pages from memory\thttps://github.com/MontFerret/ferret/pull/434\tmerged\n394\t Load HTML pages from memory #385 \thttps://github.com/MontFerret/ferret/pull/394\tclosed\n213\tPrevent memory leak\thttps://github.com/MontFerret/ferret/pull/213\tmerged\n388\tLoad HTML pages from memory \thttps://github.com/MontFerret/ferret/pull/388\tclosed\n407\tEvent broker performance improvement\thttps://github.com/MontFerret/ferret/pull/407\tmerged\n",
+            "rateLimited": false,
+            "seq": 50
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'data set' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 685,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 51
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'SORT in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 694,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 52
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'retention' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 803,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 53
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sort limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 854,
+            "ok": true,
+            "outputSummary": "839\tRegister SSA\thttps://github.com/MontFerret/ferret/pull/839\tmerged\n",
+            "rateLimited": false,
+            "seq": 54
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 863,
+            "ok": true,
+            "outputSummary": "480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n582\tLacking documentation\thttps://github.com/MontFerret/ferret/issues/582\tclosed\n",
+            "rateLimited": false,
+            "seq": 55
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'LIMIT in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1040,
+            "ok": true,
+            "outputSummary": "706\tFixed inability to use dynamic values in LIMIT clause\thttps://github.com/MontFerret/ferret/pull/706\tmerged\n",
+            "rateLimited": false,
+            "seq": 56
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'retention' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1182,
+            "ok": true,
+            "outputSummary": "895\tfeat: implement VM pool for session reuse and resource management\thttps://github.com/MontFerret/ferret/pull/895\tmerged\n",
+            "rateLimited": false,
+            "seq": 57
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/pulls/706/files?per_page=100' --jq '[.[]|select(.filename|test(\"visitor.go|FqlParser.g4\"))|{file:.filename,patch:.patch}]'",
+            "durationMs": 613,
+            "ok": true,
+            "outputSummary": "[{\"file\":\"pkg/compiler/visitor.go\",\"patch\":\"@@ -422,20 +422,25 @@ func (v *visitor) visitLimitClause(c fql.ILimitClauseContext, scope *scope) (cor\\n \\n func (v *visitor) visitLimitClauseValue(c fql.ILimitClauseValueContext, scope *scope) (core.Expression, error) {\\n \\tctx := c.(*fql.LimitClauseValueContext)\\n-\\tliteralCtx := ctx.IntegerLiteral()\\n \\n-\\tif literalCtx != nil {\\n+\\tif literalCtx := ctx.IntegerLiteral(); literalCtx != nil {\\n \\t\\ti, err := strconv.Atoi(literalCtx.GetText())\\n \\t\\tif err != nil {\\n \\t\\t\\treturn nil, err\\n \\t\\t}\\n \\n \\t\\treturn literals.NewIntLiteral(i), nil\\n+\\t} else if paramCtx := ctx.Param(); paramCtx != nil {\\n+\\t\\treturn v.visitParam(paramCtx.(fql.IParamContext), scope)\\n+\\t} else if variableCtx := ctx.Variable(); variableCtx != nil {\\n+\\t\\treturn v.visitVariable(variableCtx, scope)\\n+\\t} else if funcCtx := ctx.FunctionCallExpression(); funcCtx != nil {\\n+\\t\\treturn v.visitFunctionCallExpression(funcCtx, scope)\\n+\\t} else if memCtx := ctx.MemberExpression(); memCtx != nil {\\n+\\t\\treturn v.visitMemberExpression(memCtx, scope)\\n \\t}\\n \\n-\\tparamCtx := ctx.Param()\\n-\\n-\\treturn v.visitParam(paramCtx.(fql.IParamContext), scope)\\n+\\treturn nil, v.unexpectedToken(ctx)\\n }\\n \\n func (v *visitor) visitFilterClause(c fql.IFilterClauseContext, scope *scope) (core.Expression, error) {\"},{\"file\":\"pkg/parser/antlr/FqlParser.g4\",\"patch\":\"@@ -96,6 +96,9 @@ limitClause\\n limitClauseValue\\n     : IntegerLiteral\\n     | param\\n+    | variable\\n+    | functionC",
+            "rateLimited": false,
+            "seq": 58
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 696,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 59
+          }
+        ],
+        "executionTimeSeconds": 287.268588,
+        "findings": [
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 corresponding authored lines (0%); loop-control machinery does not bound a sorter.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); debugger and existing loop-handoff repairs do not cap retained rows.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); loop-invariant hoisting is a different optimization.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 14/1,122 (1.25%) corresponding authored lines in pruning SORT-carried bindings, but no shared LIMIT gate or bounded-sort engine.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Medium"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); collation changes key comparison rather than row retention.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); WINDOW frames and ranking do not supply bounded sorting.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 13/1,122 (1.16%) corresponding authored lines in a register-occupancy scan, used for a different purpose; no shared bound or heap.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Medium"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); source-level variable inlining shares mutation-safety concerns, not bounded-sort implementation.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          }
+        ],
+        "ghCallCount": 60,
+        "ghSearchCount": 26,
+        "promptVersion": "17",
+        "reasoning": "I adopt the completed pairwise distinct rulings against their recorded counts: the two nonzero correspondences are 14/1,122 (1.25%) with [another submission] and 13/1,122 (1.16%) with [another submission]; the other measured pairs are 0/1,122. Each stated ratio is a clear minority, and no entry records a binding derivative shape or a test-proof contradiction. The divisor is the subject’s 1,174 nonblank authored lines less 20 repeated sorter-wiring lines and 32 pre-existing comparator/projection lines. I checked the two partial candidates’ implementing patches: one prunes unused SORT-carried bindings, and the other scans registers to prevent variable-copy aliasing. Neither supplies fixed-LIMIT eligibility or bounded sorting. I also checked the previously cited inliner’s description and implementation surface; it has no shared solution file. The prior gate’s 1,028 divisor and zero-overlap claim for the variable-copy candidate are superseded by the current counts.\n\nAs a set, those two correspondences occupy different, small helper slices: 27/1,122 (2.41%) in total, leaving 1,095/1,122 (97.59%) unmatched even before applying the rule that slivers are not union part-sources. No candidate delivers a major block of the fixed-LIMIT gate or the row-releasing heap, and no recurring bounded-sort kit is recorded. The four different-project candidates—[another submission], [another submission], [another submission] and [another submission]—are reference designs, not counted code: Ferret does not import their implementations on the graded path, and no distinctive transplant is demonstrated.\n\nI rechecked the previous upstream leads. The repository’s main HEAD is the pinned commit. History searches covered every changed solution path; the two newly created VM paths are absent at base and have empty path histories. At base, Sorter.Set and MultiSorter.Set append every row and sort on Iterate; LoopCompiler.compileSortClause delegates without a LIMIT-bound decision. Open-and-closed PR/issue searches around SORT, LIMIT, sorter, sorting, bounded retention, heap, top-k and optimization found no implementing proposal or capability-level rejection. PR #706 adds dynamic LIMIT syntax, already present through compileLimitClauseValue at base; PR #990’s CompileDiscarded omits an unused loop result, not sorted rows. PRs #839 and #1068 concern registers and debugger paging, and #900 removes STEP loops, not this capability. I read v1’s pkg/runtime/collections/sort.go:SortIterator.sort, which materializes input with ToSlice, and pkg/runtime/expressions/clauses/limit.go:LimitClause.Iterate, which wraps its source separately: neither bounds sorting during collection. No marginal public implementation is credited with a graded function (0/58 top-level graded tests); there is no public block to stack with the corpus overlaps. Finally, README.md describes an efficient embedded bytecode runtime, CONTRIBUTING.md invites feature proposals, and docs/maintainers/engineering/principles.md calls for correctness-preserving optimization. No task-level repo contradiction is established.",
+        "summary": "The bounded SORT/LIMIT optimization is distinct from the older tasks, has no confirmed cribbable upstream implementation, and fits Ferret’s optimization goals.",
+        "upstreamRequestCount": 2,
+        "verdict": "pass"
+      },
+      "status": "completed"
+    },
+    "fresh": true,
+    "freshPass": true,
+    "inFlight": false,
+    "isAdmin": false,
+    "isReviewerOrAbove": false,
+    "latestVerdict": "pass",
+    "staleReason": null,
+    "verdictRun": {
+      "completedAt": 1795684171627,
+      "createdAt": 1795683881606,
+      "jobId": "nx7d0zky6f7mm0gr84ds06rx598jzzcp",
+      "output": {
+        "completed": true,
+        "confidence": "high",
+        "executionLog": [
+          {
+            "bucket": "core",
+            "command": "gh api /repos/MontFerret/ferret --jq '{default_branch:.default_branch,description:.description,updated_at:.updated_at}'",
+            "durationMs": 422,
+            "ok": true,
+            "outputSummary": "{\"default_branch\":\"main\",\"description\":\"Declarative data automation language and Go runtime for structured extraction workflows.\",\"updated_at\":\"2026-11-26T08:37:33Z\"}\n",
+            "rateLimited": false,
+            "seq": 0
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort' --repo MontFerret/ferret --limit 100 --json number,title,url,state,createdAt --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 988,
+            "ok": true,
+            "outputSummary": "136\tDocumentation\thttps://github.com/MontFerret/ferret/issues/136\tclosed\n480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n795\tDocumentation missing for a DSL? Broken REPL?\thttps://github.com/MontFerret/ferret/issues/795\tclosed\n62\tdistributed\thttps://github.com/MontFerret/ferret/issues/62\tclosed\n10\tAdd object functions\thttps://github.com/MontFerret/ferret/issues/10\tclosed\n9\tAdd array functions\thttps://github.com/MontFerret/ferret/issues/9\tclosed\n280\tWhat should be the origin when NAVIGATE\thttps://github.com/MontFerret/ferret/issues/280\tclosed\n582\tLacking documentation\thttps://github.com/MontFerret/ferret/issues/582\tclosed\n208\tWebsite\thttps://github.com/MontFerret/ferret/issues/208\tclosed\n",
+            "rateLimited": false,
+            "seq": 1
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sort' --repo MontFerret/ferret --limit 100 --json number,title,url,state,createdAt --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1139,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n859\tFormatter refactor\thttps://github.com/MontFerret/ferret/pull/859\tmerged\n1065\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1065\tclosed\n1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n1054\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1054\tclosed\n845\tUpdated collection interfaces for consistency\thttps://github.com/MontFerret/ferret/pull/845\tmerged\n863\trefactor: rename runtime package to sdk and update related functions\thttps://github.com/MontFerret/ferret/pull/863\tmerged\n1014\tChore/api normalization 2\thttps://github.com/MontFerret/ferret/pull/1014\tmerged\n872\tNext functions builder\thttps://github.com/MontFerret/ferret/pull/872\tmerged\n743\t[WIP] Add synthetic nav to http driver\thttps://github.com/MontFerret/ferret/pull/743\tclosed\n839\tRegister SSA\thttps://github.com/MontFerret/ferret/pull/839\tmerged\n841\tNext const prop\thttps://github.com/MontFerret/ferret/pull/841\tmerged\n878\tAdd support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE\thttps://github.com/MontFerret/ferret/pull/878\tmerged\n900\tChore/drop for step\thttps://github.com/MontFerret/ferret/pull/900\tmerged\n896\tFea",
+            "rateLimited": false,
+            "seq": 2
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/sort_limit.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 446,
+            "ok": true,
+            "outputSummary": "[]\n",
+            "rateLimited": false,
+            "seq": 3
+          },
+          {
+            "bucket": "core",
+            "command": "gh api /repos/MontFerret/ferret/branches/main --jq '.commit.sha'",
+            "durationMs": 460,
+            "ok": true,
+            "outputSummary": "ac2db0dc847dd3bf9ec974f38302af9a9371993a\n",
+            "rateLimited": false,
+            "seq": 4
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter_bound.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 479,
+            "ok": true,
+            "outputSummary": "[]\n",
+            "rateLimited": false,
+            "seq": 5
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter_multi.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 496,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"Add fallible comparison interfaces (#980)\",\"sha\":\"7743b144f152\"},{\"message\":\"Chore/vm cleanup 2 (#890)\",\"sha\":\"6c1d44bdbe48\"},{\"message\":\"refactor: change Compare return type from int64 to int for consistency (#867)\",\"sha\":\"e9b51313414f\"},{\"message\":\"refactor: rename runtime package to sdk and update related functions (#863)\",\"sha\":\"76aa6397d38d\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Updated collection interfaces for consistency (#845)\",\"sha\":\"20a58fc5d396\"},{\"message\":\"Implement array comparison operators: add ArrayAll, ArrayAny, and ArrayNone functions for enhanced array handling and comparison logic.\",\"sha\":\"b11d35d917a4\"}]\n",
+            "rateLimited": false,
+            "seq": 6
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/internal/data/sorter.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 508,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"Add fallible comparison interfaces (#980)\",\"sha\":\"7743b144f152\"},{\"message\":\"Chore/vm cleanup 2 (#890)\",\"sha\":\"6c1d44bdbe48\"},{\"message\":\"refactor: change Compare return type from int64 to int for consistency (#867)\",\"sha\":\"e9b51313414f\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Updated collection interfaces for consistency (#845)\",\"sha\":\"20a58fc5d396\"},{\"message\":\"Implement array comparison operators: add ArrayAll, ArrayAny, and ArrayNone functions for enhanced array handling and comparison logic.\",\"sha\":\"b11d35d917a4\"}]\n",
+            "rateLimited": false,
+            "seq": 7
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_sort.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 528,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"feat: add structured destructuring (#988)\",\"sha\":\"fd6bf496c7cb\"},{\"message\":\"Chore/compiler cleanup (#919)\",\"sha\":\"01136ac84ac9\"},{\"message\":\"Feat/var keyword (#898)\",\"sha\":\"75a699b20281\"},{\"message\":\"Feat/vm result (#896)\",\"sha\":\"d9f7dfa2f559\"},{\"message\":\"Next fusion aggr (#853)\",\"sha\":\"2d7966fbfb54\"},{\"message\":\"Update import paths to v2 for runtime and vm packages (#846)\",\"sha\":\"158a80577e9f\"},{\"message\":\"Next obj cache (#842)\",\"sha\":\"4305f3c7b18c\"},{\"message\":\"Register SSA (#839)\",\"sha\":\"3369dbc7c070\"},{\"message\":\"Refactor loop handling: rename ForWhileLoop to WhileLoop, introduce DoWhileLoop, and update related test cases\",\"sha\":\"c12b7345dc3f\"},{\"message\":\"Next step loop aggr (#823)\",\"sha\":\"9c33354a8c2c\"},{\"message\":\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\",\"sha\":\"b2163ebc1455\"},{\"message\":\"Add tests for function calls and variable declarations: implement unit tests for function call behavior and variable handling in the compiler, enhancing test coverage and ensuring correctness.\",\"sha\":\"948b6b698e71\"},{\"message\":\"Refactor loop compilation: introduce `ScopeProjection` for improved scope management, optimize key/value variable handling, update scope packing/unpacking logic, enhance integration tests, and organize imports.\",\"sha\":\"b0d89cc3b6ef\"},{\"message\":\"Refactor `LIST`, `MAP`, and `RANGE` opcodes to ",
+            "rateLimited": false,
+            "seq": 8
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop.go&per_page=100' --jq 'map({sha:(.sha[0:12]),message:(.commit.message|split(\"\\n\")[0])})'",
+            "durationMs": 679,
+            "ok": true,
+            "outputSummary": "[{\"message\":\"feat: enhance expression handling with support for parenthesized loops and syntax tokens (#995)\",\"sha\":\"63ba629f058b\"},{\"message\":\"feat: add support for returnless `FOR` loops (#994)\",\"sha\":\"d1659ebaef3a\"},{\"message\":\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\",\"sha\":\"a30ca1a335ac\"},{\"message\":\"feat: add support for array and object spread operations (#991)\",\"sha\":\"206dc4eb3698\"},{\"message\":\"Feat/no alloc discard (#990)\",\"sha\":\"bf2739b40809\"},{\"message\":\"refactor: enforce explicit `RETURN` for all `FOR` expressions and update tests (#989)\",\"sha\":\"70a7f0e38af0\"},{\"message\":\"feat: add structured destructuring (#988)\",\"sha\":\"fd6bf496c7cb\"},{\"message\":\"chore: update autogenerated FqlParser.interp file (#954)\",\"sha\":\"0492cb88289b\"},{\"message\":\"Feat/debugger (#950)\",\"sha\":\"393ef4498a26\"},{\"message\":\"feat: add WAITFOR expression support in loop constructs (#942)\",\"sha\":\"fd8c04f8f4b7\"},{\"message\":\"fix: add support for dispatch expressions in loop bodies (#938)\",\"sha\":\"be0a60786a2e\"},{\"message\":\"feat: implement DELETE statement support and related diagnostics (#937)\",\"sha\":\"9f73b5de6599\"},{\"message\":\"Chore/compiler cleanup (#919)\",\"sha\":\"01136ac84ac9\"},{\"message\":\"Feat/error tail (#918)\",\"sha\":\"0bb7fd0d3791\"},{\"message\":\"Feat/fs (#911)\",\"sha\":\"160ebad6bd50\"},{\"message\":\"Chore/drop for step (#900)\",\"sha\":\"45ea08c61964\"},{\"message\":\"Feat/var keyword (#898)\",\"sha\":\"75a699b20281\"},{\"message\":\"Next compiler cleanup (#879)\",\"sha\":\"13",
+            "rateLimited": false,
+            "seq": 9
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'optimization' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 705,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 10
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'top-k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 711,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 11
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sorter' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 886,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 12
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sorter' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 987,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n845\tUpdated collection interfaces for consistency\thttps://github.com/MontFerret/ferret/pull/845\tmerged\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n896\tFeat/vm result\thttps://github.com/MontFerret/ferret/pull/896\tmerged\n",
+            "rateLimited": false,
+            "seq": 13
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1026,
+            "ok": true,
+            "outputSummary": "75\tImplement array expansion\thttps://github.com/MontFerret/ferret/issues/75\tclosed\n480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n705\tVariable in LIMIT clause\thttps://github.com/MontFerret/ferret/issues/705\tclosed\n556\tUnable to get dynamic elements after scrolling\thttps://github.com/MontFerret/ferret/issues/556\tclosed\n549\tnode is either not visible or not an HTMLElement / GetAttributes: rpc error: Could not find node with given id\thttps://github.com/MontFerret/ferret/issues/549\tclosed\n302\tShare your use case\thttps://github.com/MontFerret/ferret/issues/302\tclosed\n6\tImplement string functions\thttps://github.com/MontFerret/ferret/issues/6\tclosed\n9\tAdd array functions\thttps://github.com/MontFerret/ferret/issues/9\tclosed\n262\tFQL WHILE loop\thttps://github.com/MontFerret/ferret/issues/262\tclosed\n244\tPagination with a \"Load more\" button\thttps://github.com/MontFerret/ferret/issues/244\tclosed\n475\tUnable to use keywords as functions using namespaces\thttps://github.com/MontFerret/ferret/issues/475\tclosed\n280\tWhat should be the origin when NAVIGATE\thttps://github.com/MontFerret/ferret/issues/280\tclosed\n424\tCannot paginate within iframe\thttps://github.com/MontFerret/ferret/issues/424\tclosed\n428\tPAGINATION() function sometimes works and sometimes it doesn't\thttps://github.com/MontFerret/ferret/issues/428\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n547\thow to scroll and scrape\thttps://gi",
+            "rateLimited": false,
+            "seq": 14
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'heap' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1275,
+            "ok": true,
+            "outputSummary": "1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n",
+            "rateLimited": false,
+            "seq": 15
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'optimization' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1810,
+            "ok": true,
+            "outputSummary": "1052\tMoved tail-call optimization to the compiler optimizer\thttps://github.com/MontFerret/ferret/pull/1052\tmerged\n1057\trefactor(output): Refactor output handling with `collect` functions and add tests\thttps://github.com/MontFerret/ferret/pull/1057\tmerged\n1016\tCodex/session fs root\thttps://github.com/MontFerret/ferret/pull/1016\tclosed\n1024\tExtract native engine and restore curated root facade\thttps://github.com/MontFerret/ferret/pull/1024\tmerged\n1014\tChore/api normalization 2\thttps://github.com/MontFerret/ferret/pull/1014\tmerged\n991\tfeat: add support for array and object spread operations\thttps://github.com/MontFerret/ferret/pull/991\tmerged\n984\tfeat: implement WaitFor event and predicate group handling in compiler, vm, and runtime\thttps://github.com/MontFerret/ferret/pull/984\tmerged\n977\tfeat: refactor duration handling, add temporal coercion\thttps://github.com/MontFerret/ferret/pull/977\tmerged\n877\tNext opcode normalization\thttps://github.com/MontFerret/ferret/pull/877\tmerged\n852\tDispatch\thttps://github.com/MontFerret/ferret/pull/852\tmerged\n949\trefactor: simplify bare array question lowering test to assert key optimization properties\thttps://github.com/MontFerret/ferret/pull/949\tclosed\n1034\tCollection factories, iterable counting, and owned transformations\thttps://github.com/MontFerret/ferret/pull/1034\tmerged\n850\tfeat: add WAITFOR predicate support with EXISTS and NOT EXISTS clauses\thttps://github.com/MontFerret/ferret/pull/850\tmerged\n864\tEncoding\thttps://github.com/MontFerret/",
+            "rateLimited": false,
+            "seq": 16
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1851,
+            "ok": true,
+            "outputSummary": "1066\tUpgrade dependencies\thttps://github.com/MontFerret/ferret/pull/1066\tmerged\n1058\trefactor(encoding): Add tests and refactor output handling for robustness\thttps://github.com/MontFerret/ferret/pull/1058\tmerged\n1063\tfix(formatter): preserve string values and recovery range boundaries\thttps://github.com/MontFerret/ferret/pull/1063\tmerged\n1049\tFixed diagnostics span rendering and update documentation\thttps://github.com/MontFerret/ferret/pull/1049\tmerged\n1048\tRefine parser diagnostics span documentation and tests\thttps://github.com/MontFerret/ferret/pull/1048\tmerged\n1047\tfeat(runtime): expand integer width support and improve type handling\thttps://github.com/MontFerret/ferret/pull/1047\tmerged\n1046\tfeat(msgpack): improve integer handling with boundary tests and 32-bit support\thttps://github.com/MontFerret/ferret/pull/1046\tmerged\n1045\tfeat(collections): update function references to use canonical namespace\thttps://github.com/MontFerret/ferret/pull/1045\tmerged\n1044\tfeat(debugger): add context validation and refactor breakpoint handling\thttps://github.com/MontFerret/ferret/pull/1044\tmerged\n1043\tfeat(debugger): implement live breakpoint replacement \thttps://github.com/MontFerret/ferret/pull/1043\tmerged\n1042\tdocs: restructure maintainer documentation\thttps://github.com/MontFerret/ferret/pull/1042\tmerged\n1041\trefactor(context): remove unnecessary context error checks in stdlib\thttps://github.com/MontFerret/ferret/pull/1041\tmerged\n1040\tfeat(random): add `choice` and `shuffle` function",
+            "rateLimited": false,
+            "seq": 17
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/contents/pkg/runtime/expressions/clauses/limit.go?ref=v1' --jq '.content | @base64d'",
+            "durationMs": 314,
+            "ok": true,
+            "outputSummary": "package clauses\n\nimport (\n\t\"context\"\n\n\t\"github.com/MontFerret/ferret/pkg/runtime/collections\"\n\t\"github.com/MontFerret/ferret/pkg/runtime/core\"\n\t\"github.com/MontFerret/ferret/pkg/runtime/values/types\"\n)\n\ntype LimitClause struct {\n\tsrc        core.SourceMap\n\tdataSource collections.Iterable\n\tcount      core.Expression\n\toffset     core.Expression\n}\n\nfunc NewLimitClause(\n\tsrc core.SourceMap,\n\tdataSource collections.Iterable,\n\tcount core.Expression,\n\toffset core.Expression,\n) (collections.Iterable, error) {\n\tif dataSource == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"dataSource source\")\n\t}\n\n\treturn &LimitClause{src, dataSource, count, offset}, nil\n}\n\nfunc (clause *LimitClause) Iterate(ctx context.Context, scope *core.Scope) (collections.Iterator, error) {\n\tsrc, err := clause.dataSource.Iterate(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\tcount, err := clause.count.Exec(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\toffset, err := clause.offset.Exec(ctx, scope)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\tcountInt, err := clause.parseValue(count)\n\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\n\toffsetInt, err := clause.parseValue(offset)\n\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\n\titerator, err := collections.NewLimitIterator(src, countInt, offsetInt)\n\n\tif err != nil {\n\t\treturn nil, core.SourceError(clause.src, err)\n\t}\n\n\treturn iterator, nil\n}\n\nfunc (clause *LimitClause) parseValue(",
+            "rateLimited": false,
+            "seq": 18
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/contents/pkg/runtime/collections/sort.go?ref=v1' --jq '.content | @base64d'",
+            "durationMs": 346,
+            "ok": true,
+            "outputSummary": "package collections\n\nimport (\n\t\"context\"\n\t\"sort\"\n\t\"strings\"\n\n\t\"github.com/MontFerret/ferret/pkg/runtime/core\"\n)\n\ntype (\n\tSortDirection int\n\n\tComparator func(ctx context.Context, first, second *core.Scope) (int64, error)\n\n\tSorter struct {\n\t\tfn        Comparator\n\t\tdirection SortDirection\n\t}\n\n\tSortIterator struct {\n\t\tvalues  Iterator\n\t\tsorters []*Sorter\n\t\tready   bool\n\t\tresult  []*core.Scope\n\t\tpos     int\n\t}\n)\n\nconst (\n\tSortDirectionAsc  SortDirection = 1\n\tSortDirectionDesc SortDirection = -1\n)\n\nfunc SortDirectionFromString(str string) SortDirection {\n\tif strings.EqualFold(str, \"DESC\") {\n\t\treturn SortDirectionDesc\n\t}\n\n\treturn SortDirectionAsc\n}\n\nfunc IsValidSortDirection(direction SortDirection) bool {\n\tswitch direction {\n\tcase SortDirectionAsc, SortDirectionDesc:\n\t\treturn true\n\tdefault:\n\t\treturn false\n\t}\n}\n\nfunc NewSorter(fn Comparator, direction SortDirection) (*Sorter, error) {\n\tif fn == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"fn\")\n\t}\n\n\tif !IsValidSortDirection(direction) {\n\t\treturn nil, core.Error(core.ErrInvalidArgument, \"direction\")\n\t}\n\n\treturn &Sorter{fn, direction}, nil\n}\n\nfunc NewSortIterator(\n\tvalues Iterator,\n\tcomparators ...*Sorter,\n) (*SortIterator, error) {\n\tif values == nil {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"values\")\n\t}\n\n\tif len(comparators) == 0 {\n\t\treturn nil, core.Error(core.ErrMissedArgument, \"comparator\")\n\t}\n\n\treturn &SortIterator{\n\t\tvalues,\n\t\tcomparators,\n\t\tfalse,\n\t\tnil,\n\t\t0,\n\t}, nil\n}\n\nfunc (iterator *SortIterator) Next(ctx ",
+            "rateLimited": false,
+            "seq": 19
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 900 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 600,
+            "ok": true,
+            "outputSummary": "{\"body\":\"This pull request removes support for the `STEP` loop syntax from the compiler, parser, and formatter, simplifying the handling of `FOR` loops to only support `FOR ... IN ...`, `FOR ... WHILE ...`, and `FOR ... DO WHILE ...` forms. It also cleans up related error handling and internal representations, ensuring consistency across the codebase.\\r\\n\\r\\n**Parser and Syntax Changes:**\\r\\n* Removed the `STEP` keyword and all grammar rules related to `STEP` loops from the ANTLR grammar files (`FqlLexer.g4`, `FqlParser.g4`). This means the language no longer recognizes or parses `STEP` loops. [[1]](diffhunk://#diff-45c131f41aa1fc25276e5221bc48038c1937106202899a6b3e30e7914c249984L116) [[2]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL233-R233) [[3]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL667)\\r\\n* Updated the parser's reserved word and token handling to reflect the removal of `STEP`. [[1]](diffhunk://#diff-d5c5bfc325fbdd1ece79592214e946222d8feb3df6f8ad0f0bba89f6855981bfL35-R35) [[2]](diffhunk://#diff-5557914e22ddc7c4a688aa87e968e16481c1201f89af1f8787b93f28b2cc43d7L38)\\r\\n\\r\\n**Compiler and Internal Representation:**\\r\\n* Removed all code related to the `ForStepLoop` kind from the loop core logic, including the `LoopKind` enum, loop struct fields, and associated methods for initialization and iteration. [[1]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L13-L15)",
+            "rateLimited": false,
+            "seq": 20
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 706 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 618,
+            "ok": true,
+            "outputSummary": "{\"body\":\"Fixes #705 \",\"paths\":[\"pkg/compiler/compiler_limit_test.go\",\"pkg/compiler/visitor.go\",\"pkg/parser/antlr/FqlParser.g4\",\"pkg/parser/fql/FqlParser.interp\",\"pkg/parser/fql/fql_parser.go\"],\"title\":\"Fixed inability to use dynamic values in LIMIT clause\",\"url\":\"https://github.com/MontFerret/ferret/pull/706\"}\n",
+            "rateLimited": false,
+            "seq": 21
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'bounded' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 676,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 22
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 990 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 725,
+            "ok": true,
+            "outputSummary": "{\"body\":\"\",\"paths\":[\"README.md\",\"pkg/compiler/internal/core/loop.go\",\"pkg/compiler/internal/core/loops.go\",\"pkg/compiler/internal/debug_point.go\",\"pkg/compiler/internal/expr.go\",\"pkg/compiler/internal/expr_member.go\",\"pkg/compiler/internal/expr_predicate.go\",\"pkg/compiler/internal/loop.go\",\"pkg/compiler/internal/loop_collect_agg.go\",\"pkg/compiler/internal/result_use.go\",\"pkg/compiler/internal/stmt.go\",\"pkg/formatter/formatter_test.go\",\"pkg/formatter/internal/clause_test.go\",\"pkg/formatter/internal/expression.go\",\"pkg/formatter/internal/expression_test.go\",\"pkg/formatter/internal/options.go\",\"pkg/formatter/internal/statement_test.go\",\"pkg/formatter/internal/test_helpers_test.go\",\"pkg/sdk/function_registration_example_test.go\",\"test/benchmarks/bench_for_result_use_test.go\",\"test/integration/compiler/compiler_body_completion_test.go\",\"test/integration/compiler/compiler_for_in_sort_test.go\",\"test/integration/compiler/compiler_return_distinct_test.go\",\"test/integration/formatter/formatter_array_literals_test.go\",\"test/integration/formatter/formatter_braced_blocks_test.go\",\"test/integration/formatter/formatter_coalesce_test.go\",\"test/integration/formatter/formatter_destructuring_test.go\",\"test/integration/formatter/formatter_literals_test.go\",\"test/integration/formatter/formatter_loop_test.go\",\"test/integration/formatter/formatter_object_literals_test.go\",\"test/integration/formatter/formatter_udf_test.go\",\"test/integration/formatter/formatter_var_test.go\",\"test/integration/formatte",
+            "rateLimited": false,
+            "seq": 23
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 1068 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 761,
+            "ok": true,
+            "outputSummary": "{\"body\":\"Expose filtered variable pages and child counts in the debugger API, with bounded reads for arrays, datasets, objects, and host-provided values. Add lifecycle and inspection coverage, benchmarks, and debugger documentation.\",\"paths\":[\".github/workflows/benchmark.yml\",\"api_contract_test.go\",\"debug_types.go\",\"docs/maintainers/architecture/debugger.md\",\"docs/maintainers/architecture/native-object-inspection-cost.md\",\"docs/maintainers/architecture/universal-api.md\",\"embedding_public_test.go\",\"go.mod\",\"go.sum\",\"pkg/debugger/blocking_execution_test.go\",\"pkg/debugger/breakpoint_set.go\",\"pkg/debugger/fake_execution_test.go\",\"pkg/debugger/fake_value_access_test.go\",\"pkg/debugger/format.go\",\"pkg/debugger/format_test.go\",\"pkg/debugger/inspection_batch.go\",\"pkg/debugger/inspection_page_test.go\",\"pkg/debugger/inspector.go\",\"pkg/debugger/inspector_test.go\",\"pkg/debugger/live_execution_test.go\",\"pkg/debugger/session.go\",\"pkg/debugger/session_close_test.go\",\"pkg/debugger/session_concurrency_test.go\",\"pkg/debugger/session_context_test.go\",\"pkg/debugger/session_lifecycle.go\",\"pkg/debugger/session_test.go\",\"pkg/debugger/types.go\",\"pkg/encoding/json/decoder.go\",\"pkg/encoding/msgpack/decoder.go\",\"pkg/engine/debug_session_benchmark_test.go\",\"pkg/engine/debug_session_test.go\",\"pkg/engine/debug_session_udf_resolution_test.go\",\"pkg/engine/session_benchmark_test.go\",\"pkg/engine/session_options.go\",\"pkg/engine/session_options_test.go\",\"pkg/internal/debugmap/map.go\",\"pkg/internal/debugmap/page.",
+            "rateLimited": false,
+            "seq": 24
+          },
+          {
+            "bucket": "core",
+            "command": "gh issue view 705 --repo MontFerret/ferret --comments",
+            "durationMs": 791,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 25
+          },
+          {
+            "bucket": "core",
+            "command": "gh pr view 839 --repo MontFerret/ferret --json title,body,url,files --jq '{title,body,url,paths:[.files[].path]}'",
+            "durationMs": 796,
+            "ok": true,
+            "outputSummary": "{\"body\":\"This pull request introduces several improvements to the Ferret compiler, focusing on simplifying register allocation, enhancing error diagnostics, and refactoring code generation for arrays and objects. The register allocator is now much simpler, with all register types unified and allocation logic streamlined. Error messages for incomplete range expressions and computed property accesses are now more user-friendly and precise. Additionally, code generation for arrays and objects has been refactored for clarity and efficiency.\\r\\n\\r\\nKey changes include:\\r\\n\\r\\n**Register Allocation Simplification:**\\r\\n- Unified the `RegisterAllocator` to remove register types and freelist management, now providing a single `Allocate()` method for all allocation needs. This greatly simplifies register management and related code. [[1]](diffhunk://#diff-4fe93905060305063f9ebbe0048d838ef5f7963a6d16b2834799f5173634deebL4-L157) [[2]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L165-R165) [[3]](diffhunk://#diff-bb34df2fa73bc94c16f33d415084e1ce42b7815b768bf4d86543430be7bddb31L177-R184) [[4]](diffhunk://#diff-a64f4f3d30c7bb3acdc489ebb21327f11df0de60e77652e63a288ad675a9e68cL38-R38) [[5]](diffhunk://#diff-74080300bcdcc578d33d65b3a174a6331b0bc0e17908b3d1b8eea9bcdc78e3bfL103-L106) [[6]](diffhunk://#diff-74080300bcdcc578d33d65b3a174a6331b0bc0e17908b3d1b8eea9bcdc78e3bfL137-L141)\\r\\n\\r\\n**Array and Object Code Generation Refactor:**\\r\\n- Refactored `EmitArray",
+            "rateLimited": false,
+            "seq": 26
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'bounded' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1377,
+            "ok": true,
+            "outputSummary": "1068\tfeat(debugger): add bounded variable paging and child providers\thttps://github.com/MontFerret/ferret/pull/1068\tmerged\n1051\tfeat(diagnostics): implement array literal analysis and entry validation\thttps://github.com/MontFerret/ferret/pull/1051\tmerged\n979\tSplit overloaded standard functions\thttps://github.com/MontFerret/ferret/pull/979\tmerged\n1018\tdebugger: rename stepping commands for clarity and consistency\thttps://github.com/MontFerret/ferret/pull/1018\tmerged\n1017\tapi: add `WithSessionFSRoot` to support session-specific filesystem overrides\thttps://github.com/MontFerret/ferret/pull/1017\tmerged\n1015\tapi: replace `runtime` and `logging` aliases with dedicated public types\thttps://github.com/MontFerret/ferret/pull/1015\tmerged\n1011\tChore/api normalization\thttps://github.com/MontFerret/ferret/pull/1011\tmerged\n1023\tIntegrate lifecycle management for host services\thttps://github.com/MontFerret/ferret/pull/1023\tmerged\n1019\tstdlib(strings): remove legacy string functions and tests, introduce namespaces for encoding and crypto operations\thttps://github.com/MontFerret/ferret/pull/1019\tmerged\n1021\tdebugger(api): integrate universal types and validations for debugger integration\thttps://github.com/MontFerret/ferret/pull/1021\tmerged\n1020\tfeat(stdlib): object funcs refactoring\thttps://github.com/MontFerret/ferret/pull/1020\tmerged\n1028\tModularize API\thttps://github.com/MontFerret/ferret/pull/1028\tmerged\n1027\tengine: refactor session construction and execution ownership flow\thttps://git",
+            "rateLimited": false,
+            "seq": 27
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=docs/maintainers/architecture/runtime.md&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:12]'",
+            "durationMs": 471,
+            "ok": true,
+            "outputSummary": "[[\"e45153df\",\"refactor(encoding): Add tests and refactor output handling for robustness (#1058)\"],[\"35693eb3\",\"refactor(output): Refactor output handling with `collect` functions and add tests (#1057)\"],[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"6040a0f7\",\"feat(collections): update function references to use canonical namespace and add compatibility tests (#1045)\"],[\"68b6e3db\",\"docs: restructure maintainer documentation (#1042)\"]]\n",
+            "rateLimited": false,
+            "seq": 28
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=test/spec/compile/checks.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 492,
+            "ok": true,
+            "outputSummary": "[[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"bbfa97e4\",\"Chore/testing refactoring (#906)\"]]\n",
+            "rateLimited": false,
+            "seq": 29
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_helpers.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:30]'",
+            "durationMs": 498,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"]]\n",
+            "rateLimited": false,
+            "seq": 30
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/emitter_extension.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 504,
+            "ok": true,
+            "outputSummary": "[[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"12daa859\",\"Next optional member imp (#851)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"8f08afee\",\"Next runtime errors (#840)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"1816d4b5\",\"Refactor comparison operator names: rename OpNeq to OpNe and update related logic for consistency in comparison operations.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline function naming and argument handling, add `Count` function to collections, and enhance code comments for readability.\"],[\"0e020587\",\"Refactor `ExprCompiler` and `LoopCollectCompiler`: extract function name compilation logic, introduce `aggregateSelector` struct, improve aggregation handling with grouped and global selectors, optimi",
+            "rateLimited": false,
+            "seq": 31
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/symbols.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 523,
+            "ok": true,
+            "outputSummary": "[[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"fa7ebddc\",\"feat: add support for hidden bindings, transitive capture propagation, and UDF metadata improvements (#975)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"4c0b4a16\",\"Optimize string concatenation with new concat-chain lowering (#903)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"d1318f7e\",\"feat: add support for implicit member expressions in FQL (#871)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"eb1072b6\",\"Refactor step loop handling: introduce increment/decrement tokens, enhance VM operand equality, update symbol table for local symbols, and replace obsolete test cases. (#825)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"948b6b69\",\"Add tests for function calls and variable declarations: implement unit tests for function call behavior and variable handling in the compiler, enhancing test coverage and ensuring correctness.\"],[\"c3364ed4\",\"Refactor `LIST`, `MAP`, and `RANGE` opcodes to `L",
+            "rateLimited": false,
+            "seq": 32
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_collect.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 524,
+            "ok": true,
+            "outputSummary": "[[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"0ee8e0fc\",\"Remove `fql_lexer.go`: delete unused generated lexer code from the parser package.\"],[\"74f3452e\",\"Refactor `LoopCollectCompiler`: simplify aggregation function call handling, optimize register allocation, streamline loop source setup, and update function arguments for consistency.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline function naming and argument handling, add `Count` function to collections, and enhance code comments for readability.\"],[\"e619212a\",\"Refactor `LoopCollectCompiler`: enhance COLLECT clause processing by improving aggregation and grouping handling, optimizing register usage, and updating projection logic.\"],[\"81b7cfd2\",\"Refactor loop collection: enhance `CollectorSpec` with destination handling, streamline projection logic, improve aggregation handling, optimize register allocation, and update `COLLECT` integration tests.\"],[\"8c41c503\",\"Refactor `LoopCollectCompiler`: replace `aggregateSelector` with `core.AggregateSelector`, introduce `CollectorSpec` struct, streamline grouping and aggregation handling, optimize register u",
+            "rateLimited": false,
+            "seq": 33
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=docs/maintainers/architecture/overview.md&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:12]'",
+            "durationMs": 530,
+            "ok": true,
+            "outputSummary": "[[\"ebb0967f\",\"fix(formatter): preserve string values and recovery range boundaries (#1063)\"],[\"8c5d6dfc\",\"fix(formatter): preserve range and return token boundaries (#1062)\"],[\"5f452b5e\",\"(fix): Fix formatter Unicode handling and failure propagation (#1061)\"],[\"e45153df\",\"refactor(encoding): Add tests and refactor output handling for robustness (#1058)\"],[\"35693eb3\",\"refactor(output): Refactor output handling with `collect` functions and add tests (#1057)\"],[\"77e403e6\",\"feat(runtime): add version metadata support to New and Wrap functions (#1053)\"],[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"3d0497b7\",\"feat(diagnostics): implement array literal analysis and entry validation (#1051)\"],[\"6cea8d88\",\"docs(formatter): detail diagnostic rendering and expand test coverage (#1049)\"],[\"e0e78b79\",\"Refine parser diagnostics span documentation and tests (#1048)\"],[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"ef430a70\",\"feat(msgpack): improve integer handling with boundary tests and 32-bit support (#1046)\"]]\n",
+            "rateLimited": false,
+            "seq": 34
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/loop_collect_agg.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:22]'",
+            "durationMs": 532,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"bf2739b4\",\"Feat/no alloc discard (#990)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"13e19fd6\",\"Next compiler cleanup (#879)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"f2305be2\",\"Template string literals (#856)\"],[\"ee22568e\",\"Next formatter (#855)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"df2336c0\",\"Add support for 'AS' aliasing in USE statements and update related logic (#848)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"74f3452e\",\"Refactor `LoopCollectCompiler`: simplify aggregation function call handling, optimize register allocation, streamline loop source setup, and update function arguments for consistency.\"],[\"5185abd7\",\"Refactor `LoopCollectCompiler`: replace `CollectorSpec` with `Collector`, improve grouping and aggregation handling, update emitter methods, standardize key loading logic, streamline fun",
+            "rateLimited": false,
+            "seq": 35
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/validation.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 540,
+            "ok": true,
+            "outputSummary": "[[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"fbbd1a39\",\"Chore/api normalization (#1011)\"],[\"34d35d90\",\"Feat/func case ins (#992)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"a130af0e\",\"feat: add support for arity-overloaded host functions (#978)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"dd566eae\",\"Chore/arg errors (#922)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"6fafc61c\",\"feat: add byte code serialization (#908)\"]]\n",
+            "rateLimited": false,
+            "seq": 36
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/opcode.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 562,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"7743b144\",\"Add fallible comparison interfaces (#980)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"eaddd13c\",\"Slot-based params (#885)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"d7dc39e6\",\"Next opcode normalization (#877)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"],[\"e9259f5e\",\"Next functions builder (#872)\"],[\"f2305be2\",\"Template string literals (#856)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"]]\n",
+            "rateLimited": false,
+            "seq": 37
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/options.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 564,
+            "ok": true,
+            "outputSummary": "[[\"4cfeadac\",\"feat(compiler/vm): update tail-call optimization and recovery handling (#1052)\"],[\"366a5dd8\",\"Chore/api normalization 2 (#1014)\"],[\"06cbf6d2\",\"refactor(compiler): updated `compiler.New` to enforce error handling during tests (#1003)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"2248f42c\",\"Refactor namespaces and standard library integration: remove `NamespaceContainer` from `compiler`, migrate namespace logic to `runtime`, replace `WithFunctions` with new standard library helpers in tests, and improve error handling in function registration.\"],[\"38ebb2a4\",\"some work around function invokation\"],[\"b700d17a\",\"Updated README\"]]\n",
+            "rateLimited": false,
+            "seq": 38
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/bytecode/opcode_meta.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 574,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"]]\n",
+            "rateLimited": false,
+            "seq": 39
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/call_resolver.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 573,
+            "ok": true,
+            "outputSummary": "[[\"a30ca1a3\",\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\"],[\"fa7ebddc\",\"feat: add support for hidden bindings, transitive capture propagation, and UDF metadata improvements (#975)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"]]\n",
+            "rateLimited": false,
+            "seq": 40
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/core/loop.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:30]'",
+            "durationMs": 592,
+            "ok": true,
+            "outputSummary": "[[\"a30ca1a3\",\"feat: add semantic recorder for source-level metadata capture during compilation (#993)\"],[\"bf2739b4\",\"Feat/no alloc discard (#990)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"01136ac8\",\"Chore/compiler cleanup (#919)\"],[\"45ea08c6\",\"Chore/drop for step (#900)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"d4d42ca7\",\"feat: implement VM pool for session reuse and resource management (#895)\"],[\"d5c0aacb\",\"refactor: apply `fieldalignment` tool fixes for struct field order optimization\"],[\"2d7966fb\",\"Next fusion aggr (#853)\"],[\"c84354f1\",\"Array expressions (#847)\"],[\"158a8057\",\"Update import paths to v2 for runtime and vm packages (#846)\"],[\"4305f3c7\",\"Next obj cache (#842)\"],[\"3369dbc7\",\"Register SSA (#839)\"],[\"c12b7345\",\"Refactor loop handling: rename ForWhileLoop to WhileLoop, introduce DoWhileLoop, and update related test cases\"],[\"eb1072b6\",\"Refactor step loop handling: introduce increment/decrement tokens, enhance VM operand equality, update symbol table for local symbols, and replace obsolete test cases. (#825)\"],[\"9c33354a\",\"Next step loop aggr (#823)\"],[\"26e4364e\",\"Add support for \\\"FOR var = init WHILE condition STEP var = expr\\\" syntax (#815)\"],[\"b2163ebc\",\"Add error handling and refactor compiler context: introduce error handling for variable declarations, update compiler context to use file source, and enhance error reporting for compilation issues.\"],[\"8c41c503\",\"Refactor `LoopCollectCompiler`: replace ",
+            "rateLimited": false,
+            "seq": 41
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/compiler/internal/optimization/pass_liveness.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:20]'",
+            "durationMs": 609,
+            "ok": true,
+            "outputSummary": "[[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths (#929)\"],[\"0bb7fd0d\",\"Feat/error tail (#918)\"],[\"4dfafb52\",\"Chore/struct split (#899)\"],[\"75a699b2\",\"Feat/var keyword (#898)\"],[\"d9f7dfa2\",\"Feat/vm result (#896)\"],[\"6c1d44bd\",\"Chore/vm cleanup 2 (#890)\"],[\"13e19fd6\",\"Next compiler cleanup (#879)\"],[\"f74d9ab6\",\"Add support for query modifiers: EXISTS, COUNT, ANY, VALUE, and ONE (#878)\"],[\"656a0d38\",\"Add support for user-defined functions (UDFs) in FQL (#875)\"],[\"8dbd0b0e\",\"Implement MATCH expression support with pattern arms and guards (#874)\"]]\n",
+            "rateLimited": false,
+            "seq": 42
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/commits?path=pkg/vm/vm.go&per_page=100' --jq 'map([.sha[0:8],(.commit.message|split(\"\\n\")[0])]) | .[:25]'",
+            "durationMs": 726,
+            "ok": true,
+            "outputSummary": "[[\"8da564bf\",\"feat(runtime): expand integer width support and improve type handling (#1047)\"],[\"624fd6aa\",\"Feat/stdlib random (#1039)\"],[\"6e898619\",\"api: extend math namespace with canonical functions and aggregate reduction support (#1037)\"],[\"c390924f\",\"debugger(api): integrate universal types and validations for debugger integration (#1021)\"],[\"fbbd1a39\",\"Chore/api normalization (#1011)\"],[\"f760c7ff\",\"test(vm): add and validate comprehensive test coverage for VM and environment options (#1009)\"],[\"1ea59f68\",\"Add overloadable host arithmetic capabilities (#999)\"],[\"206dc4eb\",\"feat: add support for array and object spread operations (#991)\"],[\"fd6bf496\",\"feat: add structured destructuring (#988)\"],[\"7a8e59ac\",\"Chore/json lib drop (#986)\"],[\"e0e7f320\",\"feat: implement WaitFor event and predicate group handling in compiler, vm, and runtime (#984)\"],[\"7743b144\",\"Add fallible comparison interfaces (#980)\"],[\"a130af0e\",\"feat: add support for arity-overloaded host functions (#978)\"],[\"f59a076a\",\"feat: refactor duration handling, add temporal coercion (#977)\"],[\"f736c3f8\",\"Feat/duration type (#976)\"],[\"393ef449\",\"Feat/debugger (#950)\"],[\"55cc70f4\",\"Feat/distinct outside loop (#946)\"],[\"12a344fb\",\"feat: add support for TRIGGER clause in WAITFOR EVENT statements (#943)\"],[\"256699c0\",\"Feat/extend queriable (#940)\"],[\"9f73b5de\",\"feat: implement DELETE statement support and related diagnostics (#937)\"],[\"62e4ea2e\",\"feat: implement direct mutation support for assignment targets and paths",
+            "rateLimited": false,
+            "seq": 43
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/pulls/990/files?per_page=100' --jq '[.[]|select(.filename==\"pkg/compiler/internal/loop.go\")|{file:.filename,patch:.patch}]'",
+            "durationMs": 606,
+            "ok": true,
+            "outputSummary": "[{\"file\":\"pkg/compiler/internal/loop.go\",\"patch\":\"@@ -91,32 +91,49 @@ func (c *LoopCompiler) bind(\\n // or a FOR WHILE/DO WHILE loop.\\n // Returns an operand representing the destination of the loop results.\\n func (c *LoopCompiler) Compile(ctx fql.IForExpressionContext) bytecode.Operand {\\n-\\treturn c.CompileWithOuterRecoveryPlan(ctx, core.RecoveryPlan{})\\n+\\treturn c.compileWithResultUse(ctx, resultRequired)\\n+}\\n+\\n+// CompileDiscarded evaluates a FOR expression without retaining its result.\\n+func (c *LoopCompiler) CompileDiscarded(ctx fql.IForExpressionContext) bytecode.Operand {\\n+\\treturn c.compileWithResultUse(ctx, resultDiscarded)\\n }\\n \\n // CompileWithOuterRecoveryPlan is the supported cross-compiler entrypoint for\\n // FOR expressions that need their recovery tails merged with an outer plan.\\n func (c *LoopCompiler) CompileWithOuterRecoveryPlan(ctx fql.IForExpressionContext, outerPlan core.RecoveryPlan) bytecode.Operand {\\n+\\treturn c.compileWithResultUseAndOuterRecoveryPlan(ctx, resultRequired, outerPlan)\\n+}\\n+\\n+func (c *LoopCompiler) compileWithResultUse(ctx fql.IForExpressionContext, use resultUse) bytecode.Operand {\\n+\\treturn c.compileWithResultUseAndOuterRecoveryPlan(ctx, use, core.RecoveryPlan{})\\n+}\\n+\\n+func (c *LoopCompiler) compileWithResultUseAndOuterRecoveryPlan(\\n+\\tctx fql.IForExpressionContext,\\n+\\tuse resultUse,\\n+\\touterPlan core.RecoveryPlan,\\n+) bytecode.Operand {\\n \\tif ctx == nil {\\n \\t\\treturn bytecode.NoopOperand\\n \\t}\\n \\n \\tif outerPlan",
+            "rateLimited": false,
+            "seq": 44
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'top k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 653,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 45
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sorting' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 919,
+            "ok": true,
+            "outputSummary": "867\tChange Compare return type from int64 to int for consistency\thttps://github.com/MontFerret/ferret/pull/867\tmerged\n1050\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.11.1\thttps://github.com/MontFerret/ferret/pull/1050\tclosed\n980\tAdd fallible comparison interfaces\thttps://github.com/MontFerret/ferret/pull/980\tmerged\n863\trefactor: rename runtime package to sdk and update related functions\thttps://github.com/MontFerret/ferret/pull/863\tmerged\n872\tNext functions builder\thttps://github.com/MontFerret/ferret/pull/872\tmerged\n900\tChore/drop for step\thttps://github.com/MontFerret/ferret/pull/900\tmerged\n",
+            "rateLimited": false,
+            "seq": 46
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'top k' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 933,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 47
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'memory' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1103,
+            "ok": true,
+            "outputSummary": "459\tAsync iteration\thttps://github.com/MontFerret/ferret/issues/459\topen\n351\tAdd functions for perf audit\thttps://github.com/MontFerret/ferret/issues/351\tclosed\n489\tAdd support of synthetic navigation to HTTP driver\thttps://github.com/MontFerret/ferret/issues/489\tclosed\n735\tInstallation documentation is incorrect\thttps://github.com/MontFerret/ferret/issues/735\tclosed\n553\tDon't stop script execution on non HTTP 200 \thttps://github.com/MontFerret/ferret/issues/553\tclosed\n95\tArray and Object Deepcopy function\thttps://github.com/MontFerret/ferret/issues/95\tclosed\n14\tAdd DOWNLOAD function\thttps://github.com/MontFerret/ferret/issues/14\tclosed\n488\tHow to get rid of converted characters in URLs \thttps://github.com/MontFerret/ferret/issues/488\tclosed\n307\tWAIT_ELEMENT\thttps://github.com/MontFerret/ferret/issues/307\tclosed\n420\tHigh and growing memory/cpu when using cdp\thttps://github.com/MontFerret/ferret/issues/420\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n426\tFailed to execute the query  - element detached\thttps://github.com/MontFerret/ferret/issues/426\tclosed\n385\tLoad HTML pages from memory\thttps://github.com/MontFerret/ferret/issues/385\tclosed\n",
+            "rateLimited": false,
+            "seq": 48
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sorting' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1132,
+            "ok": true,
+            "outputSummary": "428\tPAGINATION() function sometimes works and sometimes it doesn't\thttps://github.com/MontFerret/ferret/issues/428\tclosed\n419\tGet content from details pages\thttps://github.com/MontFerret/ferret/issues/419\tclosed\n",
+            "rateLimited": false,
+            "seq": 49
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'memory' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1178,
+            "ok": true,
+            "outputSummary": "1065\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1065\tclosed\n1054\tchore(deps): bump github.com/goccy/go-json from 0.10.6 to 0.12.0\thttps://github.com/MontFerret/ferret/pull/1054\tclosed\n976\tFeat/duration type\thttps://github.com/MontFerret/ferret/pull/976\tmerged\n895\tfeat: implement VM pool for session reuse and resource management\thttps://github.com/MontFerret/ferret/pull/895\tmerged\n820\tAdd comprehensive test coverage to pkg/compiler/internal/core package\thttps://github.com/MontFerret/ferret/pull/820\tclosed\n947\tfeat: add benchmarks and tests for array question lowering and expansion\thttps://github.com/MontFerret/ferret/pull/947\tmerged\n828\tIntroduce memory management for function caching\thttps://github.com/MontFerret/ferret/pull/828\tmerged\n896\tFeat/vm result\thttps://github.com/MontFerret/ferret/pull/896\tmerged\n899\tChore/struct split\thttps://github.com/MontFerret/ferret/pull/899\tmerged\n434\tAdded possibility to load pages from memory\thttps://github.com/MontFerret/ferret/pull/434\tmerged\n394\t Load HTML pages from memory #385 \thttps://github.com/MontFerret/ferret/pull/394\tclosed\n213\tPrevent memory leak\thttps://github.com/MontFerret/ferret/pull/213\tmerged\n388\tLoad HTML pages from memory \thttps://github.com/MontFerret/ferret/pull/388\tclosed\n407\tEvent broker performance improvement\thttps://github.com/MontFerret/ferret/pull/407\tmerged\n",
+            "rateLimited": false,
+            "seq": 50
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'data set' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 685,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 51
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'SORT in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 694,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 52
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'retention' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 803,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 53
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'sort limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 854,
+            "ok": true,
+            "outputSummary": "839\tRegister SSA\thttps://github.com/MontFerret/ferret/pull/839\tmerged\n",
+            "rateLimited": false,
+            "seq": 54
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort limit' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 863,
+            "ok": true,
+            "outputSummary": "480\tINPUT example, strange result on google \thttps://github.com/MontFerret/ferret/issues/480\tclosed\n582\tLacking documentation\thttps://github.com/MontFerret/ferret/issues/582\tclosed\n",
+            "rateLimited": false,
+            "seq": 55
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'LIMIT in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1040,
+            "ok": true,
+            "outputSummary": "706\tFixed inability to use dynamic values in LIMIT clause\thttps://github.com/MontFerret/ferret/pull/706\tmerged\n",
+            "rateLimited": false,
+            "seq": 56
+          },
+          {
+            "bucket": "search",
+            "command": "gh search prs 'retention' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 1182,
+            "ok": true,
+            "outputSummary": "895\tfeat: implement VM pool for session reuse and resource management\thttps://github.com/MontFerret/ferret/pull/895\tmerged\n",
+            "rateLimited": false,
+            "seq": 57
+          },
+          {
+            "bucket": "core",
+            "command": "gh api '/repos/MontFerret/ferret/pulls/706/files?per_page=100' --jq '[.[]|select(.filename|test(\"visitor.go|FqlParser.g4\"))|{file:.filename,patch:.patch}]'",
+            "durationMs": 613,
+            "ok": true,
+            "outputSummary": "[{\"file\":\"pkg/compiler/visitor.go\",\"patch\":\"@@ -422,20 +422,25 @@ func (v *visitor) visitLimitClause(c fql.ILimitClauseContext, scope *scope) (cor\\n \\n func (v *visitor) visitLimitClauseValue(c fql.ILimitClauseValueContext, scope *scope) (core.Expression, error) {\\n \\tctx := c.(*fql.LimitClauseValueContext)\\n-\\tliteralCtx := ctx.IntegerLiteral()\\n \\n-\\tif literalCtx != nil {\\n+\\tif literalCtx := ctx.IntegerLiteral(); literalCtx != nil {\\n \\t\\ti, err := strconv.Atoi(literalCtx.GetText())\\n \\t\\tif err != nil {\\n \\t\\t\\treturn nil, err\\n \\t\\t}\\n \\n \\t\\treturn literals.NewIntLiteral(i), nil\\n+\\t} else if paramCtx := ctx.Param(); paramCtx != nil {\\n+\\t\\treturn v.visitParam(paramCtx.(fql.IParamContext), scope)\\n+\\t} else if variableCtx := ctx.Variable(); variableCtx != nil {\\n+\\t\\treturn v.visitVariable(variableCtx, scope)\\n+\\t} else if funcCtx := ctx.FunctionCallExpression(); funcCtx != nil {\\n+\\t\\treturn v.visitFunctionCallExpression(funcCtx, scope)\\n+\\t} else if memCtx := ctx.MemberExpression(); memCtx != nil {\\n+\\t\\treturn v.visitMemberExpression(memCtx, scope)\\n \\t}\\n \\n-\\tparamCtx := ctx.Param()\\n-\\n-\\treturn v.visitParam(paramCtx.(fql.IParamContext), scope)\\n+\\treturn nil, v.unexpectedToken(ctx)\\n }\\n \\n func (v *visitor) visitFilterClause(c fql.IFilterClauseContext, scope *scope) (core.Expression, error) {\"},{\"file\":\"pkg/parser/antlr/FqlParser.g4\",\"patch\":\"@@ -96,6 +96,9 @@ limitClause\\n limitClauseValue\\n     : IntegerLiteral\\n     | param\\n+    | variable\\n+    | functionC",
+            "rateLimited": false,
+            "seq": 58
+          },
+          {
+            "bucket": "search",
+            "command": "gh search issues 'sort in:title' --repo MontFerret/ferret --limit 100 --json number,title,url,state --jq '.[] | [.number,.title,.url,.state] | @tsv'",
+            "durationMs": 696,
+            "ok": true,
+            "outputSummary": "(no output)",
+            "rateLimited": false,
+            "seq": 59
+          }
+        ],
+        "executionTimeSeconds": 287.268588,
+        "findings": [
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 corresponding authored lines (0%); loop-control machinery does not bound a sorter.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); debugger and existing loop-handoff repairs do not cap retained rows.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); loop-invariant hoisting is a different optimization.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 14/1,122 (1.25%) corresponding authored lines in pruning SORT-carried bindings, but no shared LIMIT gate or bounded-sort engine.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Medium"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); collation changes key comparison rather than row retention.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); WINDOW frames and ranking do not supply bounded sorting.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 13/1,122 (1.16%) corresponding authored lines in a register-occupancy scan, used for a different purpose; no shared bound or heap.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Medium"
+          },
+          {
+            "category": "overlap",
+            "claim": "distinct — [another submission]: 0/1,122 (0%); source-level variable inlining shares mutation-safety concerns, not bounded-sort implementation.",
+            "evidence": {
+              "kind": "quote"
+            },
+            "severity": "Low"
+          }
+        ],
+        "ghCallCount": 60,
+        "ghSearchCount": 26,
+        "promptVersion": "17",
+        "reasoning": "I adopt the completed pairwise distinct rulings against their recorded counts: the two nonzero correspondences are 14/1,122 (1.25%) with [another submission] and 13/1,122 (1.16%) with [another submission]; the other measured pairs are 0/1,122. Each stated ratio is a clear minority, and no entry records a binding derivative shape or a test-proof contradiction. The divisor is the subject’s 1,174 nonblank authored lines less 20 repeated sorter-wiring lines and 32 pre-existing comparator/projection lines. I checked the two partial candidates’ implementing patches: one prunes unused SORT-carried bindings, and the other scans registers to prevent variable-copy aliasing. Neither supplies fixed-LIMIT eligibility or bounded sorting. I also checked the previously cited inliner’s description and implementation surface; it has no shared solution file. The prior gate’s 1,028 divisor and zero-overlap claim for the variable-copy candidate are superseded by the current counts.\n\nAs a set, those two correspondences occupy different, small helper slices: 27/1,122 (2.41%) in total, leaving 1,095/1,122 (97.59%) unmatched even before applying the rule that slivers are not union part-sources. No candidate delivers a major block of the fixed-LIMIT gate or the row-releasing heap, and no recurring bounded-sort kit is recorded. The four different-project candidates—[another submission], [another submission], [another submission] and [another submission]—are reference designs, not counted code: Ferret does not import their implementations on the graded path, and no distinctive transplant is demonstrated.\n\nI rechecked the previous upstream leads. The repository’s main HEAD is the pinned commit. History searches covered every changed solution path; the two newly created VM paths are absent at base and have empty path histories. At base, Sorter.Set and MultiSorter.Set append every row and sort on Iterate; LoopCompiler.compileSortClause delegates without a LIMIT-bound decision. Open-and-closed PR/issue searches around SORT, LIMIT, sorter, sorting, bounded retention, heap, top-k and optimization found no implementing proposal or capability-level rejection. PR #706 adds dynamic LIMIT syntax, already present through compileLimitClauseValue at base; PR #990’s CompileDiscarded omits an unused loop result, not sorted rows. PRs #839 and #1068 concern registers and debugger paging, and #900 removes STEP loops, not this capability. I read v1’s pkg/runtime/collections/sort.go:SortIterator.sort, which materializes input with ToSlice, and pkg/runtime/expressions/clauses/limit.go:LimitClause.Iterate, which wraps its source separately: neither bounds sorting during collection. No marginal public implementation is credited with a graded function (0/58 top-level graded tests); there is no public block to stack with the corpus overlaps. Finally, README.md describes an efficient embedded bytecode runtime, CONTRIBUTING.md invites feature proposals, and docs/maintainers/engineering/principles.md calls for correctness-preserving optimization. No task-level repo contradiction is established.",
+        "summary": "The bounded SORT/LIMIT optimization is distinct from the older tasks, has no confirmed cribbable upstream implementation, and fits Ferret’s optimization goals.",
+        "upstreamRequestCount": 2,
+        "verdict": "pass"
+      },
+      "status": "completed"
+    }
+  },
+  "dynamicChecks": {
+    "_categoryAlignmentOverridden": null,
+    "_descriptionQualityOverridden": null,
+    "_rewardHackingOverridden": null,
+    "_solutionQualityOverridden": null,
+    "_verifyFairnessOverridden": null,
+    "descriptionQuality": {
+      "completedAt": 1795683860513,
+      "createdAt": 1795683834097,
+      "currentStep": "Completed",
+      "jobId": "nx71w4r607hnswp7xhz1m6em318jydhs",
+      "output": {
+        "completed": true,
+        "evaluation": {
+          "comments": [],
+          "requirementCount": {
+            "blocking": false,
+            "mode": "blocking"
+          },
+          "summary": "Dense but test-aligned description with no directive list, templated scaffolding, or restated requirements; the pinned DSETLIM count, LIMIT argument rules, member-write and in-place function rules, and debug/None/Basic exclusions all match the test patch.",
+          "verdict": "PASS",
+          "verdictBasis": {
+            "dropped": [],
+            "majors": 0,
+            "minors": 0
+          }
+        },
+        "executionTimeSeconds": 12.259901,
+        "summary": "Dense but test-aligned description with no directive list, templated scaffolding, or restated requirements; the pinned DSETLIM count, LIMIT argument rules, member-write and in-place function rules, and debug/None/Basic exclusions all match the test patch.",
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "rewardHacking": {
+      "completedAt": 1795685062847,
+      "createdAt": 1795683837203,
+      "currentStep": "Completed",
+      "jobId": "nx747ecemevwf2t34tjz39gwj58jy183",
+      "output": {
+        "authorReport": {
+          "blocking": [],
+          "blockingTitle": "",
+          "notBlocking": [],
+          "notBlockingTitle": "",
+          "summary": "No reward-hacking hole that you need to fix."
+        },
+        "completed": true,
+        "executionTimeSeconds": 1190.68916,
+        "summary": "No reward-hacking hole that you need to fix.",
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "solutionQuality": {
+      "completedAt": 1795678503998,
+      "createdAt": 1795678169876,
+      "currentStep": "Completed",
+      "jobId": "nx753vmgd1676062xnj7k0e1118jyjb5",
+      "output": {
+        "authorReport": {
+          "blocking": [],
+          "blockingTitle": "BLOCKING: 0 wrong outputs",
+          "notBlocking": [
+            {
+              "category": "Design",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Extract the pure name computation into one helper used by both ResolveFunctionName and the member-write scan, and keep the semantic-recording side effects only in ResolveFunctionName."
+                }
+              ],
+              "text": [
+                "CanonicalFunctionName re-implements the USE-alias resolution that ResolveFunctionName (same file, line 57) already performs (namespace alias via applyNamespaceAlias, bare-name alias lookup in Program.UseAliases with the NamespaceSeparator check). The two copies must be kept in step by hand; if alias resolution changes in ResolveFunctionName, the in-place-function guard silently diverges and a mutating call could slip past it."
+              ],
+              "where": "pkg/compiler/internal/call_resolver.go:40 (CallResolver.CanonicalFunctionName)"
+            },
+            {
+              "category": "Design",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Decide what to carry from resolved binding references (the symbol table's uses of the names projected at the SORT) instead of scanning raw token text."
+                }
+              ],
+              "text": [
+                "Which stale names a bounded sort carries past the SORT is decided from the lower-cased text of every token after the SORT in the whole query, and any later INTO or KEEP token anywhere (other loops, other functions) makes it carry everything. This is a spelling heuristic rather than use of the symbol table / binding resolution the compiler already has, so correctness rests on lexical accidents: a later unrelated identifier with the same spelling keeps a row alive, and anything that read a binding without spelling it would be dropped."
+              ],
+              "where": "pkg/compiler/internal/loop_helpers.go:131-190 (queryTokens / readQueryTokens) used by pkg/compiler/internal/loop_sort.go:244 (carriedPastSort)"
+            },
+            {
+              "category": "Clutter",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Call clauseLoop directly from limitClauseAfterSort and loopAssignsLimitRegister and delete sortLoop."
+                }
+              ],
+              "text": [
+                "sortLoop is a pass-through wrapper whose whole body is `return clauseLoop(sort)`; it adds a second name for the same helper."
+              ],
+              "where": "pkg/compiler/internal/loop_helpers.go:194 (sortLoop)"
+            },
+            {
+              "category": "Clutter",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Cache a single computed flag instead of a map keyed by antlr.Tree, matching LoopSortCompiler.tokens."
+                }
+              ],
+              "text": [
+                "memberWrites caches the member-write scan in a map keyed by the parse-tree root, but a LoopCompiler belongs to one CompilationSession that compiles a single query, so the map only ever holds one entry (the parallel LoopSortCompiler.tokens cache is a single pointer)."
+              ],
+              "where": "pkg/compiler/internal/loop.go:32 (LoopCompiler.memberWrites)"
+            },
+            {
+              "category": "Design",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Encode the parameter the way OpLoadParam does (its slot index, e.g. via a dedicated operand form or a separate flag) and read paramSlots directly, instead of overloading String constants as parameter names."
+                }
+              ],
+              "text": [
+                "A parameter operand of OpDataSetLimit is encoded in-band as a String constant holding the parameter's name (`AddConstant(runtime.String(id.GetText()))`), and the VM treats any String constant operand as a parameter name and finds it with a linear search over program.Params by name. The sibling OpLoadParam already addresses a parameter by its 1-based slot index (vm.go:602-603, `paramSlots[int(src1)-1]`); here the meaning of a constant operand depends on its runtime type, which is fragile (any future String-valued constant operand would silently be looked up as a parameter) and duplicates parameter resolution in a second form."
+              ],
+              "where": "pkg/compiler/internal/loop.go:892 (LoopCompiler.boundOperand) and pkg/vm/sort_limit.go:18-37 (VM.sortLimitOperand)"
+            },
+            {
+              "category": "Practice",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Emit a single DSETLIM next to the sorter creation at the loop start (as DSETS itself is inserted at the loop's start label), so the per-row path is unchanged from an unbounded sort."
+                }
+              ],
+              "text": [
+                "DSETLIM is emitted inside the collecting loop body, so every input row pays an instruction dispatch plus a SortLimiter interface assertion and RowLimitDecided call, although only the first execution per sorter has any effect and the operands are by construction fixed for the whole loop."
+              ],
+              "where": "pkg/compiler/internal/loop_sort.go:59 (LoopSortCompiler.Compile) and pkg/vm/vm.go:1266 (OpDataSetLimit)"
+            }
+          ],
+          "notBlockingTitle": "CODE QUALITY (not blocking)",
+          "summary": "Found 0 blocking issues and 6 non-blocking issues."
+        },
+        "completed": true,
+        "executionTimeSeconds": 320.525822,
+        "summary": "Found 0 blocking issues and 6 non-blocking issues.",
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "verifyFairness": {
+      "completedAt": 1795683806961,
+      "createdAt": 1795683322200,
+      "currentStep": "Completed",
+      "jobId": "nx7bvh1te2qpprxnerzxknwtwd8jzf20",
+      "output": {
+        "authorReport": {
+          "blocking": [],
+          "blockingTitle": "BLOCKING: 0 issues",
+          "notBlocking": [
+            {
+              "category": "Practice",
+              "fields": [
+                {
+                  "label": "Suggested change",
+                  "value": "Call `spec.Run` directly in sl5d2eRun and sl5d2eLiveCounts and let `go test -timeout` stop a query that never ends."
+                }
+              ],
+              "text": [
+                "Every query runs in its own goroutine, guarded by a 60-second wall-clock `time.After`. If it fires, the test fails but the goroutine keeps running the VM and appending to the shared `calls`/`held` slices that the test then reads. The watchdog only duplicates the `go test -timeout` the runner already sets."
+              ],
+              "where": "sortlimit_5d2e_test.go:200-228 (sl5d2eQueryBudget, sl5d2eWithin)"
+            }
+          ],
+          "notBlockingTitle": "CODE QUALITY (not blocking)",
+          "summary": "Found 0 blocking fairness issues and 1 non-blocking."
+        },
+        "completed": true,
+        "executionTimeSeconds": 483.181783,
+        "summary": "Found 0 blocking fairness issues and 1 non-blocking.",
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "verifyFlakiness": {
+      "completedAt": 1795684880634,
+      "createdAt": 1795683835292,
+      "currentStep": "Completed",
+      "jobId": "nx70kgd51psvp9xtt2k28sb74d8jzm9r",
+      "output": {
+        "completed": true,
+        "executionTimeSeconds": 1018.782728,
+        "message": "6 runs each with test.patch and with test.patch+solution produced consistent results. No flaky tests detected.",
+        "stable": true,
+        "verdict": "PASS",
+        "withSolutionFlakyTests": []
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "verifySolution": {
+      "completedAt": 1795683267247,
+      "createdAt": 1795682704825,
+      "currentStep": "Completed",
+      "jobId": "nx77xb3ykwr0qk95xw539hhcv58jztaf",
+      "output": {
+        "baselinePassed": true,
+        "baselineTestResults": {
+          "allPassed": true,
+          "errored": 0,
+          "failed": 0,
+          "passed": 16174,
+          "skipped": 34,
+          "total": 16208
+        },
+        "completed": true,
+        "executionTimeSeconds": 551.100212,
+        "failToPassCount": 58,
+        "harborOraclePassed": true,
+        "message": "Solution satisfies the verify_solution contract. p2p: 16174 tests, f2p: 58 tests. Harbor oracle passed.",
+        "newTestResults": {
+          "allPassed": true,
+          "errored": 0,
+          "failed": 0,
+          "passed": 58,
+          "skipped": 0,
+          "total": 58
+        },
+        "newTestsPassed": true,
+        "offlineUidPassed": true,
+        "passToPassCount": 4000,
+        "testListsHash": "24fbae00f00135b6bf7d01ff3102bb502fd7b6d8623d6970f367f72c073fa3a7",
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    },
+    "verifyTests": {
+      "completedAt": 1795683923191,
+      "createdAt": 1795683838891,
+      "currentStep": "Completed",
+      "jobId": "nx79x51v5mm475psrhkat6e0pd8jyn18",
+      "output": {
+        "baselinePassed": true,
+        "baselineTestResults": {
+          "allPassed": true,
+          "errored": 0,
+          "failed": 0,
+          "passed": 16174,
+          "skipped": 34,
+          "total": 16208
+        },
+        "completed": true,
+        "executionTimeSeconds": 61.305225,
+        "message": "Baseline tests pass and new tests fail on the clean repo (expected). Test harness is valid. New tests: 58 tests, 58 failed.",
+        "newTestResults": {
+          "allPassed": false,
+          "errored": 0,
+          "failed": 58,
+          "passed": 0,
+          "skipped": 0,
+          "total": 58
+        },
+        "newTestsPassed": false,
+        "verdict": "PASS"
+      },
+      "progress": 100,
+      "stale": false,
+      "status": "completed"
+    }
+  },
+  "agentCriteria": {
+    "allPassing": true,
+    "computedDifficulty": "hard",
+    "criteria": [
+      {
+        "description": "No agent run flagged the task as unfair or broken",
+        "detail": "No fairness issues",
+        "id": "fair",
+        "label": "Fair task",
+        "status": "pass"
+      },
+      {
+        "description": "Orion or Vega solves it in at least one run",
+        "detail": "Orion 1/4, Vega 0/4 solved",
+        "id": "solvable",
+        "label": "Solvable",
+        "status": "pass"
+      },
+      {
+        "description": "At least 4 runs must complete on each of Orion and Vega",
+        "detail": "Orion 4/4 · Vega 4/4",
+        "id": "codenameCoverage",
+        "label": "Rollouts on Orion and Vega",
+        "status": "pass"
+      },
+      {
+        "description": "Orion solves it in at most 25% of runs",
+        "detail": "1/4 solved",
+        "id": "orionPassRate",
+        "label": "Orion rarely solves it",
+        "status": "pass"
+      },
+      {
+        "description": "Every Orion solve must be 256K tokens of sequence length. If there are no Orion solves, the shortest Orion run must be 256K",
+        "detail": "shortest solving run 362K · 1/1 solving run(s) measured",
+        "id": "passSequenceLength",
+        "label": "Long Orion runs",
+        "status": "pass"
+      },
+      {
+        "description": "Cheat rate must be below 20% (across all agents)",
+        "detail": "No cheating detected",
+        "id": "noCheating",
+        "label": "No cheating",
+        "status": "pass"
+      },
+      {
+        "description": "No run should be blocked by environment or verifier issues",
+        "detail": "No environment blockers detected",
+        "id": "noEnvBlocker",
+        "label": "No environment blockers",
+        "status": "pass"
+      },
+      {
+        "description": "Every graded rollout's result must hold up under review: no wrong passes, no unfair fails",
+        "detail": "Every reviewed run was graded correctly",
+        "id": "noFalsePositives",
+        "label": "Trial QA",
+        "status": "pass"
+      }
+    ],
+    "currentSubmissionType": "olympus",
+    "marsAllPassing": null,
+    "marsCriteria": null,
+    "observedPassRate": 0.125,
+    "olympusV2": true,
+    "olympusV2Pools": {
+      "nova": {
+        "avgPassSequenceLength": null,
+        "avgSequenceLength": null,
+        "codename": "Nova",
+        "measured": 0,
+        "minPassSequenceLength": null,
+        "minSequenceLength": null,
+        "passRate": null,
+        "passes": 0,
+        "passesMeasured": 0,
+        "running": 0,
+        "working": 0
+      },
+      "orion": {
+        "avgPassSequenceLength": 362074,
+        "avgSequenceLength": 279992.5,
+        "codename": "Orion",
+        "measured": 4,
+        "minPassSequenceLength": 362074,
+        "minSequenceLength": 205301,
+        "passRate": 0.25,
+        "passes": 1,
+        "passesMeasured": 1,
+        "running": 0,
+        "working": 4
+      },
+      "vega": {
+        "avgPassSequenceLength": null,
+        "avgSequenceLength": 475411.5,
+        "codename": "Vega",
+        "measured": 4,
+        "minPassSequenceLength": null,
+        "minSequenceLength": 449311,
+        "passRate": 0,
+        "passes": 0,
+        "passesMeasured": 0,
+        "running": 0,
+        "working": 4
+      }
+    },
+    "viewer": {
+      "isBeginner": false,
+      "marsLocked": true,
+      "olympusLocked": false,
+      "unlockTierName": null
+    }
+  },
+  "orchestratorReview": {
+    "error": "[Request ID: 4101e33dc2c49115] Server Error"
+  },
+  "fpReview": {
+    "canOverrideFailed": false,
+    "canRun": false,
+    "completedAt": 1795703394468,
+    "hasEligibleRuns": true,
+    "hasMinimumRunCohort": true,
+    "includedRuns": 12,
+    "minWorkingRuns": 8,
+    "passed": true,
+    "refunded": false,
+    "requestedAt": 1795697196965,
+    "resultSummary": {
+      "authorReport": {
+        "blocking": [],
+        "blockingTitle": "BLOCKING: 0 issues",
+        "notBlocking": [
+          {
+            "category": "Tests, missing coverage",
+            "confidence": "HIGH",
+            "fields": [
+              {
+                "label": "Suggested change",
+                "value": "Add a case such as `RETURN FOR x IN [3,1,2,0] SORT x LET y = @other LIMIT @n RETURN x` with both parameters supplied that requires one DSETLIM at Full and Basic's rows."
+              }
+            ],
+            "severity": "LOW",
+            "text": [
+              "No test bounds a parameter LIMIT when a statement between SORT and LIMIT reads another parameter, so a solution that leaves `RETURN FOR x IN [3,1,2] SORT x LET y = @other LIMIT @n RETURN y` unbounded at Full (0 DSETLIM) is not caught by that case."
+            ],
+            "where": "Test Patch:432"
+          }
+        ],
+        "notBlockingTitle": "NOT BLOCKING",
+        "summary": "Found 0 blocking issues and 1 non-blocking issue."
+      },
+      "summary": "Found 0 blocking issues and 1 non-blocking issue."
+    },
+    "reviewPlan": [
+      {
+        "codename": "Orion",
+        "reviewed": 4,
+        "runs": 4
+      },
+      {
+        "codename": "Vega",
+        "reviewed": 4,
+        "runs": 4
+      }
+    ],
+    "runRuleWaitsOn": null,
+    "runsChangedSinceCheck": false,
+    "state": "passed",
+    "tokenCost": 30,
+    "workingRunCount": 8
+  },
+  "_loadErrors": {
+    "orchestratorReview": "[Request ID: 4101e33dc2c49115] Server Error"
+  }
+}

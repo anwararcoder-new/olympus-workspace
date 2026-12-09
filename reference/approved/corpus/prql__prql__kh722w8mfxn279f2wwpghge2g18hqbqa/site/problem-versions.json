@@ -1,0 +1,51 @@
+[
+  {
+    "_creationTime": 1795539457120.0256,
+    "_id": "kd781zq07pjks8sb3e27wtstdn8jvr7x",
+    "isLocked": true,
+    "reviewState": "accepted_as_final",
+    "version": 6
+  },
+  {
+    "_creationTime": 1795454618658.308,
+    "_id": "kd78e722weav2cw41cbd1j9sbs8jrz0f",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 5
+  },
+  {
+    "_creationTime": 1795452023832.5544,
+    "_id": "kd7bsa6x0532n4j25emq8jm8k98js868",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 4
+  },
+  {
+    "_creationTime": 1795439400930.7817,
+    "_id": "kd73cs2fvqk9h38mz2are7s1598jsje9",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 3
+  },
+  {
+    "_creationTime": 1795329911121.3801,
+    "_id": "kd718x04kaa4yq4ak38rzznp958jpj9r",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 2
+  },
+  {
+    "_creationTime": 1795070830333.0408,
+    "_id": "kd7c2bk294d233w4q133k1f5158jhx6p",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 1
+  },
+  {
+    "_creationTime": 1794004998724.618,
+    "_id": "kd72n7q2s861m0er66cemk3cys8hpaev",
+    "isLocked": true,
+    "reviewState": "draft",
+    "version": 0
+  }
+]

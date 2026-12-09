@@ -1,0 +1,24 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites tests="14" failures="1" errors="0" skipped="0"><testsuite name="new" tests="14" failures="1" errors="0" skipped="0"><testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.319" />
+  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.537" />
+  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.108" />
+  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.161" />
+  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.29" />
+  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.046" />
+  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.019" />
+  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.113" />
+  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.055" />
+  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.079" />
+  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.121">
+    <failure message="Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.&#10;1 resource(s) renamed.&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: 
+Step 15 differs ==&gt; expected: &lt;RENAME nd/ nd -&gt; ok: 1 resource(s) renamed.&gt; but was: &lt;RENAME nd/ nd -&gt; failed: Name 'nd' is invalid.
+1 resource(s) renamed.&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.basex.core.MainMemDatabaseef072fTest.compare(MainMemDatabaseef072fTest.java:751)
+	at org.basex.core.MainMemDatabaseef072fTest.binaryResources(MainMemDatabaseef072fTest.java:433)
+</failure>
+  </testcase>
+  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.076" />
+  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.091" />
+  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.289" />
+</testsuite></testsuites>

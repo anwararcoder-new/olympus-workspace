@@ -1,0 +1,11 @@
+Run ID: rd716qwww8ydzfcvpx0a12kj1h8kh74h
+Solver: Orion
+Run: Orion #1
+Verdict: FAIL_MISSED_REQUIREMENT
+Status: completed
+State: stale
+Sequence length: 377442.0
+Compacted: yes
+Re-eval round: 
+Created: 2026-12-05 11:16 UTC
+Summary: The agent implemented substantial in-memory full-text and binary/value resource support. All 967 graded baseline tests passed, but only 11 of 14 new tests passed: memory resources reject a disk-supported no-op rename and return different parent-path error messages. These violate the explicit disk/memory parity requirement. Missing offline dependencies also prevented broader validation, but did not cause the graded failures.

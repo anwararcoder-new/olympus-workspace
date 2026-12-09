@@ -1,0 +1,1917 @@
+diff --git a/docs/maintainers/architecture/overview.md b/docs/maintainers/architecture/overview.md
+index c0363aab..de7af2b6 100644
+--- a/docs/maintainers/architecture/overview.md
++++ b/docs/maintainers/architecture/overview.md
+@@ -360,6 +360,35 @@ Tail-call elimination is an optional optimization, not an FQL guarantee of
+ constant-space recursion. Unoptimized and debug calls retain caller frames;
+ recursive execution in those modes uses stack space proportional to call depth.
+ 
++At `Full`, lowering also bounds a `SORT` that a `LIMIT` follows. The decision is
++made during lowering rather than in an optimizer pass because it depends on
++binding facts that bytecode does not carry. The next clause of the same loop must
++be the `LIMIT`: statements may sit between the two, but `FILTER`, `COLLECT`, or
++another `SORT` may not. Every `LIMIT` value must read the same on every row: an
++integer literal, a parameter, or an immutable binding declared outside the loop.
++Mutable bindings, bindings that share a register with a mutable one, member
++expressions, calls, and names the loop declares keep the full sort; a name
++declared between the two clauses is the loop's own even when it hides an outer
++binding. Two more cases keep it: a name the `SORT` declares again for the
++clauses after it, which includes a `VAR` around the loop that a nearer immutable
++binding of the same name hides; and a name whose register holds a `VAR` that
++the loop assigns. A `VAR` set from a bare name lives in that name's register, so
++assigning it changes the `LIMIT` name when it was set from that name, from a name
++copied from it, or from one it was copied from; a `VAR` set from any other name,
++or one the loop never assigns, leaves the bound. A query that assigns to or
++deletes a member anywhere, a function body included, or calls a function of
++`ARRAYS::MUT` or `OBJECT::MUT` under any `USE` alias, keeps every sort full:
++each changes an array or object in place, so a key the sorter has already kept
++or dropped could change before the loop ends. An eligible
++loop emits `OpDataSetLimit` before each row is pushed to the sorter, and its
++operands load nothing: an integer literal is a constant, a parameter a constant
++that names it, and a binding its own register. The `LIMIT` clause lowers its
++operands as it does after any `SORT`, so each parameter is loaded where `Basic`
++loads it, and a missing one is reported exactly as there. When the collecting
++loop ends, it loads zero
++into the registers its rows went through, so a row the sorter dropped is not
++held there. `None`, `Basic`, and debug compilation never emit the instruction.
++
+ ## Stability and compatibility
+ 
+ The pipeline, parser-generation workflow, and root embedding lifecycle are
+diff --git a/docs/maintainers/architecture/runtime.md b/docs/maintainers/architecture/runtime.md
+index a2abab9e..dfbb68b1 100644
+--- a/docs/maintainers/architecture/runtime.md
++++ b/docs/maintainers/architecture/runtime.md
+@@ -139,6 +139,22 @@ selectors retain catch regions and `None` fallback. Empty-query guards and
+ collector selection stay in the compiler. Public math registrations are not
+ required for these reductions; namespaced selectors remain ordinary calls.
+ 
++`OpDataSetLimit(sorter, offset, count)` tells a sorter how many rows the `LIMIT`
++after its `SORT` can read: offset + count + 1, the last being the row that makes
++`LIMIT` stop. The VM reads both operands as `OpIterSkip` and `OpIterLimit` read
++theirs, once per sorter: the operands cannot change while the rows are
++collected. An operand is a register or a constant; a `String` constant names a
++parameter, which the VM reads from the bound parameters as `OpLoadParam` does,
++so the bound adds no parameter load of its own. A bounded sorter appends rows to its own list, as it does without a
++bound and without comparing them, until one more than that arrives; it then
++moves them into a heap and from there on keeps the best ones, letting go of every
++other row as it loses its place. Rows with equal keys keep push order, and the
++kept rows go through the ordinary stable sort when they are first read, which is
++also where a comparison failure met while collecting is reported. A list operand
++reads as the sum of its elements, as it does for `LIMIT`; a total that overflows
++leaves the sorter unbounded. A register that holds no sorter is left to the
++`OpPushKV` that follows.
++
+ ## Resource ownership
+ 
+ Runtime values may own closable resources. `runtime.Resource` adds a stable live
+diff --git a/pkg/bytecode/opcode.go b/pkg/bytecode/opcode.go
+index 2e35f347..dc6ad2db 100644
+--- a/pkg/bytecode/opcode.go
++++ b/pkg/bytecode/opcode.go
+@@ -208,10 +208,15 @@ const (
+ 
+ 	// Clause Reduction Operations
+ 	OpAggregateReduce // Reduces a collected list using an immediate AggregateKind
++
++	// Sort Bound Operations
++	OpDataSetLimit // Tells a sorter how many rows the LIMIT after its SORT can read
+ )
+ 
+ func (op Opcode) String() string {
+ 	switch op {
++	case OpDataSetLimit:
++		return "DSETLIM"
+ 	case OpAggregateReduce:
+ 		return "AGGREDUCE"
+ 	// Control Flow
+diff --git a/pkg/bytecode/opcode_meta.go b/pkg/bytecode/opcode_meta.go
+index 181d7f8f..7dd84fe8 100644
+--- a/pkg/bytecode/opcode_meta.go
++++ b/pkg/bytecode/opcode_meta.go
+@@ -146,7 +146,7 @@ func opcodeClass(op Opcode) OpcodeClass {
+ 		return OpcodeClassCall
+ 	case OpDataSet, OpDataSetCollector, OpDataSetSorter, OpDataSetMultiSorter,
+ 		OpPush, OpPushKV, OpCounterInc, OpArrayPush, OpObjectSet, OpObjectSetConst, OpArraySpread, OpObjectSpread,
+-		OpAggregateUpdate, OpAggregateGroupUpdate, OpAggregateReduce:
++		OpAggregateUpdate, OpAggregateGroupUpdate, OpAggregateReduce, OpDataSetLimit:
+ 		return OpcodeClassDataset
+ 	case OpStream, OpStreamIter, OpStreamGroup, OpStreamGroupArmDone:
+ 		return OpcodeClassStream
+diff --git a/pkg/bytecode/validation.go b/pkg/bytecode/validation.go
+index 8250dc3e..30aca321 100644
+--- a/pkg/bytecode/validation.go
++++ b/pkg/bytecode/validation.go
+@@ -435,6 +435,18 @@ func validateInstructions(program *Program) error {
+ 			if err := validateRegisterOperand(src2, registers, pc, "src2"); err != nil {
+ 				return err
+ 			}
++		case OpDataSetLimit:
++			if err := validateRegisterOperand(dst, registers, pc, "dst"); err != nil {
++				return err
++			}
++
++			if err := validateValueOperand(src1, registers, constantsLen, pc, "src1"); err != nil {
++				return err
++			}
++
++			if err := validateValueOperand(src2, registers, constantsLen, pc, "src2"); err != nil {
++				return err
++			}
+ 		case OpStreamGroupArmDone:
+ 			if err := validateRegisterOperand(dst, registers, pc, "dst"); err != nil {
+ 				return err
+diff --git a/pkg/compiler/internal/call_resolver.go b/pkg/compiler/internal/call_resolver.go
+index 0ece33dc..0f7f3b9e 100644
+--- a/pkg/compiler/internal/call_resolver.go
++++ b/pkg/compiler/internal/call_resolver.go
+@@ -35,6 +35,25 @@ func NewCallResolver(session *CompilationSession) *CallResolver {
+ 	return &CallResolver{session: session}
+ }
+ 
++// CanonicalFunctionName returns the name ctx calls, with the program's USE
++// aliases applied as ResolveFunctionName applies them, and records nothing.
++func (r *CallResolver) CanonicalFunctionName(ctx fql.IFunctionCallContext) string {
++	fn := ctx.FunctionName()
++	if fn == nil {
++		return ""
++	}
++
++	if ns := ctx.Namespace(); ns != nil && ns.GetText() != "" {
++		return r.applyNamespaceAlias(ns.GetText()) + fn.GetText()
++	}
++
++	if target, ok := r.session.Program.UseAliases[fn.GetText()]; ok && strings.Contains(target, runtime.NamespaceSeparator) {
++		return target
++	}
++
++	return fn.GetText()
++}
++
+ func (r *CallResolver) ResolveFunctionName(ctx fql.IFunctionCallContext) runtime.String {
+ 	var name string
+ 	funcNS := ctx.Namespace()
+diff --git a/pkg/compiler/internal/core/emitter_extension.go b/pkg/compiler/internal/core/emitter_extension.go
+index 4a226e2a..462abfb4 100644
+--- a/pkg/compiler/internal/core/emitter_extension.go
++++ b/pkg/compiler/internal/core/emitter_extension.go
+@@ -88,6 +88,13 @@ func (e *Emitter) EmitPushKV(dst, key, val bytecode.Operand) {
+ 	e.EmitABC(bytecode.OpPushKV, dst, key, val)
+ }
+ 
++// EmitDataSetLimit bounds the sorter in dst to the rows a LIMIT with the
++// given offset and count can still read. Each operand is a register or a
++// constant; a String constant names a parameter.
++func (e *Emitter) EmitDataSetLimit(dst, offset, count bytecode.Operand) {
++	e.EmitABC(bytecode.OpDataSetLimit, dst, offset, count)
++}
++
+ func (e *Emitter) EmitCounterInc(dst bytecode.Operand) {
+ 	e.EmitA(bytecode.OpCounterInc, dst)
+ }
+diff --git a/pkg/compiler/internal/core/loop.go b/pkg/compiler/internal/core/loop.go
+index d555799c..defdb0fd 100644
+--- a/pkg/compiler/internal/core/loop.go
++++ b/pkg/compiler/internal/core/loop.go
+@@ -33,6 +33,29 @@ type (
+ 		// Allocate separately records whether this loop owns that destination.
+ 		CollectResult bool
+ 		Destructured  bool
++		// phases counts the iterations the loop has begun: its own, and one more
++		// after each COLLECT or SORT that replaced its source.
++		phases int
++		// firstBodyStart and firstIteration are the body start and the iteration
++		// registers (state, key, value) of the loop's first phase.
++		firstBodyStart bytecode.Operand
++		firstIteration [3]bytecode.Operand
++		// buffers lists the datasets a clause fills beside the loop's source, with
++		// the phase that fills them; the next phase reads them.
++		buffers []loopBuffer
++		// stale lists the names the loop bound before its last COLLECT. They stay
++		// readable after it, each holding the value of the last row it read.
++		stale []staleName
++	}
++
++	staleName struct {
++		name string
++		reg  bytecode.Operand
++	}
++
++	loopBuffer struct {
++		reg   bytecode.Operand
++		phase int
+ 	}
+ )
+ 
+@@ -52,6 +75,66 @@ func (l *Loop) StartLabel() Label {
+ 	return l.startLabel
+ }
+ 
++// FromClause reports whether a COLLECT or a SORT of the loop has replaced the
++// loop's own source, so that Src holds what that clause made.
++func (l *Loop) FromClause() bool {
++	return l.phases > 1
++}
++
++// FirstBodyStart returns the first register allocated in the body of the loop's
++// first phase, or NoopOperand before the loop is initialized.
++func (l *Loop) FirstBodyStart() bytecode.Operand {
++	return l.firstBodyStart
++}
++
++// FirstIteration returns the iteration state, key and value registers of the
++// loop's first phase.
++func (l *Loop) FirstIteration() []bytecode.Operand {
++	return []bytecode.Operand{l.firstIteration[0], l.firstIteration[1], l.firstIteration[2]}
++}
++
++// AddBuffer records a dataset a clause of the loop fills, in the current phase,
++// beside its source, such as the groups of a COLLECT ... AGGREGATE.
++func (l *Loop) AddBuffer(reg bytecode.Operand) {
++	l.buffers = append(l.buffers, loopBuffer{reg: reg, phase: l.phases})
++}
++
++// TakeReadBuffers returns, and forgets, the datasets recorded with AddBuffer in
++// a phase before the current one, which the phases after it no longer read.
++func (l *Loop) TakeReadBuffers() []bytecode.Operand {
++	var read []bytecode.Operand
++
++	kept := l.buffers[:0]
++
++	for _, buffer := range l.buffers {
++		if buffer.phase < l.phases {
++			read = append(read, buffer.reg)
++		} else {
++			kept = append(kept, buffer)
++		}
++	}
++
++	l.buffers = kept
++
++	return read
++}
++
++// MarkStale records a name the loop bound, in register reg, before a COLLECT.
++func (l *Loop) MarkStale(name string, reg bytecode.Operand) {
++	l.stale = append(l.stale, staleName{name: name, reg: reg})
++}
++
++// IsStale reports whether the loop bound name, in register reg, before a COLLECT.
++func (l *Loop) IsStale(name string, reg bytecode.Operand) bool {
++	for _, entry := range l.stale {
++		if entry.name == name && entry.reg == reg {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (l *Loop) ContinueLabel() Label {
+ 	if l.Kind == ForInLoop {
+ 		return l.condLabel
+@@ -103,6 +186,8 @@ func (l *Loop) DeclareValueVarWithOptions(name string, st *SymbolTable, typ Valu
+ }
+ 
+ func (l *Loop) EmitInitialization(alloc *RegisterAllocator, emitter *Emitter) {
++	l.phases++
++
+ 	name := l.LabelBase
+ 	l.startLabel = emitter.NewLabel("loop", name, "start")
+ 	l.condLabel = emitter.NewLabel("loop", name, "cond")
+@@ -133,6 +218,11 @@ func (l *Loop) EmitInitialization(alloc *RegisterAllocator, emitter *Emitter) {
+ 		l.EmitKey(l.Key, emitter)
+ 	}
+ 
++	if l.phases == 1 {
++		l.firstBodyStart = bytecode.Operand(alloc.Size())
++		l.firstIteration = [3]bytecode.Operand{l.State, l.Key, l.Value}
++	}
++
+ 	emitter.MarkLabel(l.bodyLabel)
+ }
+ 
+diff --git a/pkg/compiler/internal/core/symbols.go b/pkg/compiler/internal/core/symbols.go
+index 60862e55..d5f68b22 100644
+--- a/pkg/compiler/internal/core/symbols.go
++++ b/pkg/compiler/internal/core/symbols.go
+@@ -403,6 +403,45 @@ func (st *SymbolTable) ResolveBindingByID(id BindingID) (*Variable, bool) {
+ 	return nil, false
+ }
+ 
++// MutableNamesInRegister lists the names of the mutable bindings that live in
++// reg. Every other name bound to that register changes whenever one of them is
++// assigned.
++func (st *SymbolTable) MutableNamesInRegister(reg bytecode.Operand) []string {
++	var names []string
++
++	for _, v := range st.locals {
++		if v.Mutable && v.Register == reg {
++			names = append(names, v.Name)
++		}
++	}
++
++	for _, v := range st.globals {
++		if v.Mutable && v.Register == reg {
++			names = append(names, v.Name)
++		}
++	}
++
++	return names
++}
++
++// NamedInRegister reports whether a binding still in scope lives in reg, so that
++// the program may read reg again later.
++func (st *SymbolTable) NamedInRegister(reg bytecode.Operand) bool {
++	for _, v := range st.locals {
++		if v.Register == reg {
++			return true
++		}
++	}
++
++	for _, v := range st.globals {
++		if v.Register == reg {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (st *SymbolTable) Lookup(name string) (*Variable, bool) {
+ 	return st.ResolveBinding(name)
+ }
+diff --git a/pkg/compiler/internal/loop.go b/pkg/compiler/internal/loop.go
+index c8544f4c..7325b69d 100644
+--- a/pkg/compiler/internal/loop.go
++++ b/pkg/compiler/internal/loop.go
+@@ -1,12 +1,17 @@
+ package internal
+ 
+ import (
++	"slices"
++	"strconv"
++
+ 	"github.com/antlr4-go/antlr/v4"
+ 
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode"
+ 	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/optimization"
+ 	parser "github.com/MontFerret/ferret/v2/pkg/parser/diagnostics"
+ 	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
+ 	"github.com/MontFerret/ferret/v2/pkg/source"
+ )
+ 
+@@ -22,6 +27,17 @@ type (
+ 		recovery *RecoveryCompiler
+ 		sorts    *LoopSortCompiler
+ 		facts    *TypeFacts
++		// memberWrites records, for the root of each parse tree, whether that
++		// query assigns to or deletes a member anywhere.
++		memberWrites map[antlr.Tree]bool
++	}
++
++	// sortLimit names the registers that hold the offset and count of the LIMIT
++	// right after a SORT, when that sort may keep only the rows the LIMIT can read.
++	sortLimit struct {
++		offset  bytecode.Operand
++		count   bytecode.Operand
++		bounded bool
+ 	}
+ 
+ 	loopOperandKind int
+@@ -809,7 +825,143 @@ func (c *LoopCompiler) compileFilterClause(ctx fql.IFilterClauseContext) {
+ // It delegates the compilation to the specialized LoopSortCompiler.
+ func (c *LoopCompiler) compileSortClause(ctx fql.ISortClauseContext) {
+ 	// Delegate to the specialized sort compiler
+-	c.sorts.Compile(ctx)
++	c.sorts.Compile(ctx, c.lowerSortLimit(ctx))
++}
++
++// lowerSortLimit decides whether the sort of ctx may keep only the rows the LIMIT
++// after it can read and, if so, returns the operands OpDataSetLimit reads for it.
++//
++// It applies at Full only. The next clause of the same loop must be the LIMIT;
++// statements may stand between the two and run for every row the LIMIT still
++// reaches. Every LIMIT value must stay the same for the whole loop: an integer
++// literal, a parameter, or an immutable binding declared outside the loop.
++func (c *LoopCompiler) lowerSortLimit(ctx fql.ISortClauseContext) sortLimit {
++	if c.ctx.Program.OptimizationLevel != optimization.Full {
++		return sortLimit{}
++	}
++
++	limit, declared := limitClauseAfterSort(ctx)
++	if limit == nil {
++		return sortLimit{}
++	}
++
++	clauses := limit.AllLimitClauseValue()
++	if len(clauses) == 0 {
++		return sortLimit{}
++	}
++
++	// Assigning to or deleting a member changes an array or object in place, and
++	// so does a function such as ARRAYS::MUT::SET, so a key the sorter has already
++	// kept or dropped could change before the loop ends. No sort of a query that
++	// does so anywhere is bounded.
++	if c.queryWritesMembers(ctx) {
++		return sortLimit{}
++	}
++
++	aliased := c.loopAssignsLimitRegister(ctx, limitValueNames(clauses))
++
++	for _, clause := range clauses {
++		if !c.isFixedLimitValue(clause, declared, aliased) {
++			return sortLimit{}
++		}
++	}
++
++	values := make([]bytecode.Operand, len(clauses))
++	for idx, clause := range clauses {
++		values[idx] = c.boundOperand(clause)
++	}
++
++	bound := sortLimit{count: values[len(values)-1], bounded: true}
++
++	if len(values) > 1 {
++		bound.offset = values[0]
++	} else {
++		bound.offset = c.ctx.Function.Symbols.AddConstant(runtime.ZeroInt)
++	}
++
++	return bound
++}
++
++// boundOperand returns the operand OpDataSetLimit reads for a LIMIT value that
++// stays the same for the whole loop, and loads nothing for it: an integer
++// literal is a constant, a parameter a constant that names it (the VM reads the
++// parameter from the bound ones), and a binding its own register. The LIMIT
++// clause lowers its operands itself, as it does after any SORT, so the query
++// loads each parameter where Basic does, and a missing one is reported exactly
++// as at Basic.
++func (c *LoopCompiler) boundOperand(value fql.ILimitClauseValueContext) bytecode.Operand {
++	if literal := value.IntegerLiteral(); literal != nil {
++		// isFixedLimitValue let only a literal that parses through.
++		n, _ := strconv.ParseInt(literal.GetText(), 10, 64)
++
++		return c.ctx.Function.Symbols.AddConstant(runtime.NewInt64(n))
++	}
++
++	if param := value.Param(); param != nil {
++		if id := param.Identifier(); id != nil {
++			return c.ctx.Function.Symbols.AddConstant(runtime.String(id.GetText()))
++		}
++
++		if word := param.SafeReservedWord(); word != nil {
++			return c.ctx.Function.Symbols.AddConstant(runtime.String(word.GetText()))
++		}
++	}
++
++	if binding, found := c.ctx.Function.Symbols.ResolveBinding(matchVariableName(value.Variable())); found {
++		if op := c.bindings.LoadBindingValue(binding); op.IsRegister() {
++			return op
++		}
++	}
++
++	return c.compileLimitClauseValue(value)
++}
++
++// isFixedLimitValue reports whether a LIMIT value reads the same on every row of
++// the loop. declared lists the names the statements between SORT and LIMIT
++// declare: such a name belongs to the loop even when an outer binding shares it.
++// aliased tells that the loop assigns a VAR that lives in the register of a
++// LIMIT name, which changes that name too, so no name is fixed in such a loop.
++func (c *LoopCompiler) isFixedLimitValue(value fql.ILimitClauseValueContext, declared []string, aliased bool) bool {
++	if literal := value.IntegerLiteral(); literal != nil {
++		// A literal that does not parse is left to the LIMIT clause, which reports it once.
++		_, err := strconv.ParseInt(literal.GetText(), 10, 64)
++
++		return err == nil
++	}
++
++	if value.Param() != nil {
++		return true
++	}
++
++	name := matchVariableName(value.Variable())
++	if name == "" || aliased || slices.Contains(declared, name) {
++		return false
++	}
++
++	symbols := c.ctx.Function.Symbols
++
++	// A VAR can change while the loop runs.
++	binding, found := symbols.ResolveBinding(name)
++	if !found || binding.Mutable {
++		return false
++	}
++
++	// SORT declares the loop's own names and every VAR around the loop again, and
++	// LIMIT reads those copies, even where a nearer fixed name hides the VAR. A
++	// hidden capture (a VAR that a called function writes) is declared again as
++	// well, but no name reads it.
++	for _, projected := range symbols.ProjectionVariables() {
++		if projected.Hidden {
++			continue
++		}
++
++		if projected.Name == name {
++			return false
++		}
++	}
++
++	// Bindings the loop itself opened sit at the loop's own scope depth.
++	return binding.Depth < symbols.Scope()
+ }
+ 
+ // compileCollectClause processes a COLLECT clause in a FOR loop.
+diff --git a/pkg/compiler/internal/loop_collect.go b/pkg/compiler/internal/loop_collect.go
+index 68b527d4..7af28ccb 100644
+--- a/pkg/compiler/internal/loop_collect.go
++++ b/pkg/compiler/internal/loop_collect.go
+@@ -38,8 +38,35 @@ func (c *CollectCompiler) bind(bindings *BindingCompiler, calls *CallResolver, e
+ // Compile processes a COLLECT clause from the FQL AST and generates the appropriate VM instructions.
+ // It first compiles the collector specification and then compiles the loop operations based on that spec.
+ func (c *CollectCompiler) Compile(ctx fql.ICollectClauseContext) {
++	release := releasesConsumed(c.ctx, ctx)
++	loop := c.ctx.Function.Loops.Current()
++
++	// The names the loop has bound so far stay readable after COLLECT, each
++	// holding the last row's value; a bounded sort later in the loop carries
++	// them only where they are read.
++	if release {
++		symbols := c.ctx.Function.Symbols
++
++		for _, v := range symbols.ProjectionVariables() {
++			if !v.Hidden && v.Depth == symbols.Scope() {
++				loop.MarkStale(v.Name, v.Register)
++			}
++		}
++	}
++
+ 	scope := c.compileCollector(ctx)
+ 
++	// Where the rows may reach a bounded sort later in the loop, the phase that
++	// just ended releases what it read, and the groups get a register of their
++	// own rather than the reserved one a WHILE loop leaves as its source.
++	if release {
++		releaseConsumed(c.ctx, loop)
++
++		if loop.Allocate && loop.Src == bytecode.NoopOperand {
++			loop.Src = c.ctx.Function.Registers.Allocate()
++		}
++	}
++
+ 	c.compileLoop(scope)
+ }
+ 
+diff --git a/pkg/compiler/internal/loop_collect_agg.go b/pkg/compiler/internal/loop_collect_agg.go
+index 410b9aa3..a34da4af 100644
+--- a/pkg/compiler/internal/loop_collect_agg.go
++++ b/pkg/compiler/internal/loop_collect_agg.go
+@@ -37,6 +37,7 @@ func (c *CollectCompiler) initializeAggregation(ctx fql.ICollectAggregatorContex
+ 
+ 		// We create a separate collector for aggregation in grouped mode
+ 		c.ctx.Program.Emitter.InsertAx(loop.StartLabel(), bytecode.OpDataSetCollector, aggregator, int(bytecode.CollectorTypeKeyGroup))
++		loop.AddBuffer(aggregator)
+ 
+ 		// Compile selectors for grouped aggregation
+ 		aggregateSelectors := c.initializeGroupedAggregationSelectors(selectors, kv, aggregator, false)
+diff --git a/pkg/compiler/internal/loop_helpers.go b/pkg/compiler/internal/loop_helpers.go
+index afa309d5..3e364754 100644
+--- a/pkg/compiler/internal/loop_helpers.go
++++ b/pkg/compiler/internal/loop_helpers.go
+@@ -1,11 +1,14 @@
+ package internal
+ 
+ import (
++	"maps"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/antlr4-go/antlr/v4"
+ 
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
+ 	"github.com/MontFerret/ferret/v2/pkg/runtime"
+ )
+ 
+@@ -42,3 +45,478 @@ func sortDirection(dir antlr.TerminalNode) runtime.SortDirection {
+ 
+ 	return runtime.SortDirectionAsc
+ }
++
++// limitClauseAfterSort returns the LIMIT clause that is the next clause after
++// sort in the same FOR body, with the names declared by the statements standing
++// between the two. It returns nil when another clause, or none, comes first.
++func limitClauseAfterSort(sort fql.ISortClauseContext) (fql.ILimitClauseContext, []string) {
++	body, loop, ok := sortLoop(sort)
++	if !ok {
++		return nil, nil
++	}
++
++	var declared []string
++
++	passed := false
++
++	for _, entry := range loop.AllForExpressionBody() {
++		if !passed {
++			passed = entry == body
++
++			continue
++		}
++
++		if statement := entry.ForExpressionStatement(); statement != nil {
++			if declaration := statement.VariableDeclaration(); declaration != nil {
++				if name := bindingDeclarationName(declaration); name != "" {
++					declared = append(declared, name)
++				}
++
++				for _, leaf := range declarationBindingPatternLeaves(declaration) {
++					declared = append(declared, leaf.Name)
++				}
++			}
++
++			continue
++		}
++
++		if next := entry.ForExpressionClause(); next != nil {
++			return next.LimitClause(), declared
++		}
++
++		return nil, nil
++	}
++
++	return nil, nil
++}
++
++// sortLimitFollows reports whether the FOR that holds clause has, at clause or
++// after it, a SORT that a LIMIT follows: a sort the rows may reach bounded.
++func sortLimitFollows(clause antlr.Tree) bool {
++	body, loop, ok := clauseLoop(clause)
++	if !ok {
++		return false
++	}
++
++	reached, sorting := false, false
++
++	for _, entry := range loop.AllForExpressionBody() {
++		reached = reached || entry == body
++		if !reached {
++			continue
++		}
++
++		next := entry.ForExpressionClause()
++		if next == nil {
++			// Statements may stand between a SORT and its LIMIT.
++			sorting = sorting && entry.ForExpressionStatement() != nil
++
++			continue
++		}
++
++		if sorting && next.LimitClause() != nil {
++			return true
++		}
++
++		sorting = next.SortClause() != nil
++	}
++
++	return false
++}
++
++// queryTokens records, for a query, where each token text, in lower case,
++// appears last, and where INTO or KEEP does: a COLLECT with either gathers the
++// names of the loop without spelling them. It is built once per query, so what
++// comes after a clause is known without walking the query again.
++type queryTokens struct {
++	root    antlr.Tree
++	last    map[string]int
++	gathers int
++}
++
++// readQueryTokens returns the tokens of the query that holds tree: known, when
++// it was built for that query, or a table built by walking the query once.
++func readQueryTokens(tree antlr.Tree, known *queryTokens) *queryTokens {
++	root := tree
++	for parent := root.GetParent(); parent != nil; parent = parent.GetParent() {
++		root = parent
++	}
++
++	if known != nil && known.root == root {
++		return known
++	}
++
++	tokens := &queryTokens{root: root, last: make(map[string]int), gathers: -1}
++
++	var walk func(tree antlr.Tree)
++
++	walk = func(tree antlr.Tree) {
++		if leaf, ok := tree.(antlr.TerminalNode); ok {
++			if token := leaf.GetSymbol(); token != nil {
++				index := token.GetTokenIndex()
++				text := strings.ToLower(token.GetText())
++
++				if last, seen := tokens.last[text]; !seen || index > last {
++					tokens.last[text] = index
++				}
++
++				if (text == "into" || text == "keep") && index > tokens.gathers {
++					tokens.gathers = index
++				}
++			}
++
++			return
++		}
++
++		for _, child := range tree.GetChildren() {
++			walk(child)
++		}
++	}
++
++	walk(root)
++
++	return tokens
++}
++
++// spelledAfter reports whether a token after the one at index spells name.
++func (t *queryTokens) spelledAfter(name string, index int) bool {
++	last, seen := t.last[strings.ToLower(name)]
++
++	return seen && last > index
++}
++
++// gathersAfter reports whether INTO or KEEP comes after the token at index.
++func (t *queryTokens) gathersAfter(index int) bool {
++	return t.gathers > index
++}
++
++// sortLoop returns the FOR body entry that holds sort, and the FOR itself.
++func sortLoop(sort fql.ISortClauseContext) (fql.IForExpressionBodyContext, fql.IForExpressionContext, bool) {
++	return clauseLoop(sort)
++}
++
++// clauseLoop returns the FOR body entry that holds a clause, and the FOR itself.
++func clauseLoop(node antlr.Tree) (fql.IForExpressionBodyContext, fql.IForExpressionContext, bool) {
++	clause, ok := node.GetParent().(fql.IForExpressionClauseContext)
++	if !ok {
++		return nil, nil, false
++	}
++
++	body, ok := clause.GetParent().(fql.IForExpressionBodyContext)
++	if !ok {
++		return nil, nil, false
++	}
++
++	loop, ok := body.GetParent().(fql.IForExpressionContext)
++	if !ok {
++		return nil, nil, false
++	}
++
++	return body, loop, true
++}
++
++// bareNameDeclaration is a LET or VAR set from a bare name. The compiler keeps
++// such a name in the register of the name it is set from, so the two change
++// together.
++type bareNameDeclaration struct {
++	name    string
++	source  string
++	mutable bool
++}
++
++// loopAssignsLimitRegister reports whether the FOR that sort belongs to assigns,
++// at any depth, a VAR that lives in the register of one of the LIMIT names, and
++// so changes that name while the loop runs. Such a VAR is set from a LIMIT name,
++// from a name set from one, or already shares the register when SORT compiles.
++func (c *LoopCompiler) loopAssignsLimitRegister(sort fql.ISortClauseContext, names []string) bool {
++	_, loop, ok := sortLoop(sort)
++	if !ok || len(names) == 0 {
++		return false
++	}
++
++	assigned, unhidden := loopNameAssignments(loop)
++
++	if len(assigned) == 0 {
++		return false
++	}
++
++	var decls []bareNameDeclaration
++	collectBareNameDeclarations(loop, &decls)
++
++	symbols := c.ctx.Function.Symbols
++	linked := make(map[string]bool, len(names))
++	registers := make([]bytecode.Operand, 0, len(names))
++
++	for _, name := range names {
++		linked[name] = true
++
++		if binding, found := symbols.ResolveBinding(name); found {
++			registers = append(registers, binding.Register)
++		}
++	}
++
++	// A name declared before SORT already has its register. One declared later
++	// is known by the name it is set from.
++	sharesRegister := func(name string) bool {
++		if linked[name] {
++			return true
++		}
++
++		binding, found := symbols.ResolveBinding(name)
++
++		return found && slices.Contains(registers, binding.Register)
++	}
++
++	for changed := true; changed; {
++		changed = false
++
++		for _, decl := range decls {
++			if sharesRegister(decl.name) != sharesRegister(decl.source) {
++				linked[decl.name] = true
++				linked[decl.source] = true
++				changed = true
++			}
++		}
++	}
++
++	// A VAR the loop declares in such a register.
++	for _, decl := range decls {
++		if decl.mutable && sharesRegister(decl.source) && assigned[decl.name] {
++			return true
++		}
++	}
++
++	// A VAR declared before SORT, in the loop or around it. The loop writes such a
++	// VAR only where no LET or VAR of its own hides the name; a VAR the loop
++	// declares in the register is one of decls above.
++	for _, reg := range registers {
++		for _, name := range symbols.MutableNamesInRegister(reg) {
++			if unhidden[name] {
++				return true
++			}
++		}
++	}
++
++	return false
++}
++
++// loopNameAssignments walks loop in source order and records each name it
++// assigns to as a whole, such as `v = 1` or `v += 1`, in assigned. The name also
++// goes into unhidden unless a LET or VAR of the loop declares it earlier in the
++// same run of statements, or in a run that encloses it, with no clause of any
++// loop between the two. Only then can the assignment not reach a binding
++// declared outside the loop. A clause ends every run, since what stays visible
++// after it differs (SORT declares names again, COLLECT hides them). An
++// assignment to a member keeps every sort full anyway.
++func loopNameAssignments(loop fql.IForExpressionContext) (assigned, unhidden map[string]bool) {
++	w := nameAssignmentWalker{assigned: make(map[string]bool), unhidden: make(map[string]bool)}
++	w.forExpression(loop, map[string]bool{})
++
++	return w.assigned, w.unhidden
++}
++
++type nameAssignmentWalker struct {
++	assigned map[string]bool
++	unhidden map[string]bool
++}
++
++// walk visits tree with the names of the loop declared where tree stands.
++func (w nameAssignmentWalker) walk(tree antlr.Tree, declared map[string]bool) {
++	switch node := tree.(type) {
++	case *fql.ForExpressionContext:
++		w.forExpression(node, declared)
++
++		return
++	case *fql.BodyContext:
++		w.body(node, declared)
++
++		return
++	case *fql.AssignmentStatementContext:
++		if target := node.AssignmentTarget(); target != nil && len(target.AllAssignmentTargetPath()) == 0 {
++			if name := textOfBindingIdentifier(target.BindingIdentifier()); name != "" {
++				w.assigned[name] = true
++
++				if !declared[name] {
++					w.unhidden[name] = true
++				}
++			}
++		}
++	}
++
++	for _, child := range tree.GetChildren() {
++		w.walk(child, declared)
++	}
++}
++
++func (w nameAssignmentWalker) forExpression(loop fql.IForExpressionContext, enclosing map[string]bool) {
++	declared := maps.Clone(enclosing)
++
++	for _, child := range loop.GetChildren() {
++		body, ok := child.(*fql.ForExpressionBodyContext)
++		if !ok {
++			w.walk(child, declared)
++
++			continue
++		}
++
++		if clause := body.ForExpressionClause(); clause != nil {
++			// After SORT a name can resolve to a VAR declared outside every
++			// enclosing loop (Basic: VAR n = 3 ... LET n = 1 ... SORT x ... n
++			// reads 3), so from here on nothing counts as hidden.
++			declared = map[string]bool{}
++			w.walk(clause, declared)
++
++			continue
++		}
++
++		if stmt := body.ForExpressionStatement(); stmt != nil {
++			if decl := stmt.VariableDeclaration(); decl != nil {
++				w.declaration(decl, declared)
++
++				continue
++			}
++		}
++
++		w.walk(body, declared)
++	}
++}
++
++func (w nameAssignmentWalker) body(body fql.IBodyContext, enclosing map[string]bool) {
++	declared := maps.Clone(enclosing)
++
++	for _, child := range body.GetChildren() {
++		if stmt, ok := child.(*fql.BodyStatementContext); ok {
++			if decl := stmt.VariableDeclaration(); decl != nil {
++				w.declaration(decl, declared)
++
++				continue
++			}
++		}
++
++		w.walk(child, declared)
++	}
++}
++
++// declaration visits the initializer, which cannot see the names it sets, and
++// then declares those names, every leaf of a destructuring pattern included.
++func (w nameAssignmentWalker) declaration(decl fql.IVariableDeclarationContext, declared map[string]bool) {
++	if expr := decl.Expression(); expr != nil {
++		w.walk(expr, declared)
++	}
++
++	if decl.StructuredBindingPattern() != nil {
++		for _, leaf := range declarationBindingPatternLeaves(decl) {
++			if leaf.Name != "" {
++				declared[leaf.Name] = true
++			}
++		}
++
++		return
++	}
++
++	if name := bindingDeclarationName(decl); name != "" {
++		declared[name] = true
++	}
++}
++
++func collectBareNameDeclarations(tree antlr.Tree, decls *[]bareNameDeclaration) {
++	if decl, ok := tree.(*fql.VariableDeclarationContext); ok && decl.StructuredBindingPattern() == nil {
++		if source := bareName(decl.Expression()); source != "" {
++			*decls = append(*decls, bareNameDeclaration{
++				name:    bindingDeclarationName(decl),
++				source:  source,
++				mutable: decl.Var() != nil,
++			})
++		}
++	}
++
++	for _, child := range tree.GetChildren() {
++		collectBareNameDeclarations(child, decls)
++	}
++}
++
++// limitValueNames lists the names the LIMIT values read.
++func limitValueNames(values []fql.ILimitClauseValueContext) []string {
++	names := make([]string, 0, len(values))
++
++	for _, value := range values {
++		if name := matchVariableName(value.Variable()); name != "" {
++			names = append(names, name)
++		}
++	}
++
++	return names
++}
++
++// queryWritesMembers reports whether the query that holds tree assigns to or
++// deletes a member anywhere, function bodies included, or calls a function that
++// changes an array or object in place. The answer is worked out once per query.
++func (c *LoopCompiler) queryWritesMembers(tree antlr.Tree) bool {
++	root := tree
++	for parent := root.GetParent(); parent != nil; parent = parent.GetParent() {
++		root = parent
++	}
++
++	if found, ok := c.memberWrites[root]; ok {
++		return found
++	}
++
++	if c.memberWrites == nil {
++		c.memberWrites = make(map[antlr.Tree]bool)
++	}
++
++	found := containsMemberWrite(root, NewCallResolver(c.ctx))
++	c.memberWrites[root] = found
++
++	return found
++}
++
++// containsMemberWrite reports whether tree holds an assignment whose target is
++// a member, such as `a[0] = v` or `o.k += v`, a DELETE, whose target always
++// is one, or a call to a function that sets or removes members of its argument
++// in place, such as ARRAYS::MUT::SET.
++func containsMemberWrite(tree antlr.Tree, calls *CallResolver) bool {
++	switch node := tree.(type) {
++	case *fql.DeleteStatementContext:
++		return true
++	case *fql.AssignmentStatementContext:
++		if target := node.AssignmentTarget(); target != nil && len(target.AllAssignmentTargetPath()) > 0 {
++			return true
++		}
++	case *fql.FunctionCallContext:
++		if callsInPlaceFunction(node, calls) {
++			return true
++		}
++	}
++
++	for _, child := range tree.GetChildren() {
++		if containsMemberWrite(child, calls) {
++			return true
++		}
++	}
++
++	return false
++}
++
++// callsInPlaceFunction reports whether call resolves, USE aliases included, to a
++// function of ARRAYS::MUT or OBJECT::MUT, the namespaces of the functions that
++// change their array or object argument in place.
++func callsInPlaceFunction(call *fql.FunctionCallContext, calls *CallResolver) bool {
++	name := strings.ToUpper(calls.CanonicalFunctionName(call))
++
++	return strings.HasPrefix(name, "ARRAYS::MUT::") || strings.HasPrefix(name, "OBJECT::MUT::")
++}
++
++// bareName returns the name expr consists of, possibly in parentheses, or "".
++func bareName(expr fql.IExpressionContext) string {
++	atom, ok := matchPureResultAtom(expr)
++	if !ok {
++		return ""
++	}
++
++	if inner := atom.Expression(); inner != nil {
++		return bareName(inner)
++	}
++
++	return matchVariableName(atom.Variable())
++}
+diff --git a/pkg/compiler/internal/loop_sort.go b/pkg/compiler/internal/loop_sort.go
+index cd52a4a8..2225269c 100644
+--- a/pkg/compiler/internal/loop_sort.go
++++ b/pkg/compiler/internal/loop_sort.go
+@@ -1,8 +1,13 @@
+ package internal
+ 
+ import (
++	"slices"
++
++	"github.com/antlr4-go/antlr/v4"
++
+ 	"github.com/MontFerret/ferret/v2/pkg/bytecode"
+ 	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
++	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/optimization"
+ 	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
+ 	"github.com/MontFerret/ferret/v2/pkg/runtime"
+ )
+@@ -14,6 +19,8 @@ type LoopSortCompiler struct {
+ 	ctx   *CompilationSession
+ 	exprs *ExprCompiler
+ 	facts *TypeFacts
++	// tokens holds the tokens of the query, once a bounded sort needed them.
++	tokens *queryTokens
+ }
+ 
+ func NewLoopSortCompiler(ctx *CompilationSession) *LoopSortCompiler {
+@@ -34,7 +41,7 @@ func (c *LoopSortCompiler) bind(exprs *ExprCompiler, facts *TypeFacts) {
+ // 2. Creating KeyValuePairs for sorting
+ // 3. Patching the loop with appropriate sorter operations
+ // 4. Reinitializing the loop with sorted data
+-func (c *LoopSortCompiler) Compile(ctx fql.ISortClauseContext) {
++func (c *LoopSortCompiler) Compile(ctx fql.ISortClauseContext, limit sortLimit) {
+ 	loop := c.ctx.Function.Loops.Current()
+ 	clauses := ctx.AllSortClauseExpression()
+ 
+@@ -47,8 +54,13 @@ func (c *LoopSortCompiler) Compile(ctx fql.ISortClauseContext) {
+ 	// Apply the appropriate sorter based on number of sort conditions
+ 	sorterReg := c.compileSorter(loop, clauses, directions)
+ 
++	// Tell the sorter how many rows its LIMIT can read, before the row is pushed
++	if limit.bounded {
++		c.ctx.Program.Emitter.EmitDataSetLimit(sorterReg, limit.offset, limit.count)
++	}
++
+ 	// Emit the KeyValuePair and finalize the sorting process
+-	c.finalizeSorting(loop, core.NewKV(kvKeyReg, kvValReg), sorterReg)
++	c.finalizeSorting(ctx, loop, core.NewKV(kvKeyReg, kvValReg), sorterReg, limit)
+ }
+ 
+ // compileSortKeys processes all sort expressions and returns the key register and directions.
+@@ -133,11 +145,25 @@ func (c *LoopSortCompiler) compileSorter(loop *core.Loop, clauses []fql.ISortCla
+ // 2. Finalizing the current loop
+ // 3. Replacing the loop source with sorted results
+ // 4. Reinitializing the loop for iteration over sorted data
+-func (c *LoopSortCompiler) finalizeSorting(loop *core.Loop, kv *core.KV, sorter bytecode.Operand) {
++func (c *LoopSortCompiler) finalizeSorting(ctx fql.ISortClauseContext, loop *core.Loop, kv *core.KV, sorter bytecode.Operand, limit sortLimit) {
++	vars := c.ctx.Function.Symbols.ProjectionVariables()
++
++	if limit.bounded {
++		vars = c.carriedPastSort(ctx, loop, vars)
++	}
++
++	// A bounded sorter drops most rows as they come, so each packed row goes into
++	// a register of its own, released once the row is offered. Packing into a
++	// register the row itself uses would go through a second one, which would
++	// keep the row as well.
++	if limit.bounded && len(vars) > 0 {
++		kv = core.NewKV(kv.Key, c.ctx.Function.Registers.Allocate())
++	}
++
+ 	// We need to pack the current scope before emitting the KeyValuePair
+ 	// In case the variables are used after SORT clause
+ 	// We need to restore them after the loop is reinitialized
+-	scope := c.storeScope(kv)
++	scope := c.storeScope(kv, vars)
+ 
+ 	// Add the KeyValuePair to the dataset
+ 	c.ctx.Program.Emitter.EmitABC(bytecode.OpPushKV, sorter, kv.Key, kv.Value)
+@@ -145,6 +171,18 @@ func (c *LoopSortCompiler) finalizeSorting(loop *core.Loop, kv *core.KV, sorter
+ 	// Finalize the current loop iteration
+ 	loop.EmitFinalization(c.ctx.Program.Emitter)
+ 
++	// The rows a bounded sort dropped may still be held by what the loop's
++	// clauses made and by the registers of every phase of the loop; release them
++	// now that every row went through it. Where a bounded sort may come later in
++	// the loop, what this phase read is released as well.
++	if limit.bounded || releasesConsumed(c.ctx, ctx) {
++		releaseConsumed(c.ctx, loop)
++	}
++
++	if limit.bounded {
++		c.clearCollectingRegisters(loop, sorter, limit)
++	}
++
+ 	c.ctx.Function.Symbols.ExitScope()
+ 	c.ctx.Function.Symbols.EnterScope()
+ 
+@@ -168,11 +206,111 @@ func (c *LoopSortCompiler) finalizeSorting(loop *core.Loop, kv *core.KV, sorter
+ 	c.restoreScope(loop, scope)
+ }
+ 
+-// storeScope collects all local variables in the current scope, packs them into an array, and assigns it to the provided KV.
+-func (c *LoopSortCompiler) storeScope(kv *core.KV) *core.ScopeProjection {
+-	// No state to reset in this compiler
+-	vars := c.ctx.Function.Symbols.ProjectionVariables()
++// releasesConsumed reports whether the phase a COLLECT or a SORT ends must
++// release what it read: at Full, where a SORT that a LIMIT follows comes at
++// that clause or after it, so that the rows may reach a bounded sort.
++func releasesConsumed(ctx *CompilationSession, clause antlr.Tree) bool {
++	return ctx.Program.OptimizationLevel == optimization.Full && sortLimitFollows(clause)
++}
++
++// releaseConsumed closes, as the loop's current phase ends, what that phase
++// read and no later phase reads: its source, when a COLLECT or an earlier SORT
++// of the loop made it, and the datasets a COLLECT filled beside its source in
++// an earlier phase (the groups of an AGGREGATE). While the VM owns them, they
++// hold every row of their clause, the ones a bound drops included. A clause may
++// have written what it made into the register of the name the loop reads (FOR x
++// IN arr): that name stays readable afterwards, as at Basic, so it is left as it
++// is.
++func releaseConsumed(ctx *CompilationSession, loop *core.Loop) {
++	emitter := ctx.Program.Emitter
++
++	if loop.FromClause() && loop.Src != bytecode.NoopOperand && loop.Src.IsRegister() &&
++		!ctx.Function.Symbols.NamedInRegister(loop.Src) {
++		emitter.EmitA(bytecode.OpClose, loop.Src)
++	}
++
++	for _, buffer := range loop.TakeReadBuffers() {
++		emitter.EmitA(bytecode.OpClose, buffer)
++	}
++}
++
++// carriedPastSort returns the names of vars a bounded sort's rows carry past
++// the SORT: every name, except one the loop bound immutably to a value, such as
++// a LET, before a COLLECT, that no token after the SORT spells. Such a name
++// holds the last row's value in every group, and each kept row would otherwise
++// hold that row as well. The loop's own key and value names are always
++// carried, and so is every name when a later COLLECT gathers them with INTO or
++// KEEP.
++func (c *LoopSortCompiler) carriedPastSort(ctx fql.ISortClauseContext, loop *core.Loop, vars []core.Variable) []core.Variable {
++	scope := c.ctx.Function.Symbols.Scope()
++	stale := make([]bool, len(vars))
++	found := false
++
++	for i, v := range vars {
++		stale[i] = !v.Hidden && !v.Mutable && v.Storage == core.BindingStorageValue && v.Depth == scope &&
++			v.Name != loop.KeyName && v.Name != loop.ValueName && loop.IsStale(v.Name, v.Register)
++		found = found || stale[i]
++	}
++
++	// Only a COLLECT before the SORT leaves such names; without one every name
++	// is carried, and the query's tokens are not needed.
++	if !found {
++		return vars
++	}
++
++	c.tokens = readQueryTokens(ctx, c.tokens)
++	last := ctx.GetStop().GetTokenIndex()
++
++	if c.tokens.gathersAfter(last) {
++		return vars
++	}
++
++	carried := make([]core.Variable, 0, len(vars))
++
++	for i, v := range vars {
++		if !stale[i] || c.tokens.spelledAfter(v.Name, last) {
++			carried = append(carried, v)
++		}
++	}
++
++	return carried
++}
++
++// clearCollectingRegisters loads zero into the registers the collecting loop of
++// a bounded sort used for its rows, in every phase of the loop up to it: the
++// iteration state, key and value, and every register a body allocated, the ones
++// before a COLLECT or an earlier SORT included. None of them is read once the
++// loop has gone over every row, so afterwards only the rows the sorter kept are
++// referenced. The sorter, the loop's source and destination, and the LIMIT
++// operands are left alone.
++func (c *LoopSortCompiler) clearCollectingRegisters(loop *core.Loop, sorter bytecode.Operand, limit sortLimit) {
++	start := loop.FirstBodyStart()
++	if start == bytecode.NoopOperand {
++		return
++	}
++
++	keep := []bytecode.Operand{bytecode.NoopOperand, sorter, loop.Src, loop.Dst, limit.offset, limit.count}
++	regs := make([]bytecode.Operand, 0, 6)
++
++	for _, reg := range append(loop.FirstIteration(), loop.State, loop.Key, loop.Value) {
++		if reg < start && !slices.Contains(regs, reg) {
++			regs = append(regs, reg)
++		}
++	}
++
++	for reg := start; reg.Register() < c.ctx.Function.Registers.Size(); reg++ {
++		regs = append(regs, reg)
++	}
++
++	for _, reg := range regs {
++		if reg.IsRegister() && !slices.Contains(keep, reg) {
++			c.ctx.Program.Emitter.EmitA(bytecode.OpLoadZero, reg)
++		}
++	}
++}
+ 
++// storeScope packs vars, the local variables in the current scope the rows carry, into an array, and assigns it to the provided KV.
++func (c *LoopSortCompiler) storeScope(kv *core.KV, vars []core.Variable) *core.ScopeProjection {
+ 	if len(vars) == 0 {
+ 		return nil
+ 	}
+diff --git a/pkg/compiler/internal/optimization/pass_liveness.go b/pkg/compiler/internal/optimization/pass_liveness.go
+index 916aec15..2d5a26e0 100644
+--- a/pkg/compiler/internal/optimization/pass_liveness.go
++++ b/pkg/compiler/internal/optimization/pass_liveness.go
+@@ -276,7 +276,7 @@ func applyDatasetUseDef(opcode bytecode.Opcode, dst, src1, src2 bytecode.Operand
+ 		collector.addUse(dst)
+ 		collector.addUse(src1)
+ 		return true
+-	case bytecode.OpPushKV, bytecode.OpObjectSet, bytecode.OpObjectSetConst:
++	case bytecode.OpPushKV, bytecode.OpObjectSet, bytecode.OpObjectSetConst, bytecode.OpDataSetLimit:
+ 		collector.addUse(dst)
+ 		collector.addUse(src1)
+ 		collector.addUse(src2)
+diff --git a/pkg/compiler/options.go b/pkg/compiler/options.go
+index 6b392236..1f9bfc7c 100644
+--- a/pkg/compiler/options.go
++++ b/pkg/compiler/options.go
+@@ -12,7 +12,8 @@ const (
+ 	// Basic enables tail-call elimination, constant propagation, liveness analysis,
+ 	// and peephole optimization.
+ 	Basic = optimization.Basic
+-	// Full is the default and adds register coalescing to the Basic pipeline.
++	// Full is the default and adds register coalescing to the Basic pipeline. It
++	// also bounds a SORT that a LIMIT follows to the rows that LIMIT can read.
+ 	Full = optimization.Full
+ )
+ 
+diff --git a/pkg/vm/internal/data/sorter.go b/pkg/vm/internal/data/sorter.go
+index a7276d4e..aadfbcee 100644
+--- a/pkg/vm/internal/data/sorter.go
++++ b/pkg/vm/internal/data/sorter.go
+@@ -9,6 +9,7 @@ import (
+ 
+ type Sorter struct {
+ 	*runtime.Box[runtime.List]
++	bound     sortBound
+ 	direction runtime.SortDirection
+ 	sorted    bool
+ }
+@@ -24,6 +25,10 @@ func NewSorter(direction runtime.SortDirection) Transformer {
+ 
+ func (s *Sorter) Iterate(ctx context.Context) (runtime.Iterator, error) {
+ 	if !s.sorted {
++		if err := s.bound.drainInto(ctx, s.Value); err != nil {
++			return nil, err
++		}
++
+ 		if err := s.sort(ctx); err != nil {
+ 			return nil, err
+ 		}
+@@ -41,6 +46,12 @@ func (s *Sorter) Iterate(ctx context.Context) (runtime.Iterator, error) {
+ }
+ 
+ func (s *Sorter) Set(ctx context.Context, key, value runtime.Value) error {
++	if s.bound.armed {
++		s.sorted = false
++
++		return s.bound.offer(ctx, s.Value, key, value, s.compareKeys)
++	}
++
+ 	if err := s.Value.Append(ctx, NewKV(key, value)); err != nil {
+ 		return err
+ 	}
+@@ -50,22 +61,33 @@ func (s *Sorter) Set(ctx context.Context, key, value runtime.Value) error {
+ 	return nil
+ }
+ 
++// LimitRows keeps only the rows a LIMIT that can read that many still needs.
++func (s *Sorter) LimitRows(rows int) {
++	s.bound.decide(rows)
++}
++
++// RowLimitDecided reports whether LimitRows has been called.
++func (s *Sorter) RowLimitDecided() bool {
++	return s.bound.decided
++}
++
+ func (s *Sorter) sort(ctx context.Context) error {
+ 	return runtime.SortListWith(ctx, s.Value, func(ctx context.Context, first, second runtime.Value) (runtime.Ordering, error) {
+-		firstKV := first.(*KV)
+-		secondKV := second.(*KV)
++		return s.compareKeys(ctx, first.(*KV).Key, second.(*KV).Key)
++	})
++}
+ 
+-		comp, err := runtime.CompareValues(ctx, firstKV.Key, secondKV.Key)
+-		if err != nil {
+-			return runtime.Equal, err
+-		}
++func (s *Sorter) compareKeys(ctx context.Context, first, second runtime.Value) (runtime.Ordering, error) {
++	comp, err := runtime.CompareValues(ctx, first, second)
++	if err != nil {
++		return runtime.Equal, err
++	}
+ 
+-		if s.direction == runtime.SortDirectionAsc {
+-			return comp, nil
+-		}
++	if s.direction == runtime.SortDirectionAsc {
++		return comp, nil
++	}
+ 
+-		return -comp, nil
+-	})
++	return -comp, nil
+ }
+ 
+ func (s *Sorter) Get(_ context.Context, _ runtime.Value) (runtime.Value, error) {
+@@ -73,12 +95,17 @@ func (s *Sorter) Get(_ context.Context, _ runtime.Value) (runtime.Value, error)
+ }
+ 
+ func (s *Sorter) Length(ctx context.Context) (runtime.Int, error) {
++	if held, ok := s.bound.held(); ok {
++		return runtime.NewInt(held), nil
++	}
++
+ 	return s.Value.Length(ctx)
+ }
+ 
+ func (s *Sorter) Close() error {
+ 	val := s.Value
+ 	s.Value = nil
++	s.bound = sortBound{}
+ 
+ 	if closer, ok := val.(io.Closer); ok {
+ 		return closer.Close()
+diff --git a/pkg/vm/internal/data/sorter_bound.go b/pkg/vm/internal/data/sorter_bound.go
+new file mode 100644
+index 00000000..06a55e92
+--- /dev/null
++++ b/pkg/vm/internal/data/sorter_bound.go
+@@ -0,0 +1,236 @@
++package data
++
++import (
++	"context"
++	"sort"
++
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++)
++
++type (
++	// SortLimiter is implemented by sorters that can keep only the rows a LIMIT
++	// following their SORT is still able to read.
++	SortLimiter interface {
++		// LimitRows tells the sorter how many rows that LIMIT can read. Zero or
++		// less means every row is needed. Only the first call counts.
++		LimitRows(rows int)
++		// RowLimitDecided reports whether LimitRows has been called, so a caller
++		// need not work the rows out again.
++		RowLimitDecided() bool
++	}
++
++	// sortKeyComparator orders two sort keys the way the owning sorter does.
++	sortKeyComparator func(ctx context.Context, first, second runtime.Value) (runtime.Ordering, error)
++
++	// sortBound keeps the best rows offered to a sorter, at most limit of them.
++	// Rows with equal keys keep the order they were offered in, so the kept rows
++	// are exactly the first limit rows of a stable sort over every row.
++	//
++	// Until one more than limit has arrived, rows go into the sorter's own list,
++	// as they do without a bound, and nothing is compared. Only then are they
++	// moved into a heap with the worst kept row on top, so a sort its LIMIT
++	// cannot prune does no more work than before.
++	sortBound struct {
++		err     error
++		rows    []boundedRow
++		limit   int
++		offered int
++		decided bool
++		armed   bool
++		heaped  bool
++	}
++
++	boundedRow struct {
++		kv  *KV
++		seq int
++	}
++)
++
++// decide settles, once, whether the sorter is bounded.
++func (b *sortBound) decide(rows int) {
++	if b.decided {
++		return
++	}
++
++	b.decided = true
++
++	if rows > 0 {
++		b.limit = rows
++		b.armed = true
++	}
++}
++
++// offer hands a row to the bound. A comparison failure does not interrupt the
++// loop that feeds the sorter: it is kept and returned by drainInto, which is
++// where an unbounded sort reports it.
++func (b *sortBound) offer(ctx context.Context, list runtime.List, key, value runtime.Value, compare sortKeyComparator) error {
++	if b.err != nil {
++		return nil
++	}
++
++	if !b.heaped {
++		if b.offered < b.limit {
++			b.offered++
++
++			return list.Append(ctx, NewKV(key, value))
++		}
++
++		if err := b.takeRows(ctx, list); err != nil {
++			return err
++		}
++
++		if err := b.heapify(ctx, compare); err != nil {
++			b.fail(err)
++
++			return nil
++		}
++	}
++
++	seq := b.offered
++	b.offered++
++
++	better, err := b.before(ctx, compare, key, seq, b.rows[0])
++	if err != nil {
++		b.fail(err)
++
++		return nil
++	}
++
++	if !better {
++		return nil
++	}
++
++	b.rows[0] = boundedRow{kv: NewKV(key, value), seq: seq}
++
++	if err := b.siftDown(ctx, 0, compare); err != nil {
++		b.fail(err)
++	}
++
++	return nil
++}
++
++// drainInto puts the kept rows back into list in the order they were offered,
++// ready for the sorter's stable sort, and lifts the bound. A comparison failure
++// is returned instead, on this and on every later call.
++func (b *sortBound) drainInto(ctx context.Context, list runtime.List) error {
++	if !b.armed {
++		return nil
++	}
++
++	if b.err != nil {
++		return b.err
++	}
++
++	rows := b.rows
++	b.rows = nil
++	b.armed = false
++
++	if !b.heaped {
++		// The rows never left the list.
++		return nil
++	}
++
++	sort.Slice(rows, func(i, j int) bool {
++		return rows[i].seq < rows[j].seq
++	})
++
++	for _, row := range rows {
++		if err := list.Append(ctx, row.kv); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++// held reports how many rows the bound holds outside the sorter's list, and
++// whether it holds them there at all.
++func (b *sortBound) held() (int, bool) {
++	if !b.armed || !b.heaped {
++		return 0, false
++	}
++
++	return len(b.rows), true
++}
++
++// takeRows moves the rows of list into the bound, in the order they were
++// offered, and empties the list.
++func (b *sortBound) takeRows(ctx context.Context, list runtime.List) error {
++	size, err := list.Length(ctx)
++	if err != nil {
++		return err
++	}
++
++	b.rows = make([]boundedRow, 0, int(size))
++
++	for idx := runtime.Int(0); idx < size; idx++ {
++		item, err := list.At(ctx, idx)
++		if err != nil {
++			return err
++		}
++
++		b.rows = append(b.rows, boundedRow{kv: item.(*KV), seq: int(idx)})
++	}
++
++	b.offered = len(b.rows)
++	b.heaped = true
++
++	return list.Clear(ctx)
++}
++
++func (b *sortBound) fail(err error) {
++	b.err = err
++	b.rows = nil
++}
++
++// before reports whether a row with key and seq sorts ahead of other: by key,
++// then by the order the rows were offered in.
++func (b *sortBound) before(ctx context.Context, compare sortKeyComparator, key runtime.Value, seq int, other boundedRow) (bool, error) {
++	comp, err := compare(ctx, key, other.kv.Key)
++	if err != nil {
++		return false, err
++	}
++
++	if comp != runtime.Equal {
++		return comp < runtime.Equal, nil
++	}
++
++	return seq < other.seq, nil
++}
++
++func (b *sortBound) heapify(ctx context.Context, compare sortKeyComparator) error {
++	for idx := len(b.rows)/2 - 1; idx >= 0; idx-- {
++		if err := b.siftDown(ctx, idx, compare); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++// siftDown restores the heap below idx: no row sorts after its parent.
++func (b *sortBound) siftDown(ctx context.Context, idx int, compare sortKeyComparator) error {
++	size := len(b.rows)
++
++	for {
++		worst := idx
++
++		for child := 2*idx + 1; child <= 2*idx+2 && child < size; child++ {
++			after, err := b.before(ctx, compare, b.rows[worst].kv.Key, b.rows[worst].seq, b.rows[child])
++			if err != nil {
++				return err
++			}
++
++			if after {
++				worst = child
++			}
++		}
++
++		if worst == idx {
++			return nil
++		}
++
++		b.rows[idx], b.rows[worst] = b.rows[worst], b.rows[idx]
++		idx = worst
++	}
++}
+diff --git a/pkg/vm/internal/data/sorter_multi.go b/pkg/vm/internal/data/sorter_multi.go
+index 26c13949..785cd89a 100644
+--- a/pkg/vm/internal/data/sorter_multi.go
++++ b/pkg/vm/internal/data/sorter_multi.go
+@@ -10,6 +10,7 @@ import (
+ type MultiSorter struct {
+ 	*runtime.Box[runtime.List]
+ 	directions []runtime.SortDirection
++	bound      sortBound
+ 	sorted     bool
+ }
+ 
+@@ -23,6 +24,10 @@ func NewMultiSorter(directions []runtime.SortDirection) Transformer {
+ 
+ func (s *MultiSorter) Iterate(ctx context.Context) (runtime.Iterator, error) {
+ 	if !s.sorted {
++		if err := s.bound.drainInto(ctx, s.Value); err != nil {
++			return nil, err
++		}
++
+ 		if err := s.sort(ctx); err != nil {
+ 			return nil, err
+ 		}
+@@ -40,6 +45,12 @@ func (s *MultiSorter) Iterate(ctx context.Context) (runtime.Iterator, error) {
+ }
+ 
+ func (s *MultiSorter) Set(ctx context.Context, key, value runtime.Value) error {
++	if s.bound.armed {
++		s.sorted = false
++
++		return s.bound.offer(ctx, s.Value, key, value, s.compareKeys)
++	}
++
+ 	if err := s.Value.Append(ctx, NewKV(key, value)); err != nil {
+ 		return err
+ 	}
+@@ -49,41 +60,52 @@ func (s *MultiSorter) Set(ctx context.Context, key, value runtime.Value) error {
+ 	return nil
+ }
+ 
++// LimitRows keeps only the rows a LIMIT that can read that many still needs.
++func (s *MultiSorter) LimitRows(rows int) {
++	s.bound.decide(rows)
++}
++
++// RowLimitDecided reports whether LimitRows has been called.
++func (s *MultiSorter) RowLimitDecided() bool {
++	return s.bound.decided
++}
++
+ func (s *MultiSorter) sort(ctx context.Context) error {
+ 	return runtime.SortListWith(ctx, s.Value, func(ctx context.Context, first, second runtime.Value) (runtime.Ordering, error) {
+-		firstKV := first.(*KV)
+-		secondKV := second.(*KV)
+-
+-		firstKVKey := firstKV.Key.(runtime.List)
+-		secondKVKey := secondKV.Key.(runtime.List)
++		return s.compareKeys(ctx, first.(*KV).Key, second.(*KV).Key)
++	})
++}
+ 
+-		for idx, direction := range s.directions {
+-			firstKey, err := firstKVKey.At(ctx, runtime.NewInt(idx))
+-			if err != nil {
+-				return runtime.Equal, err
+-			}
++func (s *MultiSorter) compareKeys(ctx context.Context, first, second runtime.Value) (runtime.Ordering, error) {
++	firstKVKey := first.(runtime.List)
++	secondKVKey := second.(runtime.List)
+ 
+-			secondKey, err := secondKVKey.At(ctx, runtime.NewInt(idx))
+-			if err != nil {
+-				return runtime.Equal, err
+-			}
++	for idx, direction := range s.directions {
++		firstKey, err := firstKVKey.At(ctx, runtime.NewInt(idx))
++		if err != nil {
++			return runtime.Equal, err
++		}
+ 
+-			comp, err := runtime.CompareValues(ctx, firstKey, secondKey)
+-			if err != nil {
+-				return runtime.Equal, err
+-			}
++		secondKey, err := secondKVKey.At(ctx, runtime.NewInt(idx))
++		if err != nil {
++			return runtime.Equal, err
++		}
+ 
+-			if comp != runtime.Equal {
+-				if direction == runtime.SortDirectionAsc {
+-					return comp, nil
+-				}
++		comp, err := runtime.CompareValues(ctx, firstKey, secondKey)
++		if err != nil {
++			return runtime.Equal, err
++		}
+ 
+-				return -comp, nil
++		if comp != runtime.Equal {
++			if direction == runtime.SortDirectionAsc {
++				return comp, nil
+ 			}
++
++			return -comp, nil
+ 		}
++	}
+ 
+-		return runtime.Equal, nil
+-	})
++	return runtime.Equal, nil
+ }
+ 
+ func (s *MultiSorter) Get(_ context.Context, _ runtime.Value) (runtime.Value, error) {
+@@ -91,12 +113,17 @@ func (s *MultiSorter) Get(_ context.Context, _ runtime.Value) (runtime.Value, er
+ }
+ 
+ func (s *MultiSorter) Length(ctx context.Context) (runtime.Int, error) {
++	if held, ok := s.bound.held(); ok {
++		return runtime.NewInt(held), nil
++	}
++
+ 	return s.Value.Length(ctx)
+ }
+ 
+ func (s *MultiSorter) Close() error {
+ 	val := s.Value
+ 	s.Value = nil
++	s.bound = sortBound{}
+ 
+ 	if closer, ok := val.(io.Closer); ok {
+ 		return closer.Close()
+diff --git a/pkg/vm/sort_limit.go b/pkg/vm/sort_limit.go
+new file mode 100644
+index 00000000..b5e7b4d5
+--- /dev/null
++++ b/pkg/vm/sort_limit.go
+@@ -0,0 +1,64 @@
++package vm
++
++import (
++	"context"
++	"math"
++
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/vm/internal/mem"
++)
++
++// sortLimitOperand reads an operand of OpDataSetLimit. A register is read as it
++// is. A constant is the LIMIT's integer literal or, as a String, the name of the
++// LIMIT's parameter, read from the bound parameters as OpLoadParam reads it: the
++// bound loads no parameter of its own, so only the LIMIT's own load reports a
++// missing one, as at Basic. A name the program does not bind is reported as not
++// read, which leaves the sorter unbounded.
++func (vm *VM) sortLimitOperand(reg mem.RegisterFile, constants, params []runtime.Value, op bytecode.Operand) (runtime.Value, bool) {
++	if !op.IsConstant() {
++		return reg[op], true
++	}
++
++	value := constants[op.Constant()]
++
++	name, isName := value.(runtime.String)
++	if !isName {
++		return value, true
++	}
++
++	for idx, param := range vm.program.Params {
++		if param == string(name) && idx < len(params) {
++			return params[idx], true
++		}
++	}
++
++	return runtime.None, false
++}
++
++// sortLimitRows returns how many rows a LIMIT with this offset and count can
++// read from the sort before it: the rows it skips, the rows it lets through,
++// and the row that makes it stop. It reads both operands exactly as OpIterSkip
++// and OpIterLimit read theirs, so a sorter bounded to that many rows holds
++// every row they can reach.
++//
++// A value of any type is read that way, a list as the sum of its elements
++// included. The compiler emits the instruction only for a query that assigns to
++// no member and calls no in-place function, so a list read here holds the same
++// elements when LIMIT reads it. It returns zero, meaning every row is needed,
++// when the total is too large for a native int.
++func sortLimitRows(ctx context.Context, offset, count runtime.Value) int {
++	skip := runtime.ToIntSafe(ctx, offset)
++	take := runtime.ToIntSafe(ctx, count)
++
++	if skip > math.MaxInt64-1-take {
++		return 0
++	}
++
++	rows, ok := runtime.ToNativeInt(skip + take + 1)
++	if !ok {
++		return 0
++	}
++
++	return rows
++}
+diff --git a/pkg/vm/vm.go b/pkg/vm/vm.go
+index ec810ae5..ac186f43 100644
+--- a/pkg/vm/vm.go
++++ b/pkg/vm/vm.go
+@@ -1095,6 +1095,7 @@ func (vm *VM) runCore(ctx context.Context, env *Environment, retained bool) (run
+ 			iterator := reg[src1].(data.IteratorState)
+ 			state.writeBorrowedRegister(dst, iterator.Key())
+ 		case bytecode.OpIterSkip:
++			// sortLimitRows reads this threshold the same way; keep them in step.
+ 			iterState := runtime.ToIntSafe(ctx, reg[src1])
+ 			threshold := runtime.ToIntSafe(ctx, reg[src2])
+ 
+@@ -1110,6 +1111,7 @@ func (vm *VM) runCore(ctx context.Context, env *Environment, retained bool) (run
+ 				state.pc = int(dst)
+ 			}
+ 		case bytecode.OpIterLimit:
++			// sortLimitRows reads this threshold the same way; keep them in step.
+ 			iterState := runtime.ToIntSafe(ctx, reg[src1])
+ 			threshold := runtime.ToIntSafe(ctx, reg[src2])
+ 
+@@ -1261,6 +1263,21 @@ func (vm *VM) runCore(ctx context.Context, env *Environment, retained bool) (run
+ 			count := src2.Register()
+ 
+ 			state.writeProducedRegister(dst, data.NewMultiSorter(runtime.DecodeSortDirections(encoded, count)))
++		case bytecode.OpDataSetLimit:
++			// The operands cannot change while the rows are collected, so they are
++			// read once per sorter. A register that holds no sorter is left to the
++			// OpPushKV that follows, which reports it as it does without this
++			// instruction.
++			if limiter, ok := reg[dst].(data.SortLimiter); ok && !limiter.RowLimitDecided() {
++				offset, okOffset := vm.sortLimitOperand(reg, constants, paramSlots, src1)
++				count, okCount := vm.sortLimitOperand(reg, constants, paramSlots, src2)
++
++				if okOffset && okCount {
++					limiter.LimitRows(sortLimitRows(ctx, offset, count))
++				} else {
++					limiter.LimitRows(0)
++				}
++			}
+ 		case bytecode.OpFlatten:
+ 			depth := src2.Register()
+ 
+diff --git a/test/spec/compile/checks.go b/test/spec/compile/checks.go
+index 3794f00a..a5196a24 100644
+--- a/test/spec/compile/checks.go
++++ b/test/spec/compile/checks.go
+@@ -297,7 +297,7 @@ func instructionUseDef(inst bytecode.Instruction) (uses []int, defs []int) {
+ 		addUse(dst)
+ 		addUse(src1)
+ 		return
+-	case bytecode.OpPushKV, bytecode.OpObjectSet, bytecode.OpObjectSetConst:
++	case bytecode.OpPushKV, bytecode.OpObjectSet, bytecode.OpObjectSetConst, bytecode.OpDataSetLimit:
+ 		addUse(dst)
+ 		addUse(src1)
+ 		addUse(src2)

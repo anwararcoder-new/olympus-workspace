@@ -1,0 +1,19 @@
+Mock a function while the debugger is paused - ACCEPTED 2026-11-21
+Challenge: kh7ft2hazjgp61rgsxrcn6rv898hd6kw (runs on v2, the last graded round)
+
+Bundle (save/): solution.patch md5 0d138bc9, test.patch 286473a0, meta.md b201e009,
+Dockerfile, BASE_COMMIT.txt (3dcc1849), Repo.txt, Title.txt.
+
+Agent runs (agent-runs/), one folder per run:
+  Orion-1  PASS_VERIFIED  rd72ywaa0mq6t19wqsevg3t6418jn7sz  (= Orion_Orion_1 in agent-runs (7), platform Orion #8, seq 353,335)
+  Orion-2  FAIL_VERIFIED  rd70aqey2xmfxasnn8291f9jdd8jngcx  (= Orion_Orion_2)
+  Orion-3  FAIL_VERIFIED  rd7azv19jzhmsk89zt77nm5etd8jmgw7  (= Orion_Orion_3)
+  Orion-4  FAIL_VERIFIED  rd78m1hspvjxpyv66g8a1cjmms8jmf0v  (= Orion_Orion_4)
+  Vega-1   PASS_VERIFIED  rd77pvatfrrygvdv39k2qj6sd58jmgjh  (= Vega_Orion_2, platform Vega #11)
+  Vega-2   FAIL_VERIFIED  rd721qcy1n8t71pds17w13k5h98jnkrf  (= Vega_Orion_1)
+  Vega-3   FAIL_VERIFIED  rd7f4f7cz04j3s8de0yy7hj2kn8jnvtc  (= Vega_Orion_3)
+  Vega-4   FAIL_VERIFIED  rd79sr52gttcmj158zcknp2g698jnkr6  (= Vega_Orion_4)
+Result: Orion 1/4, Vega 1/4.
+
+Each run folder: solution-patch.patch, workspace-diff.patch, trajectory.json,
+junit-new.xml, junit-baseline.xml, test-log.txt (downloaded with shipd runs download).

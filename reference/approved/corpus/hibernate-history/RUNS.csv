@@ -1,0 +1,137 @@
+version,model,grader_model,bought_utc,ended_utc,status,outcome,fault,solved,tests_passed,tests_total,seq_k,compacted,minutes,files_changed,solution_lines,stale,scratched,refunded,failure_kind
+v1,Vega,Orion,2026-11-19T12:46:11Z,2026-11-19T14:11:20Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,281,380,763,no,84.2,43,2968,yes,no,no,missed requirement
+v1,Vega,Orion,2026-11-19T12:46:11Z,2026-11-19T13:55:45Z,failed,,infra,no,,,,no,69.6,,,yes,no,yes,platform error
+v1,Vega,Orion,2026-11-19T12:46:11Z,2026-11-19T13:47:34Z,failed,,infra,no,,,,no,61.4,,,yes,no,yes,platform error
+v1,Vega,Orion,2026-11-19T12:46:11Z,2026-11-19T14:18:07Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,317,380,812,no,91.7,41,4140,yes,no,no,missed requirement
+v1,Orion,Orion,2026-11-19T12:46:11Z,2026-11-19T13:29:56Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,229,380,243,no,43.0,39,1080,yes,no,no,missed requirement
+v1,Orion,Orion,2026-11-19T12:46:11Z,2026-11-19T13:21:14Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,176,380,216,no,34.9,30,797,yes,no,no,missed requirement
+v1,Orion,Orion,2026-11-19T12:46:11Z,2026-11-19T13:30:35Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,202,380,323,yes,43.5,30,1150,yes,no,no,missed requirement
+v1,Orion,Orion,2026-11-19T12:46:11Z,2026-11-19T13:25:28Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,205,380,232,no,39.1,32,1232,yes,no,no,missed requirement
+v1,Nova,Orion,2026-11-19T12:46:11Z,2026-11-19T20:01:03Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,1338,yes,189.8,0,0,yes,no,no,timeout (solver phase)
+v1,Nova,Orion,2026-11-19T12:46:11Z,2026-11-19T20:01:02Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,1123,yes,189.9,15,1217,yes,no,no,timeout (solver phase)
+v1,Nova,Orion,2026-11-19T12:46:11Z,2026-11-19T20:01:48Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,1107,yes,190.7,21,1575,yes,no,no,timeout (solver phase)
+v1,Nova,Orion,2026-11-19T12:46:11Z,2026-11-19T20:00:33Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,1124,yes,189.5,12,661,yes,no,no,timeout (solver phase)
+v2,Orion,Orion,2026-11-19T17:16:52Z,2026-11-19T18:12:45Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,285,384,389,yes,55.6,41,1518,yes,no,no,missed requirement
+v2,Orion,Orion,2026-11-19T17:16:52Z,2026-11-19T18:11:43Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,322,384,386,yes,54.5,42,1349,yes,no,no,missed requirement
+v2,Orion,Orion,2026-11-19T17:16:52Z,2026-11-19T18:05:25Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,346,384,339,yes,48.3,33,1006,yes,no,no,missed requirement
+v2,Orion,Orion,2026-11-19T17:16:52Z,2026-11-19T18:10:56Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,319,384,352,yes,53.8,33,1196,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:13:31Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,306,yes,40.4,37,1090,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:12:22Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,331,yes,39.7,32,884,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:08:04Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,239,no,36.2,34,965,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:08:57Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,230,no,37.0,35,817,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:09:05Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,228,no,37.6,37,981,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:12:24Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,299,yes,40.9,36,954,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:25:36Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,367,yes,53.6,36,1081,yes,no,no,missed requirement
+v3,Orion,Orion,2026-11-19T22:27:43Z,2026-11-19T23:05:02Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,233,no,33.6,37,754,yes,no,no,missed requirement
+v4,Orion,Orion,2026-11-20T02:09:40Z,2026-11-20T02:49:42Z,completed,PASS_LEGITIMATE,pass,yes,,,206,no,31.3,35,768,yes,no,no,
+v4,Orion,Orion,2026-11-20T02:09:40Z,2026-11-20T02:52:05Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,223,no,33.3,38,994,yes,no,no,missed requirement
+v4,Orion,Orion,2026-11-20T02:09:40Z,2026-11-20T03:01:15Z,completed,PASS_LEGITIMATE,pass,yes,,,341,yes,42.3,35,2130,yes,no,no,
+v4,Orion,Orion,2026-11-20T02:09:40Z,2026-11-20T02:48:45Z,completed,PASS_LEGITIMATE,pass,yes,,,232,no,30.7,36,702,yes,no,no,
+v5,Orion,Orion,2026-11-20T06:16:15Z,2026-11-20T06:58:25Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,366,yes,41.9,39,1349,yes,no,no,missed requirement
+v5,Orion,Orion,2026-11-20T06:16:15Z,2026-11-20T06:56:08Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,363,yes,39.7,45,2496,yes,no,no,missed requirement
+v5,Orion,Orion,2026-11-20T06:16:15Z,2026-11-20T06:59:45Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,354,yes,43.2,40,1706,yes,no,no,missed requirement
+v5,Orion,Orion,2026-11-20T06:16:15Z,2026-11-20T06:58:05Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,386,yes,41.6,42,1894,yes,no,no,missed requirement
+v5,Vega,Orion,2026-11-20T07:14:28Z,2026-11-20T09:07:00Z,failed,,infra,no,,,,no,112.5,,,yes,no,yes,platform error
+v5,Vega,Orion,2026-11-20T07:14:28Z,2026-11-20T12:00:09Z,failed,,infra,no,,,,no,285.7,,,yes,no,no,platform error
+v5,Vega,Orion,2026-11-20T07:14:28Z,2026-11-20T09:26:01Z,failed,,infra,no,,,,no,131.6,,,yes,no,yes,platform error
+v5,Vega,Orion,2026-11-20T07:14:28Z,2026-11-20T12:00:11Z,failed,,infra,no,,,,no,285.7,,,yes,no,no,platform error
+v5,Orion,Orion,2026-11-20T07:14:28Z,2026-11-20T07:46:34Z,completed,,agent,no,,,354,yes,31.9,,,yes,no,yes,grader error (argument list too long)
+v5,Orion,Orion,2026-11-20T07:14:28Z,2026-11-20T07:59:33Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,386,yes,44.9,40,1185,yes,no,no,missed requirement
+v5,Orion,Orion,2026-11-20T07:14:28Z,2026-11-20T07:50:28Z,completed,,agent,no,,,344,yes,35.8,,,yes,no,yes,grader error (argument list too long)
+v5,Orion,Orion,2026-11-20T07:14:28Z,2026-11-20T07:49:33Z,completed,,agent,no,,,372,yes,34.8,,,yes,no,yes,grader error (argument list too long)
+v6,Orion,Orion,2026-11-20T11:07:19Z,2026-11-20T11:44:49Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,258,yes,37.3,35,919,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:07:19Z,2026-11-20T11:45:06Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,264,yes,37.6,41,2348,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:07:19Z,2026-11-20T11:48:40Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,289,yes,41.1,39,2295,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:07:19Z,2026-11-20T11:44:57Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,241,no,37.5,39,2198,yes,no,no,missed requirement
+v6,Vega,Orion,2026-11-20T11:59:21Z,2026-11-20T14:10:55Z,failed,,infra,no,,,,no,131.6,,,yes,no,yes,platform error
+v6,Vega,Orion,2026-11-20T11:59:21Z,2026-11-20T15:09:28Z,failed,,infra,no,,,,no,185.1,,,yes,no,yes,platform error
+v6,Vega,Orion,2026-11-20T11:59:21Z,2026-11-20T13:54:53Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1122,no,111.0,51,3695,yes,no,no,missed requirement
+v6,Vega,Orion,2026-11-20T11:59:21Z,2026-11-20T14:51:59Z,failed,,infra,no,,,,no,172.6,,,yes,no,yes,platform error
+v6,Orion,Orion,2026-11-20T11:59:21Z,2026-11-20T12:46:50Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,354,yes,43.6,44,2417,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:59:21Z,2026-11-20T12:48:17Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,371,yes,45.0,46,2624,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:59:21Z,2026-11-20T12:47:16Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,387,yes,45.0,38,1260,yes,no,no,missed requirement
+v6,Orion,Orion,2026-11-20T11:59:21Z,2026-11-20T12:48:55Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,382,yes,44.8,41,2524,yes,no,no,missed requirement
+v6,Nova,Orion,2026-11-20T11:59:21Z,2026-11-20T15:14:40Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,2276,yes,193.1,46,3972,yes,no,no,timeout (solver phase)
+v6,Nova,Orion,2026-11-20T11:59:21Z,2026-11-20T15:13:59Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,2548,yes,192.1,45,4799,yes,no,no,timeout (solver phase)
+v6,Nova,Orion,2026-11-20T11:59:21Z,2026-11-20T15:14:09Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,3239,yes,192.0,42,5229,yes,no,no,timeout (solver phase)
+v6,Nova,Orion,2026-11-20T11:59:21Z,2026-11-20T15:14:09Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,2577,yes,193.0,41,4474,yes,no,no,timeout (solver phase)
+v7,Orion,Orion,2026-11-20T15:10:31Z,2026-11-20T15:59:02Z,completed,FAIL_VERIFIED,agent,no,,,377,yes,48.3,38,1324,yes,no,no,verified fail
+v7,Orion,Orion,2026-11-20T15:10:31Z,2026-11-20T15:52:59Z,completed,PASS_VERIFIED,pass,yes,,,361,yes,42.2,39,2283,yes,no,no,
+v7,Orion,Orion,2026-11-20T15:10:31Z,2026-11-20T16:04:57Z,completed,FAIL_VERIFIED,agent,no,,,409,yes,54.0,42,2315,yes,no,no,verified fail
+v7,Orion,Orion,2026-11-20T15:10:31Z,2026-11-20T15:55:23Z,completed,FAIL_VERIFIED,agent,no,,,393,yes,44.7,44,1777,yes,no,no,verified fail
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T18:41:13Z,failed,,infra,no,,,,no,147.3,,,yes,no,yes,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T21:00:13Z,failed,,infra,no,,,,no,286.3,,,yes,no,no,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T19:20:49Z,failed,,infra,no,,,,no,185.2,,,yes,no,yes,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T18:50:29Z,failed,,infra,no,,,,no,156.6,,,yes,no,yes,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T19:20:53Z,failed,,infra,no,,,,no,185.1,,,yes,no,yes,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T18:03:22Z,failed,,infra,no,,,,no,109.4,,,yes,no,yes,platform error
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T18:19:21Z,completed,FAIL_VERIFIED,agent,no,,,1027,no,124.4,66,4342,yes,no,no,verified fail
+v7,Vega,Orion,2026-11-20T16:13:56Z,2026-11-20T18:13:26Z,completed,FAIL_VERIFIED,agent,no,,,905,no,118.4,53,4357,yes,no,no,verified fail
+v7,Nova,Orion,2026-11-20T18:01:46Z,2026-11-20T20:48:38Z,completed,FAIL_VERIFIED,agent,no,,,3270,yes,166.6,42,3199,yes,no,no,verified fail
+v7,Nova,Orion,2026-11-20T18:01:46Z,2026-11-20T21:09:20Z,completed,FAIL_VERIFIED,agent,no,,,2577,yes,187.4,42,4960,yes,no,no,timeout (solver phase)
+v7,Nova,Orion,2026-11-20T18:01:46Z,2026-11-20T21:11:36Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,2883,yes,189.6,45,4117,yes,no,no,timeout (solver phase)
+v7,Nova,Orion,2026-11-20T18:01:46Z,2026-11-20T21:12:06Z,completed,FAIL_VERIFIED,agent,no,,,2822,yes,190.1,51,5085,yes,no,no,timeout (solver phase)
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:07:19Z,failed,,infra,no,,,,no,90.7,,,yes,no,yes,platform error
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:01:13Z,failed,,infra,no,,,,no,84.6,,,yes,no,yes,platform error
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T23:32:03Z,completed,FAIL_FALSE_PASS,problem,no,,,1710,no,170.5,85,4544,yes,no,no,false pass
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:14:59Z,failed,,infra,no,,,,no,98.4,,,yes,no,yes,platform error
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:04:08Z,failed,,infra,no,,,,no,87.5,,,yes,no,yes,platform error
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T23:52:44Z,completed,FAIL_VERIFIED,agent,no,,,754,no,192.1,44,3964,yes,no,no,timeout (solver phase)
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:07:00Z,failed,,infra,no,,,,no,90.4,,,yes,no,yes,platform error
+v8,Vega,Orion,2026-11-20T20:36:36Z,2026-11-20T22:39:31Z,completed,FAIL_VERIFIED,agent,no,,,1197,no,120.3,53,3635,yes,no,no,verified fail
+v10,Nova,Orion,2026-11-20T21:14:44Z,2026-11-21T00:25:48Z,completed,FAIL_FALSE_PASS,problem,no,,,2771,yes,190.8,46,4004,yes,no,no,timeout (solver phase)
+v10,Nova,Orion,2026-11-20T21:14:44Z,2026-11-21T00:25:00Z,completed,FAIL_FALSE_PASS,problem,no,,,2839,yes,190.0,54,4915,yes,no,no,timeout (solver phase)
+v10,Vega,Orion,2026-11-20T22:57:29Z,2026-11-21T00:19:56Z,failed,,cancelled,no,,,,,82.5,,,yes,yes,no,platform error
+v10,Vega,Orion,2026-11-20T22:57:29Z,2026-11-21T00:20:00Z,failed,,cancelled,no,,,,,82.5,,,yes,yes,no,platform error
+v10,Vega,Orion,2026-11-20T22:57:29Z,2026-11-21T00:20:04Z,failed,,cancelled,no,,,,,82.6,,,yes,yes,no,platform error
+v10,Nova,Orion,2026-11-21T00:44:00Z,2026-11-21T01:53:03Z,failed,,cancelled,no,,,,,69.1,,,yes,yes,no,platform error
+v10,Nova,Orion,2026-11-21T00:44:00Z,2026-11-21T01:53:08Z,failed,,cancelled,no,,,,,69.1,,,yes,yes,no,platform error
+v10,Nova,Orion,2026-11-21T00:44:00Z,2026-11-21T01:53:11Z,failed,,cancelled,no,,,,,69.2,,,yes,yes,no,platform error
+v10,Nova,Orion,2026-11-21T03:28:09Z,2026-11-21T06:35:38Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,2892,yes,187.2,63,5152,yes,no,no,timeout (solver phase)
+v10,Nova,Orion,2026-11-21T03:28:09Z,2026-11-21T06:36:56Z,completed,FAIL_FALSE_PASS,problem,no,,,3014,yes,188.5,83,5634,yes,no,no,timeout (solver phase)
+v10,Nova,Orion,2026-11-21T03:53:36Z,2026-11-21T06:29:07Z,completed,FAIL_FALSE_PASS,problem,no,,,2553,yes,155.3,65,5071,yes,no,no,false pass
+v13,Vega,Orion,2026-11-22T05:38:25Z,2026-11-22T07:55:43Z,completed,FAIL_REGRESSION,agent,no,,,1013,no,136.9,65,4870,yes,no,no,regression
+v13,Vega,Orion,2026-11-22T05:38:25Z,2026-11-22T07:56:53Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,902,no,137.9,76,5126,yes,no,no,missed requirement
+v13,Vega,Orion,2026-11-22T05:38:25Z,2026-11-22T07:38:47Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1308,no,120.0,56,4187,yes,no,no,missed requirement
+v13,Vega,Orion,2026-11-22T05:38:25Z,2026-11-22T07:33:06Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,939,no,114.4,81,4801,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T05:38:25Z,2026-11-22T06:19:26Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,354,yes,40.8,41,1730,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T05:38:25Z,2026-11-22T06:16:01Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,345,yes,37.4,44,1306,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T05:38:25Z,2026-11-22T06:25:21Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,387,yes,46.3,39,1159,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T05:38:25Z,2026-11-22T06:22:39Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,395,yes,43.9,44,2549,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T06:32:56Z,2026-11-22T07:16:39Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,404,yes,43.5,45,1595,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T07:22:01Z,2026-11-22T08:03:54Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,325,yes,41.7,40,943,yes,no,no,missed requirement
+v13,Orion,Orion,2026-11-22T08:10:34Z,2026-11-22T08:51:53Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,381,yes,41.2,40,1580,yes,no,no,missed requirement
+v14,Vega,Orion,2026-11-22T15:16:01Z,2026-11-22T16:44:49Z,completed,FAIL_VERIFIED,agent,no,371,379,772,no,88.5,67,4256,yes,no,no,verified fail
+v14,Vega,Orion,2026-11-22T15:16:01Z,2026-11-22T17:16:24Z,completed,FAIL_VERIFIED,agent,no,355,379,917,no,120.2,51,3214,yes,no,no,verified fail
+v14,Vega,Orion,2026-11-22T15:16:01Z,2026-11-22T17:27:54Z,completed,FAIL_VERIFIED,agent,no,333,379,878,no,131.7,47,3704,yes,no,no,verified fail
+v14,Vega,Orion,2026-11-22T15:16:01Z,2026-11-22T16:44:17Z,completed,FAIL_VERIFIED,agent,no,377,379,819,no,88.1,46,3483,yes,no,no,verified fail
+v14,Orion,Orion,2026-11-22T15:16:01Z,2026-11-22T15:57:32Z,completed,FAIL_VERIFIED,agent,no,345,379,372,yes,41.3,32,1800,yes,no,no,verified fail
+v14,Orion,Orion,2026-11-22T15:16:01Z,2026-11-22T15:57:16Z,completed,FAIL_FALSE_PASS,problem,no,379,379,355,yes,41.0,28,1975,yes,no,no,false pass
+v14,Orion,Orion,2026-11-22T15:16:01Z,2026-11-22T15:53:52Z,completed,FAIL_VERIFIED,agent,no,372,379,347,yes,37.6,29,2059,yes,no,no,verified fail
+v14,Orion,Orion,2026-11-22T15:16:01Z,2026-11-22T15:56:42Z,completed,FAIL_VERIFIED,agent,no,373,379,357,yes,40.4,35,1303,yes,no,no,verified fail
+v15,Vega,Orion,2026-11-23T00:36:18Z,2026-11-23T02:31:33Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1259,no,115.0,43,3669,yes,no,no,missed requirement
+v15,Vega,Orion,2026-11-23T00:36:18Z,2026-11-23T02:10:21Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,876,no,93.6,44,4087,yes,no,no,missed requirement
+v15,Vega,Orion,2026-11-23T00:36:18Z,2026-11-23T02:36:14Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,768,no,119.5,71,4497,yes,no,no,missed requirement
+v15,Vega,Orion,2026-11-23T00:36:18Z,2026-11-23T03:19:42Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1156,no,163.1,89,6871,yes,no,no,missed requirement
+v15,Orion,Orion,2026-11-23T00:36:18Z,2026-11-23T01:18:24Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,337,yes,41.8,35,1090,yes,no,no,missed requirement
+v15,Orion,Orion,2026-11-23T00:36:18Z,2026-11-23T01:16:30Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,328,yes,39.9,29,1967,yes,no,no,missed requirement
+v15,Orion,Orion,2026-11-23T00:36:18Z,2026-11-23T01:20:39Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,358,yes,43.9,32,1381,yes,no,no,missed requirement
+v15,Orion,Orion,2026-11-23T00:36:18Z,2026-11-23T01:15:34Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,322,yes,38.8,32,1970,yes,no,no,missed requirement
+v16,Vega,Orion,2026-11-23T05:48:56Z,2026-11-23T07:49:16Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1070,no,120.1,76,5310,yes,no,no,missed requirement
+v16,Vega,Orion,2026-11-23T05:48:56Z,2026-11-23T08:10:32Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,1069,no,141.4,50,4306,yes,no,no,missed requirement
+v16,Vega,Orion,2026-11-23T05:48:56Z,2026-11-23T07:41:25Z,completed,PASS_LEGITIMATE,pass,yes,,,845,no,112.3,55,4392,yes,no,no,
+v16,Vega,Orion,2026-11-23T05:48:56Z,2026-11-23T07:55:11Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,876,no,126.0,43,4555,yes,no,no,missed requirement
+v16,Orion,Orion,2026-11-23T05:48:56Z,2026-11-23T06:31:43Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,318,yes,42.6,33,2381,yes,no,no,missed requirement
+v16,Orion,Orion,2026-11-23T05:48:56Z,2026-11-23T06:27:31Z,completed,FAIL_REGRESSION,agent,no,,,242,no,38.4,32,2365,yes,no,no,regression
+v16,Orion,Orion,2026-11-23T05:48:56Z,2026-11-23T06:32:13Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,337,yes,43.1,34,2060,yes,no,no,missed requirement
+v16,Orion,Orion,2026-11-23T05:48:56Z,2026-11-23T06:26:00Z,completed,FAIL_MISSED_REQUIREMENT,agent,no,,,302,yes,36.9,33,2127,yes,no,no,missed requirement
+v17,Vega,Orion,2026-11-23T23:43:21Z,2026-11-24T02:57:23Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,390,no,193.7,2,208,no,no,no,timeout (solver phase)
+v17,Vega,Orion,2026-11-23T23:43:21Z,2026-11-24T01:11:18Z,completed,PASS_VERIFIED,pass,yes,,,854,no,87.6,49,4012,no,no,no,
+v17,Vega,Orion,2026-11-23T23:43:21Z,2026-11-24T02:51:38Z,completed,FAIL_EARLY_TERMINATION,infra,no,,,391,no,188.0,4,344,no,no,no,timeout (solver phase)
+v17,Vega,Orion,2026-11-23T23:43:21Z,2026-11-24T02:25:40Z,completed,PASS_VERIFIED,pass,yes,,,1427,no,162.1,70,4880,no,no,no,
+v17,Orion,Orion,2026-11-23T23:43:21Z,2026-11-24T00:29:50Z,completed,FAIL_VERIFIED,agent,no,,,327,yes,46.2,31,1292,no,no,no,verified fail
+v17,Orion,Orion,2026-11-23T23:43:21Z,2026-11-24T00:33:29Z,completed,FAIL_VERIFIED,agent,no,,,349,yes,49.9,29,1336,no,no,no,verified fail
+v17,Orion,Orion,2026-11-23T23:43:21Z,2026-11-24T00:33:15Z,completed,FAIL_VERIFIED,agent,no,,,357,yes,49.6,30,1347,no,no,no,verified fail
+v17,Orion,Orion,2026-11-23T23:43:21Z,2026-11-24T00:32:16Z,completed,FAIL_VERIFIED,agent,no,,,341,yes,48.6,39,2456,no,no,no,verified fail
+v17,Vega,Orion,2026-11-24T03:11:51Z,2026-11-24T05:03:06Z,completed,FAIL_VERIFIED,agent,no,,,937,no,111.0,66,5105,no,no,no,verified fail
+v17,Vega,Orion,2026-11-24T03:12:45Z,2026-11-24T05:09:54Z,completed,FAIL_VERIFIED,agent,no,,,796,no,117.0,42,3676,no,no,no,verified fail

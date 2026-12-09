@@ -1,0 +1,20 @@
+Call functions while the debugger is paused - ACCEPTED 2026-11-22
+Challenge: kh75kh0d5qas5n9gk1nmtgv35n8hadg9 (v3, locked)
+
+Bundle (save/): solution.patch md5 64e77887, test.patch 9afec66f, meta.md aa521008,
+Dockerfile d9bd7cec, BASE_COMMIT.txt (3dcc1849), Repo.txt, Title.txt.
+
+The graded runs are the 18/11 batch (batch-dfcd14f1, solved on meta aa521008),
+re-evaluated twice on this bundle ("re-eval 2"). One folder per run in agent-runs/:
+  Orion-5   FAIL_VERIFIED  rd79x2mtcc9x45b875v40k5je58jpwmq  seq 290,105
+  Orion-6   FAIL_VERIFIED  rd71x30m45df101nmzbze8ased8jqk9m  seq 395,389
+  Orion-7   PASS_VERIFIED  rd7ayy60wbcc5rcyc5z1pkymjh8jp814  seq 448,471 (windows 247,196 + 201,275)
+  Orion-8   FAIL_VERIFIED  rd79adwq9ksyktj7kxpw5tm1bs8jqr4h  seq 335,461
+  Vega-9    FAIL_VERIFIED  rd76va4epppvcces9vq8sxqd7d8jpe1m  seq 432,207
+  Vega-10   FAIL_VERIFIED  rd7dybfhzpakm2y3frqfnc6zqn8jp5hz  seq 500,683
+  Vega-11   FAIL_VERIFIED  rd79kzajkzzpcwj63q0zy39v1h8jprjx  seq 447,709
+  Vega-12   FAIL_VERIFIED  rd78rb8db0y1m8dnyg0yqbaemn8jpnw8  seq 505,178
+Result: Orion 1/4, Vega 0/4. Trial QA passed with no findings.
+
+Each run folder: solution-patch.patch, workspace-diff.patch, trajectory.json,
+junit-new.xml, junit-baseline.xml, test-log.txt (downloaded with shipd runs download).

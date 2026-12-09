@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Runs the repository tests (base) or the tests for <feature, in repo words> (new) and writes one JUnit report.
+#
+#   ./test.sh --output_path <junit.xml> {base|new}
+#
+# base: <which existing suites, in repo words>
+# new:  <the new test files/classes, in repo words>
+#
+# Fill the three marked blocks from templates/test-sh/language-blocks.md. Keep every comment in repository vocabulary.
+set -uo pipefail
+
+usage() { echo "usage: $0 --output_path <junit.xml> {base|new}" >&2; exit 2; }
+
+OUTPUT_PATH=""
+MODE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output_path | --output-path)
+      [ $# -ge 2 ] || usage
+      [ -z "$OUTPUT_PATH" ] || [ "$OUTPUT_PATH" = "$2" ] || usage
+      OUTPUT_PATH="$2"; shift 2 ;;
+    --output_path=* | --output-path=*)
+      OUTPUT_PATH="${1#*=}"; shift ;;
+    base | new)
+      [ -z "$MODE" ] || [ "$MODE" = "$1" ] || usage
+      MODE="$1"; shift ;;
+    *) usage ;;
+  esac
+done
+[ -n "$OUTPUT_PATH" ] && [ -n "$MODE" ] || usage
+case "$OUTPUT_PATH" in /*) ;; *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;; esac
+if [ -d "$OUTPUT_PATH" ] || [ -L "$OUTPUT_PATH" ]; then echo "output path must be a regular file" >&2; exit 2; fi
+mkdir -p "$(dirname "$OUTPUT_PATH")" || exit 2
+rm -f "$OUTPUT_PATH"
+
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
+ROOT="$PWD"
+export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/repo-tests.XXXXXX")" || exit 2
+cleanup() { rm -rf "$SCRATCH"; }
+trap cleanup EXIT INT TERM
+LOG="$SCRATCH/run.log"
+REPORTS="$SCRATCH/reports"
+mkdir -p "$REPORTS"
+
+# Build parallelism from available memory (about 2 GB per job), never above the CPU count.
+mem_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304)
+if [ -r /sys/fs/cgroup/memory.max ] && [ "$(cat /sys/fs/cgroup/memory.max)" != max ]; then
+  cg_kb=$(( $(cat /sys/fs/cgroup/memory.max) / 1024 )); [ "$cg_kb" -lt "$mem_kb" ] && mem_kb=$cg_kb
+fi
+JOBS=$(( mem_kb / 2097152 )); [ "$JOBS" -ge 1 ] || JOBS=1
+CPUS=$(nproc 2>/dev/null || echo 1); [ "$JOBS" -le "$CPUS" ] || JOBS=$CPUS
+export JOBS
+
+# ---- BLOCK 1: identities -------------------------------------------------------------------------
+# NEW_FILES: the authored test sources (used to list the declared new test names even if they do not compile).
+# NEW_ID_REGEX: python regex with one group capturing each declared test name inside NEW_FILES.
+# MIN_BASE_CASES: a floor that catches a dead selector in base mode.
+NEW_FILES=( "path/to/new_test_HASH.ext" )
+NEW_ID_REGEX='def (test_\w+)\('
+MIN_BASE_CASES=20
+# ---- END BLOCK 1 ---------------------------------------------------------------------------------
+
+# ---- BLOCK 2: base ------------------------------------------------------------------------------
+run_base() {
+  # Run the existing tests of the touched area. Write JUnit file(s) into "$REPORTS". No fail-fast flags.
+  # Skip by exact name only tests that need the network or wall-clock timing, and say why here.
+  echo "fill run_base" >&2; return 2
+}
+# ---- END BLOCK 2 ---------------------------------------------------------------------------------
+
+# ---- BLOCK 3: new -------------------------------------------------------------------------------
+run_new() {
+  # Run only the authored tests. Write JUnit file(s) into "$REPORTS".
+  echo "fill run_new" >&2; return 2
+}
+# ---- END BLOCK 3 ---------------------------------------------------------------------------------
+
+if [ "$MODE" = new ]; then run_new >"$LOG" 2>&1 </dev/null; else run_base >"$LOG" 2>&1 </dev/null; fi
+STATUS=$?
+cat "$LOG"
+
+python3 - "$MODE" "$REPORTS" "$OUTPUT_PATH.part" "$LOG" "$NEW_ID_REGEX" "$MIN_BASE_CASES" "$STATUS" "${NEW_FILES[@]}" <<'PY'
+import glob, os, re, sys
+import xml.etree.ElementTree as ET
+mode, reports, out, log, id_re, min_base, status = sys.argv[1:8]
+new_files = sys.argv[8:]
+root = ET.Element("testsuites")
+seen = set()
+for path in sorted(glob.glob(os.path.join(reports, "**", "*.xml"), recursive=True)):
+    try:
+        r = ET.parse(path).getroot()
+    except ET.ParseError:
+        continue
+    suites = [r] if r.tag == "testsuite" else r.findall("testsuite")
+    for s in suites:
+        root.append(s)
+        for c in s.iter("testcase"):
+            if c.find("skipped") is None:
+                seen.add(c.get("name"))
+tail = open(log, errors="replace").read()[-4000:]
+def add_failures(name, names, msg):
+    s = ET.SubElement(root, "testsuite", name=name, tests=str(len(names)), failures=str(len(names)), errors="0")
+    for n in names:
+        c = ET.SubElement(s, "testcase", classname=name, name=n)
+        ET.SubElement(c, "failure", message=msg).text = tail
+if mode == "new":
+    declared = []
+    for f in new_files:
+        if os.path.exists(f):
+            declared += re.findall(id_re, open(f, errors="replace").read())
+    missing = [n for n in dict.fromkeys(declared) if n not in seen]
+    if missing:
+        add_failures("not-run", missing, "the test did not run (build, collection or crash); see log tail")
+    if not declared and not seen:
+        add_failures("harness", ["new_tests_selected"], "no new tests were found")
+else:
+    total = sum(1 for _ in root.iter("testcase"))
+    if total < int(min_base):
+        add_failures("harness", ["base_tests_selected"], f"only {total} base tests ran")
+ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
+bad = any(c.find("failure") is not None or c.find("error") is not None for c in root.iter("testcase"))
+sys.exit(1 if bad else 0)
+PY
+REPORT_STATUS=$?
+mv -f "$OUTPUT_PATH.part" "$OUTPUT_PATH" 2>/dev/null || { echo "could not write report" >&2; exit 2; }
+if [ "$STATUS" -ne 0 ]; then exit "$STATUS"; fi
+exit "$REPORT_STATUS"

@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites tests="14" failures="2" errors="0" skipped="0"><testsuite name="new" tests="14" failures="2" errors="0" skipped="0"><testcase name="fullTextIndexOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.866" />
+  <testcase name="fullTextIndexHistories" classname="org.basex.core.MainMemDatabaseef072fTest" time="1.099" />
+  <testcase name="fullTextQueryOptions" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.099" />
+  <testcase name="fullTextIndexUpdates" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.139" />
+  <testcase name="resourceListings" classname="org.basex.core.MainMemDatabaseef072fTest" time="2.284" />
+  <testcase name="resourceErrors" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.037">
+    <failure message="expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/a.bin -&gt; failed: 'b/c' could not be saved.&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;BINARY PUT TO b/c /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/a.bin -&gt; failed: raw/b&gt; but was: &lt;BINARY PUT TO b/c /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/a.bin -&gt; failed: 'b/c' could not be saved.&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1199)
+	at org.basex.core.MainMemDatabaseef072fTest.failed(MainMemDatabaseef072fTest.java:771)
+	at org.basex.core.MainMemDatabaseef072fTest.resourceErrors(MainMemDatabaseef072fTest.java:687)
+</failure>
+  </testcase>
+  <testcase name="resourceExport" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.018" />
+  <testcase name="fullTextIndexIncludes" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.075" />
+  <testcase name="valueResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.041" />
+  <testcase name="fullTextIndexLifecycle" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.077" />
+  <testcase name="binaryResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.109" />
+  <testcase name="rawResources" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.064">
+    <failure message="expected: &lt;ADD TO y/z/ /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/dir/sub -&gt; failed: raw/y/z: Not a directory&gt; but was: &lt;ADD TO y/z/ /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/dir/sub -&gt; failed: 'y/z/d.bin' could not be saved.&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;ADD TO y/z/ /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/dir/sub -&gt; failed: raw/y/z: Not a directory&gt; but was: &lt;ADD TO y/z/ /tmp/repo-tests.Sf6ZR6/tmp/Sandbox-28685/input-ef072f/dir/sub -&gt; failed: 'y/z/d.bin' could not be saved.&gt;
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1199)
+	at org.basex.core.MainMemDatabaseef072fTest.failed(MainMemDatabaseef072fTest.java:771)
+	at org.basex.core.MainMemDatabaseef072fTest.rawResources(MainMemDatabaseef072fTest.java:498)
+</failure>
+  </testcase>
+  <testcase name="samePath" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.091" />
+  <testcase name="noFiles" classname="org.basex.core.MainMemDatabaseef072fTest" time="0.27" />
+</testsuite></testsuites>

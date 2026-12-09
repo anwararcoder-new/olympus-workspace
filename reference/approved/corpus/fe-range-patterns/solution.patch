@@ -1,0 +1,3185 @@
+diff --git a/crates/fmt/src/ast/pat.rs b/crates/fmt/src/ast/pat.rs
+index e104c2822..b679ec668 100644
+--- a/crates/fmt/src/ast/pat.rs
++++ b/crates/fmt/src/ast/pat.rs
+@@ -22,6 +22,8 @@ impl ToDoc for ast::Pat {
+             PatKind::PathTuple(path_tuple) => path_tuple.to_doc(ctx),
+             PatKind::Record(record) => record.to_doc(ctx),
+             PatKind::Or(or) => or.to_doc(ctx),
++            PatKind::Range(range) => range.to_doc(ctx),
++            PatKind::At(at) => at.to_doc(ctx),
+         }
+     }
+ }
+@@ -41,12 +43,42 @@ impl ToDoc for ast::RestPat {
+ impl ToDoc for ast::LitPat {
+     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+         match self.lit() {
++            Some(l) if self.minus().is_some() => {
++                ctx.alloc.text(format!("-{}", ctx.snippet_trimmed(&l)))
++            }
+             Some(l) => ctx.alloc.text(ctx.snippet_trimmed(&l)),
+             None => ctx.alloc.nil(),
+         }
+     }
+ }
+ 
++impl ToDoc for ast::AtPat {
++    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
++        if has_comment_tokens(self.syntax()) {
++            return ctx.alloc.text(ctx.snippet_trimmed(self));
++        }
++        let part =
++            |pat: Option<ast::Pat>| pat.map_or_else(|| ctx.alloc.nil(), |pat| pat.to_doc(ctx));
++        part(self.binding())
++            .append(ctx.alloc.text(" @ "))
++            .append(part(self.pat()))
++    }
++}
++
++impl ToDoc for ast::RangePat {
++    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
++        if has_comment_tokens(self.syntax()) {
++            return ctx.alloc.text(ctx.snippet_trimmed(self));
++        }
++        let bound =
++            |pat: Option<ast::Pat>| pat.map_or_else(|| ctx.alloc.nil(), |pat| pat.to_doc(ctx));
++        let op = if self.is_inclusive() { "..=" } else { ".." };
++        bound(self.start())
++            .append(ctx.alloc.text(op))
++            .append(bound(self.end()))
++    }
++}
++
+ impl ToDoc for ast::TuplePat {
+     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+         let Some(elems) = self.elems() else {
+diff --git a/crates/hir/src/analysis/diagnostics.rs b/crates/hir/src/analysis/diagnostics.rs
+index 4a54055be..f130a6d89 100644
+--- a/crates/hir/src/analysis/diagnostics.rs
++++ b/crates/hir/src/analysis/diagnostics.rs
+@@ -2994,8 +2994,8 @@ impl DiagnosticVoucher for BodyDiag<'_> {
+ 
+             Self::BindingsInOrPat(span) => primary_diag(
+                 Severity::Error,
+-                "bindings in `|` patterns are not supported",
+-                "split this into separate arms or remove the binding",
++                "`|` alternatives bind different names",
++                "every alternative of this pattern must bind the same names",
+                 span.resolve(db),
+                 error_code,
+             ),
+@@ -4661,6 +4661,49 @@ impl DiagnosticVoucher for BodyDiag<'_> {
+                 error_code,
+             ),
+ 
++            Self::RangePatternType { primary, ty } => primary_diag(
++                Severity::Error,
++                "unsupported range pattern",
++                format!(
++                    "a range pattern matches an integer, but this matches a value of type `{}`",
++                    ty.pretty_print(db)
++                ),
++                primary.resolve(db),
++                error_code,
++            ),
++
++            Self::EmptyRangePattern { primary } => primary_diag(
++                Severity::Error,
++                "empty range pattern",
++                "this range matches no value",
++                primary.resolve(db),
++                error_code,
++            ),
++
++            Self::InvalidRangeBound { primary } => primary_diag(
++                Severity::Error,
++                "invalid range bound",
++                "a range bound must be an integer literal, a byte literal or a constant",
++                primary.resolve(db),
++                error_code,
++            ),
++
++            Self::InvalidAtBinding { primary } => primary_diag(
++                Severity::Error,
++                "invalid `@` pattern",
++                "expected a name to bind the matched value to",
++                primary.resolve(db),
++                error_code,
++            ),
++
++            Self::BindingsInAtPattern { primary } => primary_diag(
++                Severity::Error,
++                "bindings after `@`",
++                "the pattern after `@` can't bind names",
++                primary.resolve(db),
++                error_code,
++            ),
++
+             Self::LoopDriverBase {
+                 primary,
+                 driver,
+diff --git a/crates/hir/src/analysis/semantic/access/check.rs b/crates/hir/src/analysis/semantic/access/check.rs
+index ad5081966..5561e5ca8 100644
+--- a/crates/hir/src/analysis/semantic/access/check.rs
++++ b/crates/hir/src/analysis/semantic/access/check.rs
+@@ -260,6 +260,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
+                     NStatementKind::End { access } => Some(access),
+                     _ => None,
+                 })
++                .flat_map(|access| body.reaching_definitions(access))
+                 .collect(),
+             call_args: call_args(body),
+             sessions: FxHashMap::default(),
+@@ -1662,7 +1663,13 @@ impl<'a, 'db> Analysis<'a, 'db> {
+     ) -> Result<(), Diag<'db>> {
+         let origin = statement.origin;
+         if let NStatementKind::End { access } = &statement.kind {
+-            let ended = self.opened.get(access).cloned().unwrap_or_default();
++            // A binding of `|` alternatives holds the access whichever ran.
++            let ended: TokenSet = self
++                .body
++                .reaching_definitions(*access)
++                .into_iter()
++                .flat_map(|access| self.opened.get(&access).into_iter().flatten().copied())
++                .collect();
+             for token in &ended {
+                 state.open.remove(token);
+             }
+diff --git a/crates/hir/src/analysis/semantic/ir.rs b/crates/hir/src/analysis/semantic/ir.rs
+index af52abbf1..919199a46 100644
+--- a/crates/hir/src/analysis/semantic/ir.rs
++++ b/crates/hir/src/analysis/semantic/ir.rs
+@@ -73,6 +73,27 @@ impl<'db> SemanticBody<'db> {
+         self.blocks.get(id.index())
+     }
+ 
++    /// The borrows `|` alternatives make of one binding, each with the binding.
++    pub fn alternative_binding_borrows(&self) -> rustc_hash::FxHashMap<SStmtId, SLocalId> {
++        let mut borrows: rustc_hash::FxHashMap<SLocalId, Vec<SStmtId>> =
++            rustc_hash::FxHashMap::default();
++        for stmt in self.blocks.iter().flat_map(|block| &block.stmts) {
++            if let SStmtKind::Assign {
++                dst,
++                expr: SExpr::Borrow { .. },
++            } = &stmt.kind
++                && self.locals[dst.index()].source.is_some()
++            {
++                borrows.entry(*dst).or_default().push(stmt.id);
++            }
++        }
++        borrows
++            .into_iter()
++            .filter(|(_, sites)| sites.len() > 1)
++            .flat_map(|(local, sites)| sites.into_iter().map(move |site| (site, local)))
++            .collect()
++    }
++
+     pub fn callees(&self) -> Vec<SemanticCalleeRef<'db>> {
+         let mut callees = Vec::new();
+         for block in &self.blocks {
+diff --git a/crates/hir/src/analysis/semantic/lower/drops.rs b/crates/hir/src/analysis/semantic/lower/drops.rs
+index a0ec70e6c..83c497db9 100644
+--- a/crates/hir/src/analysis/semantic/lower/drops.rs
++++ b/crates/hir/src/analysis/semantic/lower/drops.rs
+@@ -91,7 +91,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
+             Partial::Present(Pat::Record(_, fields)) => fields
+                 .iter()
+                 .any(|field| self.pattern_holds_access(field.pat)),
+-            Partial::Present(Pat::Or(lhs, rhs)) => {
++            Partial::Present(Pat::Or(lhs, rhs) | Pat::At(lhs, rhs)) => {
+                 self.pattern_holds_access(*lhs) || self.pattern_holds_access(*rhs)
+             }
+             _ => false,
+@@ -121,7 +121,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
+                     self.hold_declared(field.pat);
+                 }
+             }
+-            Partial::Present(Pat::Or(lhs, rhs)) => {
++            Partial::Present(Pat::Or(lhs, rhs) | Pat::At(lhs, rhs)) => {
+                 self.hold_declared(*lhs);
+                 self.hold_declared(*rhs);
+             }
+diff --git a/crates/hir/src/analysis/semantic/lower/elaborate.rs b/crates/hir/src/analysis/semantic/lower/elaborate.rs
+index 5f07d6de7..b47b774b7 100644
+--- a/crates/hir/src/analysis/semantic/lower/elaborate.rs
++++ b/crates/hir/src/analysis/semantic/lower/elaborate.rs
+@@ -34,9 +34,23 @@ pub(super) fn elaborate_ends<'db>(db: &'db dyn HirAnalysisDb, body: &mut Semanti
+     if families.is_empty() {
+         return;
+     }
++    // The borrows alternatives make of one binding end as one access, named
++    // by the first of them.
++    let mut first_borrow: FxHashMap<SLocalId, Access> = FxHashMap::default();
++    let alternatives = body.alternative_binding_borrows();
++    for (access, local) in &alternatives {
++        let first = first_borrow.entry(*local).or_insert(*access);
++        *first = (*first).min(*access);
++    }
++    let named = |access: Access| {
++        alternatives
++            .get(&access)
++            .map_or(access, |local| first_borrow[local])
++    };
+     let sorted = |accesses: &mut dyn Iterator<Item = &Access>| -> Vec<Access> {
+-        let mut accesses: Vec<_> = accesses.copied().collect();
++        let mut accesses: Vec<_> = accesses.copied().map(named).collect();
+         accesses.sort_unstable_by_key(|access| Reverse(*access));
++        accesses.dedup();
+         accesses
+     };
+     // Locals each access depends on.
+@@ -93,11 +107,11 @@ pub(super) fn elaborate_ends<'db>(db: &'db dyn HirAnalysisDb, body: &mut Semanti
+             if families.contains_key(&stmt.id) {
+                 open.insert(stmt.id);
+             }
+-            let dead = sorted(&mut open.difference(&live(&after[index])));
+-            for access in dead {
+-                open.remove(&access);
+-                stmts.push(end(access));
++            let dead: Vec<_> = open.difference(&live(&after[index])).copied().collect();
++            for access in &dead {
++                open.remove(access);
+             }
++            stmts.extend(sorted(&mut dead.iter()).into_iter().map(&mut end));
+         }
+         // Accesses live at the terminator end on each edge that drops them.
+         for (position, successor) in data.terminator.kind.successors().iter().enumerate() {
+diff --git a/crates/hir/src/analysis/semantic/lower/pattern.rs b/crates/hir/src/analysis/semantic/lower/pattern.rs
+index cee0e1edf..31372b68e 100644
+--- a/crates/hir/src/analysis/semantic/lower/pattern.rs
++++ b/crates/hir/src/analysis/semantic/lower/pattern.rs
+@@ -17,6 +17,7 @@ use crate::{
+             },
+             normalize::normalize_ty,
+             pattern_ir::{ConstructorKind, PatternStore, ValidatedPatId, ValidatedPatKind},
++            pattern_ranges::IntDomain,
+             pattern_types::{
+                 PatternProjectionStep, apply_pattern_borrow_mode, destructure_pattern_source,
+                 pattern_match_expected_ty, project_pattern_child_carrier_ty,
+@@ -27,7 +28,7 @@ use crate::{
+             ty_def::{BorrowKind, PrimTy, TyBase, TyData, TyId},
+         },
+     },
+-    hir_def::{LitKind, MatchArm, PatId, expr::CompBinOp},
++    hir_def::{IntegerId, LitKind, MatchArm, PatId, expr::CompBinOp},
+ };
+ 
+ use super::body::SmirLowerCtxt;
+@@ -180,6 +181,9 @@ impl<'db> DecisionTreeProjectionCache<'db> {
+                     self.collect_pattern_carrier_tys(db, pattern_store, *pat, carrier_ty, path);
+                 }
+             }
++            ValidatedPatKind::Bind { pat, .. } => {
++                self.collect_pattern_carrier_tys(db, pattern_store, *pat, carrier_ty, path);
++            }
+             ValidatedPatKind::Constructor { ctor, fields } => {
+                 for (field_idx, field) in fields.iter().copied().enumerate() {
+                     let (projection, pattern_projection) = match ctor {
+@@ -198,7 +202,7 @@ impl<'db> DecisionTreeProjectionCache<'db> {
+                             Projection::Field(field_idx),
+                             PatternProjectionStep::Field(field_idx),
+                         ),
+-                        ConstructorKind::Literal(..) => continue,
++                        ConstructorKind::Literal(..) | ConstructorKind::Range(..) => continue,
+                     };
+                     let child_ty = assigned_pattern_child_carrier_ty(
+                         db,
+@@ -350,6 +354,14 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+ 
+     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PatternSource<'db>) {
+         let root = self.validated_root(pat);
++        if self.typed_body.pattern_store().binds_in_alternatives(root) {
++            let then_bb = self.new_block();
++            let else_bb = self.new_block();
++            self.lower_pattern_branch(pat, source, then_bb, else_bb);
++            self.set_synthetic_terminator(else_bb, STerminatorKind::Unreachable);
++            self.switch_to(then_bb);
++            return;
++        }
+         match source {
+             PatternSource::Value(value) => self.bind_validated_pattern(root, value),
+             PatternSource::Place {
+@@ -397,16 +409,21 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+         let tree = build_pattern_branch_decision_tree(self.db, pattern_store, root);
+         let mut matched = Vec::new();
+         matched_leaves(&tree, &mut matched);
+-        // The leaves of `|` alternatives bind the same names at the same
+-        // paths, since an alternative binds nothing. Bindings of a place or
+-        // through an access bind once where the leaves meet: an access
+-        // binding has one definition. A value's leaves each bind from the
+-        // parts their tests extracted, which binding again would move twice.
++        // Leaves that bind the same names at the same paths, as the leaves
++        // of `|` alternatives that bind nothing do, bind a place or through
++        // an access once where they meet: an access binding has one
++        // definition. A value's leaves each bind from the parts their tests
++        // extracted, which binding again would move twice.
+         let joins = match &source {
+             PatternSource::Place { .. } => true,
+             PatternSource::Value(value) => holds_carrier(self.db, value.carrier_ty.0),
+         };
+-        let bind_bb = (joins && matched.len() > 1).then(|| self.new_block());
++        let bind_bb = (joins
++            && matched.len() > 1
++            && matched
++                .iter()
++                .all(|leaf| leaf.bindings == matched[0].bindings))
++        .then(|| self.new_block());
+         let mut projections =
+             DecisionTreeProjectionCache::new(self.db, pattern_store, &[root], source.clone());
+         self.lower_decision_tree(
+@@ -420,11 +437,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+             },
+         );
+         if let Some(bind_bb) = bind_bb {
+-            debug_assert!(
+-                matched
+-                    .iter()
+-                    .all(|leaf| leaf.bindings == matched[0].bindings)
+-            );
+             self.switch_to(bind_bb);
+             let mut projections =
+                 DecisionTreeProjectionCache::new(self.db, pattern_store, &[root], source);
+@@ -608,13 +620,16 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+                         self.bind_validated_pattern(field_pat, field);
+                     }
+                 }
+-                ConstructorKind::Literal(..) => {}
++                ConstructorKind::Literal(..) | ConstructorKind::Range(..) => {}
+             },
+             ValidatedPatKind::Or(pats) => {
+                 if let Some(first) = pats.first() {
+                     self.bind_validated_pattern(*first, value);
+                 }
+             }
++            ValidatedPatKind::Bind { binding, .. } => {
++                self.bind_value(binding.representative_pat, value)
++            }
+         }
+     }
+ 
+@@ -680,10 +695,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+         match kind {
+             ValidatedPatKind::Wildcard {
+                 binding: Some(binding),
+-            } => self.bind_place_component(binding.representative_pat, place, provider),
++            }
++            | ValidatedPatKind::Bind { binding, .. } => {
++                self.bind_place_component(binding.representative_pat, place, provider)
++            }
+             ValidatedPatKind::Wildcard { binding: None }
+             | ValidatedPatKind::Constructor {
+-                ctor: ConstructorKind::Literal(..),
++                ctor: ConstructorKind::Literal(..) | ConstructorKind::Range(..),
+                 ..
+             } => {}
+             ValidatedPatKind::Constructor { ctor, fields } => {
+@@ -925,33 +943,46 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+                         break;
+                     }
+                     Case::Constructor(ctor) => {
+-                        let test = match ctor {
++                        let tests = match ctor {
+                             ConstructorKind::Literal(lit, ty) => {
+                                 let rhs = self.literal_pattern_value(*ty, *lit);
+-                                SExpr::Binary {
++                                vec![SExpr::Binary {
+                                     op: BinaryOp::Comp(CompBinOp::Eq),
+                                     lhs: SOperand::synthetic(occurrence.value),
+                                     rhs: SOperand::synthetic(rhs),
+-                                }
++                                }]
++                            }
++                            ConstructorKind::Range(lo, hi, ty) => {
++                                self.range_pattern_tests(occurrence.value, *lo, *hi, *ty)
+                             }
+-                            ConstructorKind::Variant(variant, _) => SExpr::IsEnumVariant {
++                            ConstructorKind::Variant(variant, _) => vec![SExpr::IsEnumVariant {
+                                 value: SOperand::synthetic(occurrence.value),
+                                 variant: VariantIndex(variant.idx),
+-                            },
++                            }],
+                             ConstructorKind::Type(_) => unreachable!(),
+                         };
+                         let next_bb = self.new_block();
+                         let origin = target.test_origin(first_arm(case_tree));
+-                        let cond = self.emit_expr_with_origin(origin, TyId::bool(self.db), test);
+-                        self.set_terminator(
+-                            self.current,
+-                            origin,
+-                            STerminatorKind::Branch {
+-                                cond: SOperand::synthetic(cond),
+-                                then_bb: *case_bb,
+-                                else_bb: next_bb,
+-                            },
+-                        );
++                        let test_count = tests.len();
++                        for (idx, test) in tests.into_iter().enumerate() {
++                            let then_bb = if idx + 1 == test_count {
++                                *case_bb
++                            } else {
++                                self.new_block()
++                            };
++                            let cond =
++                                self.emit_expr_with_origin(origin, TyId::bool(self.db), test);
++                            self.set_terminator(
++                                self.current,
++                                origin,
++                                STerminatorKind::Branch {
++                                    cond: SOperand::synthetic(cond),
++                                    then_bb,
++                                    else_bb: next_bb,
++                                },
++                            );
++                            self.switch_to(then_bb);
++                        }
+                         dispatch_bb = next_bb;
+                     }
+                 }
+@@ -1117,6 +1148,46 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+         }
+     }
+ 
++    /// The tests that `value`, of the integer type `ty`, lies between `lo`
++    /// and `hi`: one per bound that is not the end of the type.
++    fn range_pattern_tests(
++        &mut self,
++        value: SValueId,
++        lo: Option<IntegerId<'db>>,
++        hi: Option<IntegerId<'db>>,
++        ty: TyId<'db>,
++    ) -> Vec<SExpr<'db>> {
++        let db = self.db;
++        let domain = IntDomain::of(db, ty).expect("a range pattern matches an integer");
++        [
++            (CompBinOp::GtEq, lo, &domain.min),
++            (CompBinOp::LtEq, hi, &domain.max),
++        ]
++        .map(|(op, bound, end)| {
++            bound
++                .map(|bound| domain.value(bound.data(db)))
++                .filter(|bound| bound != end)
++                .map(|bound| (op, bound))
++        })
++        .into_iter()
++        .flatten()
++        .map(|(op, bound)| {
++            let bound = self.emit_expr(
++                ty,
++                SExpr::Const(SConst::from_trusted_source(
++                    self.db,
++                    int_const(self.db, ty, bound),
++                )),
++            );
++            SExpr::Binary {
++                op: BinaryOp::Comp(op),
++                lhs: SOperand::synthetic(value),
++                rhs: SOperand::synthetic(bound),
++            }
++        })
++        .collect()
++    }
++
+     fn literal_pattern_value(&mut self, ty: TyId<'db>, lit: LitKind<'db>) -> SValueId {
+         let value = match lit {
+             LitKind::Int(int_id) => {
+diff --git a/crates/hir/src/analysis/semantic/normalized/ir.rs b/crates/hir/src/analysis/semantic/normalized/ir.rs
+index 4641ccd9d..3ca3d7fd4 100644
+--- a/crates/hir/src/analysis/semantic/normalized/ir.rs
++++ b/crates/hir/src/analysis/semantic/normalized/ir.rs
+@@ -101,6 +101,40 @@ impl<'db> NormalizedBody<'db> {
+         postorder
+     }
+ 
++    /// The values a block parameter may take, followed through the block
++    /// parameters it is passed; any other value is its own.
++    pub fn reaching_definitions(&self, value: NValueId) -> Vec<NValueId> {
++        if !matches!(
++            self.values[value.index()].definition,
++            NValueDefinition::BlockParam { .. }
++        ) {
++            return vec![value];
++        }
++        let mut pending = vec![value];
++        let mut seen = rustc_hash::FxHashSet::default();
++        let mut definitions = Vec::new();
++        while let Some(value) = pending.pop() {
++            if !seen.insert(value) {
++                continue;
++            }
++            let NValueDefinition::BlockParam { block, index } =
++                self.values[value.index()].definition
++            else {
++                definitions.push(value);
++                continue;
++            };
++            for data in &self.blocks {
++                for successor in data.terminator.kind.successors() {
++                    if successor.block == block {
++                        pending.push(successor.args[index as usize].value);
++                    }
++                }
++            }
++        }
++        definitions.sort_unstable();
++        definitions
++    }
++
+     /// The block and expression that define a statement-defined value.
+     pub fn defining_expr(&self, value: NValueId) -> Option<(NBlockId, &NExpr<'db>)> {
+         let NValueDefinition::Statement { block, statement } = self.value(value)?.definition else {
+diff --git a/crates/hir/src/analysis/semantic/normalized/normalize.rs b/crates/hir/src/analysis/semantic/normalized/normalize.rs
+index a540f28ab..cf093ba6d 100644
+--- a/crates/hir/src/analysis/semantic/normalized/normalize.rs
++++ b/crates/hir/src/analysis/semantic/normalized/normalize.rs
+@@ -90,6 +90,9 @@ struct NormalizeCx<'a, 'db> {
+     copy_cache: RefCell<FxHashMap<TyId<'db>, bool>>,
+     /// The carrier each raw statement defined, so `End` can name the access.
+     defined: FxHashMap<SStmtId, NValueId>,
++    /// The binding each alternative borrow defines, whose value at an `End`
++    /// is the access that ran.
++    alternative_borrows: FxHashMap<SStmtId, SLocalId>,
+ }
+ 
+ impl<'a, 'db> NormalizeCx<'a, 'db> {
+@@ -121,6 +124,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
+             projection_values: vec![None; local_count],
+             copy_cache: RefCell::new(FxHashMap::default()),
+             defined: FxHashMap::default(),
++            alternative_borrows: raw.alternative_binding_borrows(),
+         }
+     }
+ 
+@@ -638,7 +642,14 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
+                 }
+                 SStmtKind::End { access } => {
+                     // An access the normalization folded away has nothing to close.
+-                    if let Some(&access) = self.defined.get(access) {
++                    let access = match self.alternative_borrows.get(access) {
++                        Some(local) if self.root_for_local[local.index()].is_none() => {
++                            self.current_values[local.index()].last().copied()
++                        }
++                        Some(_) => None,
++                        None => self.defined.get(access).copied(),
++                    };
++                    if let Some(access) = access {
+                         let id = NStatementId::new(self.statement_count);
+                         self.statement_count += 1;
+                         self.blocks[block_index].statements.push(NStatement {
+@@ -3009,6 +3020,7 @@ fn ty_has_enum<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+ fn block_uses_and_defs(
+     body: &SemanticBody<'_>,
+ ) -> (Vec<FxHashSet<SLocalId>>, Vec<FxHashSet<SLocalId>>) {
++    let alternative_borrows = body.alternative_binding_borrows();
+     let mut uses = Vec::with_capacity(body.blocks.len());
+     let mut defs = Vec::with_capacity(body.blocks.len());
+     for block in &body.blocks {
+@@ -3042,7 +3054,13 @@ fn block_uses_and_defs(
+                         }
+                     }
+                 }
+-                SStmtKind::End { .. } => {}
++                SStmtKind::End { access } => {
++                    if let Some(local) = alternative_borrows.get(access)
++                        && !block_defs.contains(local)
++                    {
++                        block_uses.insert(*local);
++                    }
++                }
+             }
+         }
+         for local in block.terminator.kind.used_locals() {
+diff --git a/crates/hir/src/analysis/ty/const_check.rs b/crates/hir/src/analysis/ty/const_check.rs
+index 63f94a0fc..776678cea 100644
+--- a/crates/hir/src/analysis/ty/const_check.rs
++++ b/crates/hir/src/analysis/ty/const_check.rs
+@@ -222,14 +222,14 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
+ 
+         match pat_data {
+             Pat::WildCard | Pat::Rest => {}
+-            Pat::Lit(_) | Pat::Path(_, _) => {}
++            Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_, _) | Pat::Range { .. } => {}
+             Pat::Tuple(elems) | Pat::PathTuple(_, elems) => {
+                 elems.iter().for_each(|elem| self.check_let_pat(*elem));
+             }
+             Pat::Record(_, fields) => fields
+                 .iter()
+                 .for_each(|field| self.check_let_pat(field.pat)),
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.check_let_pat(*lhs);
+                 self.check_let_pat(*rhs);
+             }
+@@ -357,14 +357,14 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
+ 
+         match pat_data {
+             Pat::WildCard | Pat::Rest => {}
+-            Pat::Lit(_) | Pat::Path(_, _) => {}
++            Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_, _) | Pat::Range { .. } => {}
+             Pat::Tuple(elems) | Pat::PathTuple(_, elems) => {
+                 elems.iter().for_each(|elem| self.check_match_pat(*elem));
+             }
+             Pat::Record(_, fields) => fields
+                 .iter()
+                 .for_each(|field| self.check_match_pat(field.pat)),
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.check_match_pat(*lhs);
+                 self.check_match_pat(*rhs);
+             }
+diff --git a/crates/hir/src/analysis/ty/decision_tree.rs b/crates/hir/src/analysis/ty/decision_tree.rs
+index 0a1d286fa..1f72684f9 100644
+--- a/crates/hir/src/analysis/ty/decision_tree.rs
++++ b/crates/hir/src/analysis/ty/decision_tree.rs
+@@ -5,6 +5,7 @@ use super::pattern_analysis::{FeConstructorOracle, to_matchcov_pattern};
+ use super::pattern_ir::{
+     BindingRef, ConstructorKind, PatternStore, ValidatedPatId, ValidatedPatKind,
+ };
++use super::pattern_ranges::IntPieces;
+ use super::ty_def::TyId;
+ use crate::analysis::HirAnalysisDb;
+ use crate::core::hir_def::EnumVariant;
+@@ -13,6 +14,7 @@ use indexmap::IndexMap;
+ use matchcov::{ConstructorSpace, Pattern, PatternMatrix, PatternRow, Usefulness};
+ 
+ use core::{cmp::Reverse, convert::Infallible};
++use std::rc::Rc;
+ 
+ /// Type alias for HIR-specific projections.
+ ///
+@@ -65,11 +67,13 @@ pub fn build_decision_tree<'db>(
+     roots: &[ValidatedPatId],
+ ) -> DecisionTree<'db> {
+     let column_ty = roots.first().map(|root| store.node(*root).match_ty());
+-    let rows = roots
++    let pieces = Rc::new(IntPieces::new(db, store, roots));
++    let rows: Vec<_> = roots
+         .iter()
+         .enumerate()
+-        .map(|(arm_index, &root)| pattern_row(db, store, root, arm_index));
+-    build(db, DecisionMatrix::new(column_ty, rows))
++        .flat_map(|(arm_index, &root)| pattern_rows(db, &pieces, store, root, arm_index))
++        .collect();
++    build(db, DecisionMatrix::new(column_ty, rows, pieces))
+ }
+ 
+ /// Builds the decision tree of a refutable test of `root`: it reaches arm 0
+@@ -86,28 +90,93 @@ pub(crate) fn build_pattern_branch_decision_tree<'db>(
+             bindings: IndexMap::new(),
+         },
+     );
+-    let rows = [pattern_row(db, store, root, 0), fallback];
++    let pieces = Rc::new(IntPieces::new(db, store, &[root]));
++    let mut rows = pattern_rows(db, &pieces, store, root, 0);
++    rows.push(fallback);
+     build(
+         db,
+-        DecisionMatrix::new(Some(store.node(root).match_ty()), rows),
++        DecisionMatrix::new(Some(store.node(root).match_ty()), rows, pieces),
+     )
+ }
+ 
+-fn pattern_row<'db>(
++/// The rows of an arm whose pattern is `root`: one for each alternative of
++/// a `|` pattern that binds names, since each binds them at its own paths.
++fn pattern_rows<'db>(
+     db: &'db dyn HirAnalysisDb,
++    pieces: &IntPieces<'db>,
+     store: &PatternStore<'db>,
+     root: ValidatedPatId,
+     arm_index: usize,
+-) -> PatternRow<ConstructorKind<'db>, ArmData<'db>> {
+-    let mut bindings = IndexMap::new();
+-    collect_pattern_bindings(db, store, root, &ProjectionPath::default(), &mut bindings);
+-    PatternRow::new(
+-        [simplify_pattern(to_matchcov_pattern(store, root))],
+-        ArmData {
+-            arm_index,
+-            bindings,
+-        },
+-    )
++) -> Vec<PatternRow<ConstructorKind<'db>, ArmData<'db>>> {
++    pattern_ways(db, pieces, store, root, &ProjectionPath::default())
++        .into_iter()
++        .map(|(pattern, bindings)| {
++            PatternRow::new(
++                [simplify_pattern(pattern)],
++                ArmData {
++                    arm_index,
++                    bindings,
++                },
++            )
++        })
++        .collect()
++}
++
++type Bindings<'db> = IndexMap<BindingRef<'db>, ProjectionPath<'db>>;
++
++/// The matrix patterns `pat`, at `path`, matches by, each with the paths of
++/// the names it binds.
++fn pattern_ways<'db>(
++    db: &'db dyn HirAnalysisDb,
++    pieces: &IntPieces<'db>,
++    store: &PatternStore<'db>,
++    pat: ValidatedPatId,
++    path: &ProjectionPath<'db>,
++) -> Vec<(Pattern<ConstructorKind<'db>>, Bindings<'db>)> {
++    if !store.binds(pat) {
++        return vec![(to_matchcov_pattern(db, pieces, store, pat), IndexMap::new())];
++    }
++    match store.node(pat).kind() {
++        ValidatedPatKind::Wildcard { binding } => {
++            let bindings = binding
++                .iter()
++                .map(|binding| (*binding, path.clone()))
++                .collect();
++            vec![(Pattern::Wildcard, bindings)]
++        }
++        ValidatedPatKind::Bind { binding, pat } => pattern_ways(db, pieces, store, *pat, path)
++            .into_iter()
++            .map(|(pattern, mut bindings)| {
++                bindings.insert(*binding, path.clone());
++                (pattern, bindings)
++            })
++            .collect(),
++        ValidatedPatKind::Or(alternatives) => alternatives
++            .iter()
++            .flat_map(|alternative| pattern_ways(db, pieces, store, *alternative, path))
++            .collect(),
++        ValidatedPatKind::Constructor { ctor, fields } => {
++            let mut ways = vec![(Vec::new(), Bindings::new())];
++            for (&field, field_path) in fields.iter().zip(field_occurrences(db, path, *ctor)) {
++                let field_ways = pattern_ways(db, pieces, store, field, &field_path);
++                ways = ways
++                    .into_iter()
++                    .flat_map(|(patterns, bindings)| {
++                        field_ways.iter().map(move |(pattern, field_bindings)| {
++                            let mut patterns = patterns.clone();
++                            patterns.push(pattern.clone());
++                            let mut bindings = bindings.clone();
++                            bindings.extend(field_bindings.clone());
++                            (patterns, bindings)
++                        })
++                    })
++                    .collect();
++            }
++            ways.into_iter()
++                .map(|(patterns, bindings)| (Pattern::constructor(*ctor, patterns), bindings))
++                .collect()
++        }
++    }
+ }
+ 
+ fn build<'db>(db: &'db dyn HirAnalysisDb, mut matrix: DecisionMatrix<'db>) -> DecisionTree<'db> {
+@@ -195,7 +264,8 @@ fn needed_prefix<'db>(
+         .take_while(|(row, patterns)| {
+             !matches!(patterns.patterns()[col], Pattern::Wildcard)
+                 || !matches!(
+-                    without_col.row_usefulness(&mut FeConstructorOracle::new(db), *row),
++                    without_col
++                        .row_usefulness(&mut FeConstructorOracle::new(db, &matrix.pieces), *row),
+                     Ok(Usefulness::Useful(_))
+                 )
+         })
+@@ -217,49 +287,15 @@ fn field_occurrences<'db>(
+                     enum_ty,
+                     field_idx,
+                 },
+-                ConstructorKind::Type(_) | ConstructorKind::Literal(..) => {
+-                    Projection::Field(field_idx)
+-                }
++                ConstructorKind::Type(_)
++                | ConstructorKind::Literal(..)
++                | ConstructorKind::Range(..) => Projection::Field(field_idx),
+             });
+             path
+         })
+         .collect()
+ }
+ 
+-fn collect_pattern_bindings<'db>(
+-    db: &'db dyn HirAnalysisDb,
+-    store: &PatternStore<'db>,
+-    pat: ValidatedPatId,
+-    path: &ProjectionPath<'db>,
+-    bindings: &mut IndexMap<BindingRef<'db>, ProjectionPath<'db>>,
+-) {
+-    match store.node(pat).kind() {
+-        ValidatedPatKind::Wildcard {
+-            binding: Some(binding),
+-        } => {
+-            let previous = bindings.entry(*binding).or_insert_with(|| path.clone());
+-            debug_assert_eq!(
+-                previous, path,
+-                "pattern binding has inconsistent projections"
+-            );
+-        }
+-        ValidatedPatKind::Wildcard { binding: None } => {}
+-        ValidatedPatKind::Constructor { ctor, fields } => {
+-            let field_paths = field_occurrences(db, path, *ctor);
+-            debug_assert_eq!(field_paths.len(), fields.len());
+-            for (&field, field_path) in fields.iter().zip(field_paths) {
+-                collect_pattern_bindings(db, store, field, &field_path, bindings);
+-            }
+-        }
+-        ValidatedPatKind::Or(alternatives) => {
+-            // Binding or-patterns are rejected while constructing PatternStore.
+-            for &alternative in alternatives {
+-                collect_pattern_bindings(db, store, alternative, path, bindings);
+-            }
+-        }
+-    }
+-}
+-
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct ArmData<'db> {
+     arm_index: usize,
+@@ -271,18 +307,21 @@ struct ArmData<'db> {
+ struct DecisionMatrix<'db> {
+     patterns: PatternMatrix<TyId<'db>, ConstructorKind<'db>, ArmData<'db>>,
+     occurrences: Vec<ProjectionPath<'db>>,
++    pieces: Rc<IntPieces<'db>>,
+ }
+ 
+ impl<'db> DecisionMatrix<'db> {
+     fn new(
+         column_tys: impl IntoIterator<Item = TyId<'db>>,
+         rows: impl IntoIterator<Item = PatternRow<ConstructorKind<'db>, ArmData<'db>>>,
++        pieces: Rc<IntPieces<'db>>,
+     ) -> Self {
+         let patterns = PatternMatrix::new(column_tys, rows)
+             .expect("validated pattern roots should form a well-typed matrix");
+         Self {
+             occurrences: vec![ProjectionPath::default(); patterns.width()],
+             patterns,
++            pieces,
+         }
+     }
+ 
+@@ -292,7 +331,7 @@ impl<'db> DecisionMatrix<'db> {
+         col: usize,
+     ) -> matchcov::ColumnSignature<ConstructorKind<'db>> {
+         self.patterns
+-            .column_signature(&mut FeConstructorOracle::new(db), col)
++            .column_signature(&mut FeConstructorOracle::new(db, &self.pieces), col)
+             .expect("decision matrix column should be valid")
+     }
+ 
+@@ -310,13 +349,14 @@ impl<'db> DecisionMatrix<'db> {
+     fn phi_specialize(&self, db: &'db dyn HirAnalysisDb, ctor: ConstructorKind<'db>) -> Self {
+         let patterns = self
+             .patterns
+-            .specialize(&mut FeConstructorOracle::new(db), 0, &ctor)
++            .specialize(&mut FeConstructorOracle::new(db, &self.pieces), 0, &ctor)
+             .expect("validated pattern constructor should specialize consistently");
+         let mut occurrences = field_occurrences(db, &self.occurrences[0], ctor);
+         occurrences.extend_from_slice(&self.occurrences[1..]);
+         Self {
+             patterns,
+             occurrences,
++            pieces: self.pieces.clone(),
+         }
+     }
+ 
+@@ -328,6 +368,7 @@ impl<'db> DecisionMatrix<'db> {
+         Self {
+             patterns,
+             occurrences: self.occurrences[1..].to_vec(),
++            pieces: self.pieces.clone(),
+         }
+     }
+ }
+diff --git a/crates/hir/src/analysis/ty/diagnostics.rs b/crates/hir/src/analysis/ty/diagnostics.rs
+index 7a54a0319..924586755 100644
+--- a/crates/hir/src/analysis/ty/diagnostics.rs
++++ b/crates/hir/src/analysis/ty/diagnostics.rs
+@@ -1073,6 +1073,34 @@ pub enum BodyDiag<'db> {
+         primary: DynLazySpan<'db>,
+     },
+ 
++    /// A range pattern matching a value of type `ty`, which is not an
++    /// integer type.
++    RangePatternType {
++        primary: DynLazySpan<'db>,
++        ty: TyId<'db>,
++    },
++
++    /// A range pattern that matches no value.
++    EmptyRangePattern {
++        primary: DynLazySpan<'db>,
++    },
++
++    /// A range pattern's bound that is neither an integer or byte literal nor
++    /// a constant.
++    InvalidRangeBound {
++        primary: DynLazySpan<'db>,
++    },
++
++    /// The part of `name @ pat` before `@`, which is not a name to bind.
++    InvalidAtBinding {
++        primary: DynLazySpan<'db>,
++    },
++
++    /// The pattern after `@`, which binds names.
++    BindingsInAtPattern {
++        primary: DynLazySpan<'db>,
++    },
++
+     /// A loop's driver, of type `driver` over `base`, that drives no
+     /// collection of the chain: `receiver`, the collection the chain starts
+     /// from, is of another type, or there is none.
+@@ -1666,6 +1694,11 @@ impl<'db> BodyDiag<'db> {
+             Self::VariadicArgLabel(_) => 160,
+             Self::InvalidVariadicArg { .. } => 161,
+             Self::ImmutableContractEffectMutBinding { .. } => 162,
++            Self::RangePatternType { .. } => 163,
++            Self::EmptyRangePattern { .. } => 164,
++            Self::InvalidRangeBound { .. } => 165,
++            Self::InvalidAtBinding { .. } => 166,
++            Self::BindingsInAtPattern { .. } => 167,
+             Self::UnusedMustUse { .. } => 82,
+             Self::DuplicatedBinding { .. } => 32,
+             Self::NotAMethod { .. } => 33,
+diff --git a/crates/hir/src/analysis/ty/mod.rs b/crates/hir/src/analysis/ty/mod.rs
+index 779f778e0..697f506f4 100644
+--- a/crates/hir/src/analysis/ty/mod.rs
++++ b/crates/hir/src/analysis/ty/mod.rs
+@@ -55,6 +55,7 @@ pub mod method_table;
+ pub mod normalize;
+ pub mod pattern_analysis;
+ pub mod pattern_ir;
++pub mod pattern_ranges;
+ pub mod pattern_types;
+ pub mod provider;
+ pub(crate) mod scratch;
+diff --git a/crates/hir/src/analysis/ty/pattern_analysis.rs b/crates/hir/src/analysis/ty/pattern_analysis.rs
+index 5f024e1ed..fd216dee2 100644
+--- a/crates/hir/src/analysis/ty/pattern_analysis.rs
++++ b/crates/hir/src/analysis/ty/pattern_analysis.rs
+@@ -13,22 +13,25 @@ use crate::analysis::ty::AdtRef;
+ use crate::analysis::ty::pattern_ir::{
+     ConstructorKind, PatternStore, ValidatedPatId, ValidatedPatKind,
+ };
++use crate::analysis::ty::pattern_ranges::{IntDomain, IntPieces, int_interval};
+ use crate::analysis::ty::pattern_types::pattern_match_expected_ty;
+ use crate::analysis::ty::ty_def::TyId;
+ use crate::core::hir_def::{FieldParent, LitKind, VariantKind};
+ use itertools::Itertools;
++use rustc_hash::FxHashSet;
+ 
+-pub(crate) struct FeConstructorOracle<'db> {
++pub(crate) struct FeConstructorOracle<'a, 'db> {
+     db: &'db dyn HirAnalysisDb,
++    pieces: &'a IntPieces<'db>,
+ }
+ 
+-impl<'db> FeConstructorOracle<'db> {
+-    pub(crate) fn new(db: &'db dyn HirAnalysisDb) -> Self {
+-        Self { db }
++impl<'a, 'db> FeConstructorOracle<'a, 'db> {
++    pub(crate) fn new(db: &'db dyn HirAnalysisDb, pieces: &'a IntPieces<'db>) -> Self {
++        Self { db, pieces }
+     }
+ }
+ 
+-impl<'db> ConstructorOracle<TyId<'db>, ConstructorKind<'db>> for FeConstructorOracle<'db> {
++impl<'db> ConstructorOracle<TyId<'db>, ConstructorKind<'db>> for FeConstructorOracle<'_, 'db> {
+     type Error = Infallible;
+ 
+     fn constructor_space(
+@@ -36,6 +39,17 @@ impl<'db> ConstructorOracle<TyId<'db>, ConstructorKind<'db>> for FeConstructorOr
+         ty: &TyId<'db>,
+         seen: &[ConstructorKind<'db>],
+     ) -> Result<ConstructorSpace<ConstructorKind<'db>>, Self::Error> {
++        // An integer type is finite, but a value its patterns leave out is
++        // shown as `_`, as for any other type with too many values to list.
++        if let Some(pieces) = self.pieces.constructors(*ty) {
++            let seen_set: FxHashSet<_> = seen.iter().collect();
++            return Ok(if pieces.iter().all(|piece| seen_set.contains(piece)) {
++                ConstructorSpace::from_finite(seen, pieces)
++            } else {
++                ConstructorSpace::open()
++            });
++        }
++
+         let constructors = if ty.is_bool(self.db) {
+             Some(vec![
+                 ConstructorKind::Literal(LitKind::Bool(false), *ty),
+@@ -62,7 +76,9 @@ impl<'db> ConstructorOracle<TyId<'db>, ConstructorKind<'db>> for FeConstructorOr
+         } else {
+             seen.iter().find_map(|constructor| match constructor {
+                 ConstructorKind::Type(_) => Some(vec![*constructor]),
+-                ConstructorKind::Variant(..) | ConstructorKind::Literal(..) => None,
++                ConstructorKind::Variant(..)
++                | ConstructorKind::Literal(..)
++                | ConstructorKind::Range(..) => None,
+             })
+         };
+ 
+@@ -159,34 +175,45 @@ fn analyze_patterns<'db>(
+     roots: &[ValidatedPatId],
+     ty: TyId<'db>,
+ ) -> Result<Analysis<ConstructorKind<'db>, Infallible>, InputError> {
++    let pieces = IntPieces::new(db, store, roots);
+     let arms = roots
+         .iter()
+-        .map(|root| Arm::new([to_matchcov_pattern(store, *root)]));
++        .map(|root| Arm::new([to_matchcov_pattern(db, &pieces, store, *root)]));
+     matchcov::analyze(
+-        &mut FeConstructorOracle::new(db),
++        &mut FeConstructorOracle::new(db, &pieces),
+         &[ty],
+         &arms.collect::<Vec<_>>(),
+     )
+ }
+ 
++/// The matrix pattern of `pat`, whose literals and ranges are the `pieces`
++/// they cover.
+ pub(crate) fn to_matchcov_pattern<'db>(
++    db: &'db dyn HirAnalysisDb,
++    pieces: &IntPieces<'db>,
+     store: &PatternStore<'db>,
+     pat: ValidatedPatId,
+ ) -> Pattern<ConstructorKind<'db>> {
+     match store.node(pat).kind() {
+         ValidatedPatKind::Wildcard { .. } => Pattern::Wildcard,
+-        ValidatedPatKind::Constructor { ctor, fields } => Pattern::constructor(
+-            *ctor,
+-            fields
+-                .iter()
+-                .copied()
+-                .map(|field| to_matchcov_pattern(store, field)),
+-        ),
++        ValidatedPatKind::Constructor { ctor, fields } => match pieces.split(db, ctor) {
++            Some(covered) if covered.as_slice() != [*ctor] => {
++                Pattern::or(covered.into_iter().map(Pattern::constant))
++            }
++            _ => Pattern::constructor(
++                *ctor,
++                fields
++                    .iter()
++                    .copied()
++                    .map(|field| to_matchcov_pattern(db, pieces, store, field)),
++            ),
++        },
+         ValidatedPatKind::Or(pats) => Pattern::or(
+             pats.iter()
+                 .copied()
+-                .map(|pat| to_matchcov_pattern(store, pat)),
++                .map(|pat| to_matchcov_pattern(db, pieces, store, pat)),
+         ),
++        ValidatedPatKind::Bind { pat, .. } => to_matchcov_pattern(db, pieces, store, *pat),
+     }
+ }
+ 
+@@ -237,6 +264,15 @@ fn display_missing_pattern<'db>(
+             (false, false) => format!("{name} {{ {}, .. }}", fields.join(", ")),
+         }
+     };
++    if let Some((ty, lo, hi)) = int_interval(db, head) {
++        return match IntDomain::of(db, ty) {
++            Some(domain) if lo == domain.min && hi == domain.max => "_".to_string(),
++            Some(domain) if lo == domain.min => format!("..={hi}"),
++            Some(domain) if hi == domain.max => format!("{lo}.."),
++            _ if lo == hi => lo.to_string(),
++            _ => format!("{lo}..={hi}"),
++        };
++    }
+     match head {
+         ConstructorKind::Variant(variant, _) => {
+             let name = FieldParent::Variant(*variant)
+@@ -261,5 +297,6 @@ fn display_missing_pattern<'db>(
+             }
+         }
+         ConstructorKind::Literal(lit, _) => lit.pretty_print(db),
++        ConstructorKind::Range(..) => "_".to_string(),
+     }
+ }
+diff --git a/crates/hir/src/analysis/ty/pattern_ir.rs b/crates/hir/src/analysis/ty/pattern_ir.rs
+index cff8dc33e..9635c6c07 100644
+--- a/crates/hir/src/analysis/ty/pattern_ir.rs
++++ b/crates/hir/src/analysis/ty/pattern_ir.rs
+@@ -7,9 +7,12 @@ use crate::analysis::HirAnalysisDb;
+ use crate::analysis::ty::adt_def::{AdtRef, instantiate_adt_field_shape};
+ use crate::analysis::ty::fold::{TyFoldable, TyFolder};
+ use crate::analysis::ty::pattern_analysis::is_exhaustive;
++use crate::analysis::ty::pattern_ranges::{IntDomain, int_interval};
+ use crate::analysis::ty::ty_def::TyId;
+ use crate::analysis::ty::visitor::{TyVisitable, TyVisitor};
+-use crate::core::hir_def::{EnumVariant, FieldParent, IdentId, LitKind, PatId, VariantKind};
++use crate::core::hir_def::{
++    EnumVariant, FieldParent, IdentId, IntegerId, LitKind, PatId, VariantKind,
++};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+ pub struct BindingRef<'db> {
+@@ -49,6 +52,11 @@ pub enum ValidatedPatKind<'db> {
+         fields: Vec<ValidatedPatId>,
+     },
+     Or(Vec<ValidatedPatId>),
++    /// `name @ pat`: what `pat` matches, bound to `binding`.
++    Bind {
++        binding: BindingRef<'db>,
++        pat: ValidatedPatId,
++    },
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+@@ -113,7 +121,12 @@ impl<'db> PatternStore<'db> {
+                 let only_ctor = match ctor {
+                     ConstructorKind::Type(_) => true,
+                     ConstructorKind::Variant(variant, _) => variant.enum_.len_variants(db) == 1,
+-                    ConstructorKind::Literal(..) => false,
++                    ConstructorKind::Literal(..) | ConstructorKind::Range(..) => {
++                        int_interval(db, ctor).is_some_and(|(ty, lo, hi)| {
++                            IntDomain::of(db, ty)
++                                .is_some_and(|domain| lo == domain.min && hi == domain.max)
++                        })
++                    }
+                 };
+                 only_ctor && fields.iter().all(|&field| self.is_irrefutable(db, field))
+             }
+@@ -121,6 +134,19 @@ impl<'db> PatternStore<'db> {
+                 pats.iter().any(|&pat| self.is_irrefutable(db, pat))
+                     || is_exhaustive(db, self, pats, self.node(id).match_ty)
+             }
++            ValidatedPatKind::Bind { pat, .. } => self.is_irrefutable(db, *pat),
++        }
++    }
++
++    /// Whether an alternative of a `|` pattern in `id` binds a name.
++    pub fn binds_in_alternatives(&self, id: ValidatedPatId) -> bool {
++        match self.node(id).kind() {
++            ValidatedPatKind::Wildcard { .. } => false,
++            ValidatedPatKind::Constructor { fields, .. } => fields
++                .iter()
++                .any(|&field| self.binds_in_alternatives(field)),
++            ValidatedPatKind::Or(pats) => pats.iter().any(|&pat| self.binds(pat)),
++            ValidatedPatKind::Bind { pat, .. } => self.binds_in_alternatives(*pat),
+         }
+     }
+ 
+@@ -132,6 +158,7 @@ impl<'db> PatternStore<'db> {
+                 fields.iter().any(|&field| self.binds(field))
+             }
+             ValidatedPatKind::Or(pats) => pats.iter().any(|&pat| self.binds(pat)),
++            ValidatedPatKind::Bind { .. } => true,
+         }
+     }
+ }
+@@ -141,6 +168,9 @@ pub enum ConstructorKind<'db> {
+     Variant(EnumVariant<'db>, TyId<'db>),
+     Type(TyId<'db>),
+     Literal(LitKind<'db>, TyId<'db>),
++    /// The integers from the first bound to the second, both included, each
++    /// held as an integer literal is; a missing bound is the end of the type.
++    Range(Option<IntegerId<'db>>, Option<IntegerId<'db>>, TyId<'db>),
+ }
+ 
+ impl<'db> ConstructorKind<'db> {
+@@ -173,7 +203,7 @@ impl<'db> ConstructorKind<'db> {
+                 }
+             }
+             Self::Type(ty) => ty.field_types(db),
+-            Self::Literal(_, _) => Vec::new(),
++            Self::Literal(_, _) | Self::Range(..) => Vec::new(),
+         }
+     }
+ 
+@@ -191,7 +221,7 @@ impl<'db> ConstructorKind<'db> {
+                 AdtRef::Struct(struct_) => Some(FieldParent::Struct(struct_)),
+                 _ => None,
+             },
+-            Self::Variant(..) | Self::Literal(..) => None,
++            Self::Variant(..) | Self::Literal(..) | Self::Range(..) => None,
+         }?;
+         Some(
+             field_parent
+@@ -209,7 +239,7 @@ impl<'db> ConstructorKind<'db> {
+                 VariantKind::Record(fields) => fields.data(db).len(),
+             },
+             Self::Type(ty) => ty.field_count(db),
+-            Self::Literal(_, _) => 0,
++            Self::Literal(_, _) | Self::Range(..) => 0,
+         }
+     }
+ }
+@@ -217,7 +247,10 @@ impl<'db> ConstructorKind<'db> {
+ impl<'db> ConstructorKind<'db> {
+     fn ty(&self) -> TyId<'db> {
+         match self {
+-            Self::Variant(_, ty) | Self::Type(ty) | Self::Literal(_, ty) => *ty,
++            Self::Variant(_, ty)
++            | Self::Type(ty)
++            | Self::Literal(_, ty)
++            | Self::Range(_, _, ty) => *ty,
+         }
+     }
+ 
+@@ -226,6 +259,7 @@ impl<'db> ConstructorKind<'db> {
+             Self::Variant(variant, _) => Self::Variant(variant, ty),
+             Self::Type(_) => Self::Type(ty),
+             Self::Literal(lit, _) => Self::Literal(lit, ty),
++            Self::Range(lo, hi, _) => Self::Range(lo, hi, ty),
+         }
+     }
+ }
+diff --git a/crates/hir/src/analysis/ty/pattern_ranges.rs b/crates/hir/src/analysis/ty/pattern_ranges.rs
+new file mode 100644
+index 000000000..8407b98c5
+--- /dev/null
++++ b/crates/hir/src/analysis/ty/pattern_ranges.rs
+@@ -0,0 +1,190 @@
++//! The integers that literal and range patterns match. Pattern analysis
++//! needs constructors that never overlap, so the bounds every literal and
++//! range of a match mentions cut each integer type into pieces, and each
++//! pattern stands for the pieces it covers.
++
++use std::collections::BTreeSet;
++
++use num_bigint::{BigInt, BigUint};
++use rustc_hash::FxHashMap;
++
++use crate::analysis::HirAnalysisDb;
++use crate::analysis::semantic::{int_ty_shape, normalize_int_to_shape};
++use crate::analysis::ty::pattern_ir::{
++    ConstructorKind, PatternStore, ValidatedPatId, ValidatedPatKind,
++};
++use crate::analysis::ty::ty_def::TyId;
++use crate::core::hir_def::{IntegerId, LitKind};
++
++/// The values of an integer type on the compilation target.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct IntDomain {
++    bits: u16,
++    signed: bool,
++    pub min: BigInt,
++    pub max: BigInt,
++}
++
++impl IntDomain {
++    pub fn of<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Self> {
++        let (bits, signed) = int_ty_shape(db, ty)?;
++        let one = BigInt::from(1u8);
++        let (min, max) = if signed {
++            let half = &one << usize::from(bits - 1);
++            (-half.clone(), half - &one)
++        } else {
++            (BigInt::default(), (&one << usize::from(bits)) - &one)
++        };
++        Some(Self {
++            bits,
++            signed,
++            min,
++            max,
++        })
++    }
++
++    /// The value of a pattern literal, which holds the two's complement of a
++    /// negative value in 256 bits.
++    pub fn value(&self, word: &BigUint) -> BigInt {
++        normalize_int_to_shape(BigInt::from(word.clone()), self.bits, self.signed)
++    }
++
++    pub fn contains(&self, value: &BigInt) -> bool {
++        &self.min <= value && value <= &self.max
++    }
++}
++
++/// The literal a pattern holds for `value`.
++pub fn literal_word(value: &BigInt) -> BigUint {
++    normalize_int_to_shape(value.clone(), 256, false)
++        .to_biguint()
++        .expect("a value normalized to an unsigned shape is not negative")
++}
++
++/// The type and the values, from the first to the second, that an integer
++/// constructor matches.
++pub fn int_interval<'db>(
++    db: &'db dyn HirAnalysisDb,
++    ctor: &ConstructorKind<'db>,
++) -> Option<(TyId<'db>, BigInt, BigInt)> {
++    match ctor {
++        ConstructorKind::Literal(LitKind::Int(word), ty) => {
++            let value = IntDomain::of(db, *ty)?.value(word.data(db));
++            Some((*ty, value.clone(), value))
++        }
++        ConstructorKind::Range(lo, hi, ty) => {
++            let domain = IntDomain::of(db, *ty)?;
++            let bound = |bound: &Option<IntegerId<'db>>, end: &BigInt| {
++                bound.map_or_else(|| end.clone(), |bound| domain.value(bound.data(db)))
++            };
++            Some((*ty, bound(lo, &domain.min), bound(hi, &domain.max)))
++        }
++        _ => None,
++    }
++}
++
++/// The constructor matching the values from `lo` to `hi` of `ty`: a literal
++/// for a single value.
++pub fn interval_constructor<'db>(
++    db: &'db dyn HirAnalysisDb,
++    ty: TyId<'db>,
++    lo: &BigInt,
++    hi: &BigInt,
++) -> ConstructorKind<'db> {
++    let lo_word = IntegerId::new(db, literal_word(lo));
++    if lo == hi {
++        ConstructorKind::Literal(LitKind::Int(lo_word), ty)
++    } else {
++        ConstructorKind::Range(
++            Some(lo_word),
++            Some(IntegerId::new(db, literal_word(hi))),
++            ty,
++        )
++    }
++}
++
++/// Each integer type's pieces: the intervals that the literals and ranges of
++/// some patterns cut its values into, in order, with their constructors.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct IntPieces<'db> {
++    pieces: FxHashMap<TyId<'db>, Vec<(BigInt, BigInt, ConstructorKind<'db>)>>,
++}
++
++impl<'db> IntPieces<'db> {
++    pub fn new(
++        db: &'db dyn HirAnalysisDb,
++        store: &PatternStore<'db>,
++        roots: &[ValidatedPatId],
++    ) -> Self {
++        let mut cuts: FxHashMap<TyId<'db>, (IntDomain, BTreeSet<BigInt>)> = FxHashMap::default();
++        let mut stack = roots.to_vec();
++        while let Some(pat) = stack.pop() {
++            match store.node(pat).kind() {
++                ValidatedPatKind::Wildcard { .. } => {}
++                ValidatedPatKind::Or(alternatives) => stack.extend(alternatives),
++                ValidatedPatKind::Bind { pat, .. } => stack.push(*pat),
++                ValidatedPatKind::Constructor { ctor, fields } => {
++                    stack.extend(fields);
++                    let Some((ty, lo, hi)) = int_interval(db, ctor) else {
++                        continue;
++                    };
++                    let Some(domain) = IntDomain::of(db, ty) else {
++                        continue;
++                    };
++                    let (_, ty_cuts) = cuts.entry(ty).or_insert_with(|| (domain, BTreeSet::new()));
++                    ty_cuts.insert(lo);
++                    ty_cuts.insert(hi + 1);
++                }
++            }
++        }
++
++        let pieces = cuts
++            .into_iter()
++            .map(|(ty, (domain, ty_cuts))| {
++                let mut bounds = Vec::new();
++                let mut start = domain.min.clone();
++                for cut in ty_cuts {
++                    if cut > domain.min && cut <= domain.max {
++                        bounds.push((start, &cut - 1));
++                        start = cut;
++                    }
++                }
++                bounds.push((start, domain.max));
++                let pieces = bounds
++                    .into_iter()
++                    .map(|(lo, hi)| {
++                        let ctor = interval_constructor(db, ty, &lo, &hi);
++                        (lo, hi, ctor)
++                    })
++                    .collect();
++                (ty, pieces)
++            })
++            .collect();
++        Self { pieces }
++    }
++
++    /// The constructors of every piece of `ty`, or `None` when no pattern
++    /// cuts it.
++    pub fn constructors(&self, ty: TyId<'db>) -> Option<Vec<ConstructorKind<'db>>> {
++        let pieces = self.pieces.get(&ty)?;
++        Some(pieces.iter().map(|(_, _, ctor)| *ctor).collect())
++    }
++
++    /// The constructors of the pieces `ctor` covers, or `None` for a
++    /// constructor of another kind.
++    pub fn split(
++        &self,
++        db: &'db dyn HirAnalysisDb,
++        ctor: &ConstructorKind<'db>,
++    ) -> Option<Vec<ConstructorKind<'db>>> {
++        let (ty, lo, hi) = int_interval(db, ctor)?;
++        let pieces = self.pieces.get(&ty)?;
++        Some(
++            pieces
++                .iter()
++                .filter(|(start, end, _)| &lo <= start && end <= &hi)
++                .map(|(_, _, ctor)| *ctor)
++                .collect(),
++        )
++    }
++}
+diff --git a/crates/hir/src/analysis/ty/ty_check/env.rs b/crates/hir/src/analysis/ty/ty_check/env.rs
+index 92c2447ff..308964e68 100644
+--- a/crates/hir/src/analysis/ty/ty_check/env.rs
++++ b/crates/hir/src/analysis/ty/ty_check/env.rs
+@@ -1525,6 +1525,48 @@ impl<'db> TyCheckEnv<'db> {
+         self.pending_vars.clear();
+     }
+ 
++    pub(super) fn pending_binding_names(&self) -> FxHashSet<IdentId<'db>> {
++        self.pending_vars.keys().copied().collect()
++    }
++
++    /// Takes out the pending bindings of the names not in `outer`.
++    pub(super) fn take_pending_bindings_since(
++        &mut self,
++        outer: &FxHashSet<IdentId<'db>>,
++    ) -> Vec<(IdentId<'db>, LocalBinding<'db>)> {
++        let taken: Vec<_> = self
++            .pending_vars
++            .iter()
++            .filter(|(name, _)| !outer.contains(*name))
++            .map(|(name, binding)| (*name, *binding))
++            .collect();
++        for (name, _) in &taken {
++            self.pending_vars.remove(name);
++        }
++        taken
++    }
++
++    /// Makes every pattern binding `alternative` bind `binding` instead, which
++    /// another alternative of the same `|` pattern binds the same name to.
++    pub(super) fn share_pat_binding(
++        &mut self,
++        alternative: LocalBinding<'db>,
++        binding: LocalBinding<'db>,
++    ) {
++        let pats: Vec<PatId> = self
++            .pat_bindings
++            .iter()
++            .filter(|(_, bound)| **bound == Some(alternative))
++            .map(|(pat, _)| pat)
++            .collect();
++        for pat in pats {
++            self.pat_bindings[pat] = Some(binding);
++            if self.pat_binding_modes[pat].is_none() {
++                self.pat_binding_modes[pat] = Some(PatBindingMode::ByValue);
++            }
++        }
++    }
++
+     pub(super) fn register_trait_obligation(&mut self, obligation: TraitObligation<'db>) {
+         self.deferred.push(DeferredTask::Obligation(obligation))
+     }
+diff --git a/crates/hir/src/analysis/ty/ty_check/expr.rs b/crates/hir/src/analysis/ty/ty_check/expr.rs
+index 943e18b21..22d2b5460 100644
+--- a/crates/hir/src/analysis/ty/ty_check/expr.rs
++++ b/crates/hir/src/analysis/ty/ty_check/expr.rs
+@@ -4738,6 +4738,58 @@ impl<'db> TyChecker<'db> {
+         }
+     }
+ 
++    /// Reports the arms of a `match` that earlier arms cover, and the values
++    /// no arm matches.
++    pub(super) fn report_match_analysis(
++        &mut self,
++        expr: ExprId,
++        arms: &[PatId],
++        roots: &[crate::analysis::ty::pattern_ir::ValidatedPatId],
++        scrutinee_pat_ty: TyId<'db>,
++    ) {
++        let mut prober = super::env::Prober::new(&mut self.table, self.env.scope());
++        let pattern_store = self
++            .env
++            .pattern_store()
++            .clone()
++            .fold_with(self.db, &mut prober);
++        let scrutinee_pat_ty = scrutinee_pat_ty.fold_with(self.db, &mut prober);
++        let analysis = crate::analysis::ty::pattern_analysis::analyze_match(
++            self.db,
++            &pattern_store,
++            roots,
++            scrutinee_pat_ty,
++        );
++
++        for i in analysis.unreachable_arms {
++            let diag = BodyDiag::UnreachablePattern {
++                primary: arms[i].span(self.body()).into(),
++            };
++            self.push_diag(diag);
++        }
++
++        match analysis.exhaustiveness {
++            crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Exhaustive => {}
++            crate::analysis::ty::pattern_analysis::MatchExhaustiveness::NonExhaustive(
++                missing_patterns,
++            ) => {
++                let diag = BodyDiag::NonExhaustiveMatch {
++                    primary: expr.span(self.body()).into(),
++                    scrutinee_ty: scrutinee_pat_ty,
++                    missing_patterns,
++                };
++                self.push_diag(diag);
++            }
++            crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Inconclusive(reason) => {
++                let diag = BodyDiag::PatternAnalysisInconclusive {
++                    primary: expr.span(self.body()).into(),
++                    reason,
++                };
++                self.push_diag(diag);
++            }
++        }
++    }
++
+     fn check_match(
+         &mut self,
+         expr: ExprId,
+@@ -4809,53 +4861,17 @@ impl<'db> TyChecker<'db> {
+         if !scrutinee_pat_ty.has_invalid(self.db)
+             && arm_statuses.iter().all(|status| status.is_ready())
+         {
+-            let mut prober = super::env::Prober::new(&mut self.table, self.env.scope());
+-            let pattern_store = self
+-                .env
+-                .pattern_store()
+-                .clone()
+-                .fold_with(self.db, &mut prober);
+-            let scrutinee_pat_ty = scrutinee_pat_ty.fold_with(self.db, &mut prober);
+-            let roots: Vec<_> = arm_statuses
++            let roots = arm_statuses
+                 .iter()
+                 .filter_map(|status| status.ready_root())
+                 .collect();
+-            let analysis = crate::analysis::ty::pattern_analysis::analyze_match(
+-                self.db,
+-                &pattern_store,
+-                &roots,
+-                scrutinee_pat_ty,
+-            );
+-
+-            for i in analysis.unreachable_arms {
+-                let diag = BodyDiag::UnreachablePattern {
+-                    primary: arms[i].pat.span(self.body()).into(),
+-                };
+-                self.push_diag(diag);
+-            }
+-
+-            match analysis.exhaustiveness {
+-                crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Exhaustive => {}
+-                crate::analysis::ty::pattern_analysis::MatchExhaustiveness::NonExhaustive(
+-                    missing_patterns,
+-                ) => {
+-                    let diag = BodyDiag::NonExhaustiveMatch {
+-                        primary: expr.span(self.body()).into(),
+-                        scrutinee_ty: scrutinee_pat_ty,
+-                        missing_patterns,
+-                    };
+-                    self.push_diag(diag);
+-                }
+-                crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Inconclusive(
+-                    reason,
+-                ) => {
+-                    let diag = BodyDiag::PatternAnalysisInconclusive {
+-                        primary: expr.span(self.body()).into(),
+-                        reason,
+-                    };
+-                    self.push_diag(diag);
+-                }
+-            }
++            let check = super::DeferredPatternCheck::Match {
++                expr,
++                arms: arms.iter().map(|arm| arm.pat).collect(),
++                roots,
++                scrutinee: scrutinee_pat_ty,
++            };
++            self.check_patterns_once_inferred(scrutinee_pat_ty, check);
+         }
+ 
+         if !arms.is_empty() && diverging_arms == arms.len() {
+diff --git a/crates/hir/src/analysis/ty/ty_check/mod.rs b/crates/hir/src/analysis/ty/ty_check/mod.rs
+index df373ec46..dc79d2978 100644
+--- a/crates/hir/src/analysis/ty/ty_check/mod.rs
++++ b/crates/hir/src/analysis/ty/ty_check/mod.rs
+@@ -1544,6 +1544,8 @@ pub struct TyChecker<'db> {
+     /// kept it from granting `mut`, which a `mut` binding of it names.
+     split_reads: Vec<DynLazySpan<'db>>,
+     diags: Vec<FuncBodyDiag<'db>>,
++    /// Pattern checks whose integer types later code may still fix.
++    deferred_pattern_checks: Vec<DeferredPatternCheck<'db>>,
+     /// Set once deferred work is resolved for the last time, after which type
+     /// equalities are decided rather than retained.
+     final_pass: bool,
+@@ -1557,6 +1559,19 @@ pub(crate) struct TyCheckerSnapshot<'db> {
+     deferred_len: usize,
+ }
+ 
++enum DeferredPatternCheck<'db> {
++    Match {
++        expr: ExprId,
++        arms: Vec<PatId>,
++        roots: Vec<ValidatedPatId>,
++        scrutinee: TyId<'db>,
++    },
++    Irrefutable {
++        root: ValidatedPatId,
++        diag: BodyDiag<'db>,
++    },
++}
++
+ enum TraitObligationOutcome<'db> {
+     Discharged,
+     Progressed,
+@@ -2037,6 +2052,58 @@ impl<'db> TyChecker<'db> {
+         TyCheckerFinalizer::new(self).finish()
+     }
+ 
++    /// Whether `ty` still holds an integer type that inference has not fixed.
++    fn has_integral_var(&mut self, ty: TyId<'db>) -> bool {
++        fn contains<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
++            ty.is_integral_var(db)
++                || (ty.has_var(db) && ty.generic_args(db).iter().any(|&arg| contains(db, arg)))
++        }
++        let ty = ty.fold_with(self.db, &mut self.table);
++        contains(self.db, ty)
++    }
++
++    /// Checks a `match`, or a pattern that must be irrefutable, once the
++    /// integer types of its patterns are inferred when they may still be
++    /// open.
++    fn check_patterns_once_inferred(&mut self, ty: TyId<'db>, check: DeferredPatternCheck<'db>) {
++        if self.has_integral_var(ty) {
++            self.deferred_pattern_checks.push(check);
++        } else {
++            self.run_pattern_check(check);
++        }
++    }
++
++    fn report_deferred_pattern_checks(&mut self) {
++        for check in std::mem::take(&mut self.deferred_pattern_checks) {
++            self.run_pattern_check(check);
++        }
++    }
++
++    fn run_pattern_check(&mut self, check: DeferredPatternCheck<'db>) {
++        match check {
++            DeferredPatternCheck::Match {
++                expr,
++                arms,
++                roots,
++                scrutinee,
++            } => self.report_match_analysis(expr, &arms, &roots, scrutinee),
++            DeferredPatternCheck::Irrefutable { root, diag } => {
++                if self.env.pattern_store().is_irrefutable(self.db, root) {
++                    return;
++                }
++                let mut prober = env::Prober::new(&mut self.table, self.env.scope());
++                let store = self
++                    .env
++                    .pattern_store()
++                    .clone()
++                    .fold_with(self.db, &mut prober);
++                if !store.is_irrefutable(self.db, root) {
++                    self.push_diag(diag);
++                }
++            }
++        }
++    }
++
+     pub(crate) fn snapshot_state(&mut self) -> TyCheckerSnapshot<'db> {
+         TyCheckerSnapshot {
+             table: self.table.snapshot(),
+@@ -3094,6 +3161,7 @@ impl<'db> TyChecker<'db> {
+             split_demand: None,
+             split_reads: Vec::new(),
+             diags: Vec::new(),
++            deferred_pattern_checks: Vec::new(),
+             final_pass: false,
+             overflow: env.owner().scope().arithmetic_mode(db).into(),
+             env,
+@@ -3373,7 +3441,7 @@ impl<'db> TyChecker<'db> {
+             return false;
+         };
+         match pat_data {
+-            Pat::WildCard | Pat::Rest | Pat::Lit(_) => false,
++            Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } => false,
+             Pat::Path(..) => self
+                 .env
+                 .pat_binding(pat)
+@@ -3382,7 +3450,9 @@ impl<'db> TyChecker<'db> {
+                 pats.iter().any(|pat| self.pattern_binds_any(*pat))
+             }
+             Pat::Record(_, fields) => fields.iter().any(|field| self.pattern_binds_any(field.pat)),
+-            Pat::Or(lhs, rhs) => self.pattern_binds_any(*lhs) || self.pattern_binds_any(*rhs),
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
++                self.pattern_binds_any(*lhs) || self.pattern_binds_any(*rhs)
++            }
+         }
+     }
+ 
+@@ -3556,14 +3626,19 @@ impl<'db> TyChecker<'db> {
+         };
+         match pat_data {
+             Pat::Path(_, binding) if self.binding_marker(pat, *binding) == marker => Some(pat),
+-            Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::Path(..) => None,
++            Pat::WildCard
++            | Pat::Rest
++            | Pat::Lit(_)
++            | Pat::NegLit(_)
++            | Pat::Range { .. }
++            | Pat::Path(..) => None,
+             Pat::Tuple(pats) | Pat::PathTuple(_, pats) => pats
+                 .iter()
+                 .find_map(|pat| self.first_marked_binding(*pat, marker)),
+             Pat::Record(_, fields) => fields
+                 .iter()
+                 .find_map(|field| self.first_marked_binding(field.pat, marker)),
+-            Pat::Or(lhs, rhs) => self
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => self
+                 .first_marked_binding(*lhs, marker)
+                 .or_else(|| self.first_marked_binding(*rhs, marker)),
+         }
+@@ -3642,7 +3717,12 @@ impl<'db> TyChecker<'db> {
+         };
+         match pat_data {
+             Pat::Path(_, BindingMarker::Plain) => names.push(pat),
+-            Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::Path(..) => {}
++            Pat::WildCard
++            | Pat::Rest
++            | Pat::Lit(_)
++            | Pat::NegLit(_)
++            | Pat::Range { .. }
++            | Pat::Path(..) => {}
+             Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {
+                 for &pat in pats {
+                     self.collect_plain_names(pat, names);
+@@ -3653,7 +3733,7 @@ impl<'db> TyChecker<'db> {
+                     self.collect_plain_names(field.pat, names);
+                 }
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.collect_plain_names(*lhs, names);
+                 self.collect_plain_names(*rhs, names);
+             }
+@@ -3765,6 +3845,7 @@ impl<'db> TyChecker<'db> {
+                 self.bind_pattern_accesses(*lhs, shape, authority, binding);
+                 self.bind_pattern_accesses(*rhs, shape, authority, binding);
+             }
++            (_, Pat::At(name, _)) => self.bind_pattern_accesses(*name, shape, authority, binding),
+             (Shape::Tuple(elems), Pat::Tuple(pats)) => {
+                 let rest = pats
+                     .iter()
+@@ -3881,11 +3962,11 @@ impl<'db> TyChecker<'db> {
+                     self.set_pattern_access(field.pat, kind, authority, binding);
+                 }
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.set_pattern_access(*lhs, kind, authority, binding);
+                 self.set_pattern_access(*rhs, kind, authority, binding);
+             }
+-            Pat::WildCard | Pat::Rest | Pat::Lit(..) => {}
++            Pat::WildCard | Pat::Rest | Pat::Lit(..) | Pat::NegLit(..) | Pat::Range { .. } => {}
+         }
+     }
+ 
+@@ -4005,9 +4086,12 @@ impl<'db> TyChecker<'db> {
+                 let Partial::Present(path) = path else {
+                     return;
+                 };
+-                let Some(LocalBinding::Local { .. }) = self.env.pat_binding(pat) else {
++                let Some(LocalBinding::Local { pat: owner, .. }) = self.env.pat_binding(pat) else {
+                     return;
+                 };
++                if owner != pat {
++                    return;
++                }
+                 if let Some(ident) = path.as_ident(self.db) {
+                     let current = self.env.current_block_idx();
+                     if self.env.get_block(current).lookup_var(ident).is_none() {
+@@ -4032,11 +4116,11 @@ impl<'db> TyChecker<'db> {
+                     self.seed_pat_bindings(field.pat);
+                 }
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.seed_pat_bindings(*lhs);
+                 self.seed_pat_bindings(*rhs);
+             }
+-            Pat::WildCard | Pat::Rest | Pat::Lit(..) => {}
++            Pat::WildCard | Pat::Rest | Pat::Lit(..) | Pat::NegLit(..) | Pat::Range { .. } => {}
+         }
+     }
+ 
+@@ -5267,8 +5351,15 @@ impl<'db> TypedBody<'db> {
+                 Partial::Present(Pat::Record(_, fields)) => {
+                     sub_pats.extend(fields.iter().map(|field| field.pat))
+                 }
+-                Partial::Present(Pat::Or(lhs, rhs)) => sub_pats.extend([*lhs, *rhs]),
+-                Partial::Present(Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::Path(..))
++                Partial::Present(Pat::Or(lhs, rhs) | Pat::At(lhs, rhs)) => {
++                    sub_pats.extend([*lhs, *rhs])
++                }
++                Partial::Present(Pat::Range { start, end, .. }) => {
++                    sub_pats.extend(start.iter().chain(end).copied())
++                }
++                Partial::Present(
++                    Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(..),
++                )
+                 | Partial::Absent => {}
+             }
+         }
+@@ -5938,6 +6029,13 @@ impl<'db> TypedBody<'db> {
+             ValidatedPatKind::Wildcard { binding } => binding
+                 .filter(|binding| binding.representative_pat == binding_pat)
+                 .map(|_| Vec::new()),
++            ValidatedPatKind::Bind { binding, pat } => {
++                if binding.representative_pat == binding_pat {
++                    Some(Vec::new())
++                } else {
++                    self.binding_projection_in_validated_pat(*pat, binding_pat)
++                }
++            }
+             ValidatedPatKind::Constructor { ctor, fields } => {
+                 fields.iter().enumerate().find_map(|(field_idx, child)| {
+                     let suffix = self.binding_projection_in_validated_pat(*child, binding_pat)?;
+@@ -5950,7 +6048,9 @@ impl<'db> TypedBody<'db> {
+                             }
+                         }
+                         ConstructorKind::Type(_) => ReturnProjectionStep::Field(field),
+-                        ConstructorKind::Literal(_, _) => return None,
++                        ConstructorKind::Literal(_, _) | ConstructorKind::Range(..) => {
++                            return None;
++                        }
+                     };
+                     let mut path = Vec::with_capacity(suffix.len() + 1);
+                     path.push(step);
+@@ -7445,10 +7545,12 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
+         let ty = self.body.pat_ty(self.db, pat);
+         let span = ctxt.span().unwrap();
+         self.check_unknown(ty, span.clone().into(), false);
+-        if let Pat::Lit(Partial::Present(LitKind::Int(int))) = pat_data
++        if let Pat::Lit(Partial::Present(LitKind::Int(int)))
++        | Pat::NegLit(Partial::Present(LitKind::Int(int))) = pat_data
+             && self.body.body() == Some(ctxt.body())
+         {
+-            self.check_int_literal_range(*int, ty, span.clone().into());
++            let negated = matches!(pat_data, Pat::NegLit(..));
++            self.check_int_literal_range(*int, ty, span.clone().into(), negated);
+         }
+         if self.body.pat_binding(pat).is_some()
+             && !matches!(
+@@ -7492,7 +7594,7 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
+                 && self.body.body() == Some(ctxt.body())
+                 && !self.range_checked_literals.contains(&expr)
+             {
+-                self.check_int_literal_range(*int, prop.ty, span.clone().into());
++                self.check_int_literal_range(*int, prop.ty, span.clone().into(), false);
+             }
+             let is_direct_call_callee =
+                 matches!(expr_data, Expr::Path(..)) && self.direct_call_callees.contains(&expr);
+@@ -7658,6 +7760,7 @@ impl<'db> TyCheckerFinalizer<'db> {
+     fn new(mut checker: TyChecker<'db>) -> Self {
+         let assumptions = checker.env.assumptions();
+         checker.resolve_deferred();
++        checker.report_deferred_pattern_checks();
+         checker.check_access_captures();
+         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
+             checker.push_diag(diag);
+@@ -7711,12 +7814,14 @@ impl<'db> TyCheckerFinalizer<'db> {
+         }
+     }
+ 
+-    /// A literal must fit its type on the compilation target.
++    /// A literal, `negated` when it has a minus sign, must fit its type on the
++    /// compilation target.
+     fn check_int_literal_range(
+         &mut self,
+         int: IntegerId<'db>,
+         ty: TyId<'db>,
+         span: DynLazySpan<'db>,
++        negated: bool,
+     ) {
+         let value = int.data(self.db);
+         if let Some(prim) = ty.as_prim(self.db)
+@@ -7725,13 +7830,14 @@ impl<'db> TyCheckerFinalizer<'db> {
+                 self.db.compilation_settings().target(self.db),
+                 prim,
+                 value,
+-                false,
++                negated,
+             )
+         {
++            let sign = if negated { "-" } else { "" };
+             self.diags.push(
+                 BodyDiag::IntLiteralOutOfRange {
+                     primary: span,
+-                    literal: value.to_string(),
++                    literal: format!("{sign}{value}"),
+                     ty,
+                 }
+                 .into(),
+diff --git a/crates/hir/src/analysis/ty/ty_check/pat.rs b/crates/hir/src/analysis/ty/ty_check/pat.rs
+index 508d0c45e..02a114be4 100644
+--- a/crates/hir/src/analysis/ty/ty_check/pat.rs
++++ b/crates/hir/src/analysis/ty/ty_check/pat.rs
+@@ -6,7 +6,7 @@ use crate::core::hir_def::{
+ };
+ use crate::span::{DynLazySpan, HirOrigin};
+ use either::Either;
+-use num_bigint::BigUint;
++use num_bigint::{BigInt, BigUint};
+ 
+ use super::{
+     BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, path::RecordInitChecker,
+@@ -32,6 +32,7 @@ use crate::analysis::{
+         pattern_ir::{
+             BindingRef, ConstructorKind, PatternAnalysisStatus, ValidatedPat, ValidatedPatKind,
+         },
++        pattern_ranges::{IntDomain, literal_word},
+         trait_def::TraitInstId,
+         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
+         ty_def::{InvalidCause, Kind, TyFlags, TyId, TyVarSort},
+@@ -46,6 +47,22 @@ enum TupleVariantResolution<'db> {
+     Invalid,
+ }
+ 
++/// The value of a range pattern's bound: a literal's, or a constant's as a
++/// pattern literal holds it.
++enum RangeBound {
++    Exact(BigInt),
++    Word(BigUint),
++}
++
++impl RangeBound {
++    fn value(&self, domain: Option<&IntDomain>) -> Option<BigInt> {
++        match self {
++            Self::Exact(value) => Some(value.clone()),
++            Self::Word(word) => domain.map(|domain| domain.value(word)),
++        }
++    }
++}
++
+ struct UnpackedRestPat<'db> {
+     elem_tys: Vec<TyId<'db>>,
+     rest_range: Range<usize>,
+@@ -93,23 +110,39 @@ impl<'db> TyChecker<'db> {
+                 )
+             }
+             Pat::Lit(..) => self.check_lit_pat(pat, pat_data, expected),
++            Pat::NegLit(..) => self.check_neg_lit_pat(pat, pat_data, expected),
++            Pat::Range {
++                start,
++                end,
++                inclusive,
++            } => self.check_range_pat(pat, *start, *end, *inclusive, expected),
++            Pat::At(binding, sub) => self.check_at_pat(pat, *binding, *sub, expected),
+             Pat::Tuple(..) => self.check_tuple_pat(pat, pat_data, expected),
+-            Pat::Path(..) => self.check_path_pat(pat, pat_data, expected),
++            Pat::Path(..) => self.check_path_pat(pat, pat_data, expected, false),
+             Pat::PathTuple(..) => self.check_path_tuple_pat(pat, pat_data, expected),
+             Pat::Record(..) => self.check_record_pat(pat, pat_data, expected),
+ 
+             Pat::Or(lhs_pat, rhs_pat) => {
++                let outer = self.env.pending_binding_names();
+                 let lhs = self.check_pat(*lhs_pat, expected);
++                let lhs_bindings = self.env.take_pending_bindings_since(&outer);
+                 let rhs = self.check_pat(*rhs_pat, expected);
+-                let analysis =
+-                    if self.pattern_binds_any(*lhs_pat) || self.pattern_binds_any(*rhs_pat) {
++                let rhs_bindings = self.env.take_pending_bindings_since(&outer);
++                let analysis = match self.alternative_bindings(&lhs_bindings, &rhs_bindings) {
++                    Some(shared) => {
++                        for (name, binding, alternative) in shared {
++                            self.share_alternative_binding(binding, alternative);
++                            self.env.register_pending_binding(name, binding);
++                        }
++                        self.ready_or(expected, [lhs.analysis, rhs.analysis])
++                    }
++                    None => {
+                         self.push_diag(BodyDiag::BindingsInOrPat(pat.span(self.body()).into()));
+                         self.discard_local_bindings_in_pat(*lhs_pat);
+                         self.discard_local_bindings_in_pat(*rhs_pat);
+                         PatternAnalysisStatus::Invalid
+-                    } else {
+-                        self.ready_or(expected, [lhs.analysis, rhs.analysis])
+-                    };
++                    }
++                };
+                 self.finish_pat_check(pat, expected, rhs.ty, analysis)
+             }
+         }
+@@ -326,6 +359,53 @@ impl<'db> TyChecker<'db> {
+             .set_pattern_status(pat, PatternAnalysisStatus::Invalid);
+     }
+ 
++    /// Pairs each binding of one alternative of a `|` pattern with the other
++    /// alternative's binding of the same name, when both bind the same names
++    /// with the same markers.
++    fn alternative_bindings(
++        &self,
++        lhs: &[(IdentId<'db>, LocalBinding<'db>)],
++        rhs: &[(IdentId<'db>, LocalBinding<'db>)],
++    ) -> Option<Vec<(IdentId<'db>, LocalBinding<'db>, LocalBinding<'db>)>> {
++        if lhs.len() != rhs.len() {
++            return None;
++        }
++        let marker = |binding: LocalBinding<'db>| match binding {
++            LocalBinding::Local { pat, .. } => match pat.data(self.db, self.body()) {
++                Partial::Present(Pat::Path(_, marker)) => Some(self.binding_marker(pat, *marker)),
++                _ => None,
++            },
++            _ => None,
++        };
++        lhs.iter()
++            .map(|&(name, binding)| {
++                let &(_, alternative) = rhs.iter().find(|(other, _)| *other == name)?;
++                (marker(binding).is_some() && marker(binding) == marker(alternative)).then_some((
++                    name,
++                    binding,
++                    alternative,
++                ))
++            })
++            .collect()
++    }
++
++    /// Makes `alternative`'s name bind `binding`, whose type it must have.
++    fn share_alternative_binding(
++        &mut self,
++        binding: LocalBinding<'db>,
++        alternative: LocalBinding<'db>,
++    ) {
++        let (LocalBinding::Local { pat, .. }, LocalBinding::Local { pat: other, .. }) =
++            (binding, alternative)
++        else {
++            return;
++        };
++        if let (Some(ty), Some(other_ty)) = (self.env.pat_ty(pat), self.env.pat_ty(other)) {
++            self.unify_ty(other, other_ty, ty);
++        }
++        self.env.share_pat_binding(alternative, binding);
++    }
++
+     fn discard_local_bindings_in_pat(&mut self, pat: PatId) {
+         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
+             return;
+@@ -343,11 +423,11 @@ impl<'db> TyChecker<'db> {
+                     self.discard_local_bindings_in_pat(field.pat);
+                 }
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.discard_local_bindings_in_pat(*lhs);
+                 self.discard_local_bindings_in_pat(*rhs);
+             }
+-            Pat::WildCard | Pat::Rest | Pat::Lit(..) => {}
++            Pat::WildCard | Pat::Rest | Pat::Lit(..) | Pat::NegLit(..) | Pat::Range { .. } => {}
+         }
+     }
+ 
+@@ -384,6 +464,203 @@ impl<'db> TyChecker<'db> {
+         }
+     }
+ 
++    fn check_neg_lit_pat(
++        &mut self,
++        pat: PatId,
++        pat_data: &Pat<'db>,
++        expected: TyId<'db>,
++    ) -> PatCheckResult<'db> {
++        let Pat::NegLit(lit) = pat_data else {
++            unreachable!()
++        };
++        let Partial::Present(lit @ LitKind::Int(magnitude)) = lit else {
++            return self.finish_pat_check(
++                pat,
++                expected,
++                TyId::invalid(self.db, InvalidCause::ParseError),
++                PatternAnalysisStatus::Invalid,
++            );
++        };
++        let lit_ty = self.lit_ty(lit);
++        let value = -BigInt::from(magnitude.data(self.db).clone());
++        let ctor = LitKind::Int(IntegerId::new(self.db, literal_word(&value)));
++        let analysis = self.literal_constructor_status(expected, ctor);
++        self.finish_pat_check(pat, expected, lit_ty, analysis)
++    }
++
++    fn check_at_pat(
++        &mut self,
++        pat: PatId,
++        binding: PatId,
++        sub: PatId,
++        expected: TyId<'db>,
++    ) -> PatCheckResult<'db> {
++        let name = match binding.data(self.db, self.body()) {
++            Partial::Present(data @ Pat::Path(..)) => {
++                let data = data.clone();
++                let root = self
++                    .check_path_pat(binding, &data, expected, false)
++                    .analysis
++                    .ready_root();
++                root.and_then(|root| match self.env.pattern_store().node(root).kind() {
++                    ValidatedPatKind::Wildcard {
++                        binding: Some(name),
++                    } => Some(*name),
++                    _ => None,
++                })
++            }
++            _ => None,
++        };
++        let sub_result = self.check_pat(sub, expected);
++        let invalid = TyId::invalid(self.db, InvalidCause::Other);
++        let Some(name) = name else {
++            self.push_diag(BodyDiag::InvalidAtBinding {
++                primary: binding.span(self.body()).into(),
++            });
++            self.discard_local_bindings_in_pat(binding);
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        };
++        if self.pattern_binds_any(sub) {
++            self.push_diag(BodyDiag::BindingsInAtPattern {
++                primary: sub.span(self.body()).into(),
++            });
++            self.discard_local_bindings_in_pat(sub);
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        }
++        let analysis = match sub_result.analysis.ready_root() {
++            Some(sub) => {
++                PatternAnalysisStatus::Ready(self.env.alloc_validated_pat(ValidatedPat::new(
++                    expected,
++                    ValidatedPatKind::Bind {
++                        binding: name,
++                        pat: sub,
++                    },
++                )))
++            }
++            None => PatternAnalysisStatus::Invalid,
++        };
++        self.finish_pat_check(pat, expected, sub_result.ty, analysis)
++    }
++
++    fn check_range_pat(
++        &mut self,
++        pat: PatId,
++        start: Option<PatId>,
++        end: Option<PatId>,
++        inclusive: bool,
++        expected: TyId<'db>,
++    ) -> PatCheckResult<'db> {
++        let bounds =
++            [start, end].map(|bound| bound.map(|bound| self.check_range_bound(bound, expected)));
++        let invalid = TyId::invalid(self.db, InvalidCause::Other);
++        let ty = expected.fold_with(self.db, &mut self.table);
++        let ty = self.normalize_ty(ty);
++        if ty.has_invalid(self.db)
++            || (inclusive && end.is_none())
++            || bounds.iter().flatten().any(Option::is_none)
++        {
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        }
++        let domain = IntDomain::of(self.db, ty);
++        if domain.is_none() && !ty.is_integral_var(self.db) {
++            self.push_diag(BodyDiag::RangePatternType {
++                primary: pat.span(self.body()).into(),
++                ty,
++            });
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        }
++        let [lo, hi] =
++            bounds.map(|bound| bound.flatten().map(|bound| bound.value(domain.as_ref())));
++        // A literal that doesn't fit the type is reported where it is checked.
++        if [&lo, &hi]
++            .into_iter()
++            .flatten()
++            .any(|value| match (value, &domain) {
++                (Some(value), Some(domain)) => !domain.contains(value),
++                (Some(_), None) => false,
++                (None, _) => true,
++            })
++        {
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        }
++        let (lo, hi) = (lo.flatten(), hi.flatten());
++        let hi = if inclusive { hi } else { hi.map(|hi| hi - 1) };
++        if let (Some(lo), Some(hi)) = (&lo, &hi)
++            && lo > hi
++        {
++            self.push_diag(BodyDiag::EmptyRangePattern {
++                primary: pat.span(self.body()).into(),
++            });
++            return self.finish_pat_check(pat, expected, invalid, PatternAnalysisStatus::Invalid);
++        }
++        let db = self.db;
++        let word =
++            |value: Option<BigInt>| value.map(|value| IntegerId::new(db, literal_word(&value)));
++        let ctor = ConstructorKind::Range(word(lo), word(hi), ty);
++        let analysis = self.ready_constructor(ty, ctor, Vec::new());
++        self.finish_pat_check(pat, expected, ty, analysis)
++    }
++
++    /// Checks `bound`, a range pattern's bound, against the matched type
++    /// `expected`, and returns its value unless it is invalid.
++    fn check_range_bound(&mut self, bound: PatId, expected: TyId<'db>) -> Option<RangeBound> {
++        let Partial::Present(data) = bound.data(self.db, self.body()) else {
++            self.finish_pat_check(
++                bound,
++                expected,
++                TyId::invalid(self.db, InvalidCause::ParseError),
++                PatternAnalysisStatus::Invalid,
++            );
++            return None;
++        };
++        let data = data.clone();
++        let exact = match &data {
++            Pat::Lit(Partial::Present(LitKind::Int(int))) => {
++                Some(BigInt::from(int.data(self.db).clone()))
++            }
++            Pat::Lit(Partial::Present(LitKind::Byte(byte))) => Some(BigInt::from(*byte)),
++            Pat::NegLit(Partial::Present(LitKind::Int(int))) => {
++                Some(-BigInt::from(int.data(self.db).clone()))
++            }
++            Pat::Path(Partial::Present(_), BindingMarker::Plain) => None,
++            _ => {
++                self.push_diag(BodyDiag::InvalidRangeBound {
++                    primary: bound.span(self.body()).into(),
++                });
++                self.finish_pat_check(
++                    bound,
++                    expected,
++                    TyId::invalid(self.db, InvalidCause::Other),
++                    PatternAnalysisStatus::Invalid,
++                );
++                return None;
++            }
++        };
++        if let Some(value) = exact {
++            return self
++                .check_pat(bound, expected)
++                .analysis
++                .is_ready()
++                .then_some(RangeBound::Exact(value));
++        }
++        let root = self
++            .check_path_pat(bound, &data, expected, true)
++            .analysis
++            .ready_root()?;
++        match self.env.pattern_store().node(root).kind() {
++            ValidatedPatKind::Constructor {
++                ctor: ConstructorKind::Literal(LitKind::Int(word), _),
++                ..
++            } => Some(RangeBound::Word(word.data(self.db).clone())),
++            _ => {
++                self.push_diag(BodyDiag::InvalidRangeBound {
++                    primary: bound.span(self.body()).into(),
++                });
++                None
++            }
++        }
++    }
++
+     fn check_tuple_pat(
+         &mut self,
+         pat: PatId,
+@@ -433,11 +710,14 @@ impl<'db> TyChecker<'db> {
+         self.finish_pat_check(pat, expected, unified, analysis)
+     }
+ 
++    /// Checks a path pattern; one that is a `range_bound` must name a
++    /// constant, never bind.
+     fn check_path_pat(
+         &mut self,
+         pat: PatId,
+         pat_data: &Pat<'db>,
+         expected: TyId<'db>,
++        range_bound: bool,
+     ) -> PatCheckResult<'db> {
+         let Pat::Path(path, marker) = pat_data else {
+             unreachable!()
+@@ -516,6 +796,18 @@ impl<'db> TyChecker<'db> {
+                     );
+                 }
+                 Some(Ok(res)) if !shadowed(res) => {}
++                _ if range_bound => {
++                    self.push_diag(BodyDiag::InvalidRangeBound {
++                        primary: pat.span(self.body()).into(),
++                    });
++                    let invalid = TyId::invalid(self.db, InvalidCause::Other);
++                    return self.finish_pat_check(
++                        pat,
++                        expected,
++                        invalid,
++                        PatternAnalysisStatus::Invalid,
++                    );
++                }
+                 _ => {
+                     let binding = LocalBinding::local(
+                         pat,
+diff --git a/crates/hir/src/analysis/ty/ty_check/stmt.rs b/crates/hir/src/analysis/ty/ty_check/stmt.rs
+index 596ba248c..000cee818 100644
+--- a/crates/hir/src/analysis/ty/ty_check/stmt.rs
++++ b/crates/hir/src/analysis/ty/ty_check/stmt.rs
+@@ -214,16 +214,19 @@ impl<'db> TyChecker<'db> {
+             }
+             if else_.is_none()
+                 && let Some(root) = self.env.pattern_store().root(*pat)
+-                && !self.env.pattern_store().is_irrefutable(self.db, root)
+             {
+                 let primary = pat.span(self.body()).into();
+-                self.push_diag(if param.is_some() {
++                let diag = if param.is_some() {
+                     BodyDiag::RefutableParamPattern { primary }
+                 } else if field {
+                     BodyDiag::RefutableRecvArmPattern { primary }
+                 } else {
+                     BodyDiag::RefutableLetPattern { primary }
+-                });
++                };
++                self.check_patterns_once_inferred(
++                    prop.ty,
++                    super::DeferredPatternCheck::Irrefutable { root, diag },
++                );
+             }
+         } else {
+             let ascription = ascription.unwrap_or_else(|| self.fresh_ty());
+@@ -395,11 +398,16 @@ impl<'db> TyChecker<'db> {
+                     self.bound_names(field.pat, out);
+                 }
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.bound_names(*lhs, out);
+                 self.bound_names(*rhs, out);
+             }
+-            Pat::Path(Partial::Absent, _) | Pat::WildCard | Pat::Rest | Pat::Lit(_) => {}
++            Pat::Path(Partial::Absent, _)
++            | Pat::WildCard
++            | Pat::Rest
++            | Pat::Lit(_)
++            | Pat::NegLit(_)
++            | Pat::Range { .. } => {}
+         }
+     }
+ 
+diff --git a/crates/hir/src/analysis/ty/unsafe_check.rs b/crates/hir/src/analysis/ty/unsafe_check.rs
+index 3314e61db..c08ef7861 100644
+--- a/crates/hir/src/analysis/ty/unsafe_check.rs
++++ b/crates/hir/src/analysis/ty/unsafe_check.rs
+@@ -314,11 +314,16 @@ impl<'db> UnsafeChecker<'db, '_> {
+             Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {
+                 pats.iter().for_each(|pat| self.check_pat(*pat));
+             }
+-            Pat::Or(lhs, rhs) => {
++            Pat::Or(lhs, rhs) | Pat::At(lhs, rhs) => {
+                 self.check_pat(*lhs);
+                 self.check_pat(*rhs);
+             }
+-            Pat::WildCard | Pat::Rest | Pat::Lit(_) | Pat::Path(..) => {}
++            Pat::WildCard
++            | Pat::Rest
++            | Pat::Lit(_)
++            | Pat::NegLit(_)
++            | Pat::Range { .. }
++            | Pat::Path(..) => {}
+         }
+     }
+ 
+@@ -337,7 +342,7 @@ impl<'db> UnsafeChecker<'db, '_> {
+             Partial::Present(Pat::Record(_, fields)) => {
+                 fields.iter().find_map(|field| self.mut_binding(field.pat))
+             }
+-            Partial::Present(Pat::Or(lhs, rhs)) => {
++            Partial::Present(Pat::Or(lhs, rhs) | Pat::At(lhs, rhs)) => {
+                 self.mut_binding(*lhs).or_else(|| self.mut_binding(*rhs))
+             }
+             _ => None,
+diff --git a/crates/hir/src/core/hir_def/pat.rs b/crates/hir/src/core/hir_def/pat.rs
+index 5e70a09f2..c8cf3b998 100644
+--- a/crates/hir/src/core/hir_def/pat.rs
++++ b/crates/hir/src/core/hir_def/pat.rs
+@@ -8,11 +8,22 @@ pub enum Pat<'db> {
+     WildCard,
+     Rest,
+     Lit(Partial<LitKind<'db>>),
++    /// `-1`: an integer literal with a minus sign.
++    NegLit(Partial<LitKind<'db>>),
+     Tuple(Vec<PatId>),
+     Path(Partial<PathId<'db>>, BindingMarker),
+     PathTuple(Partial<PathId<'db>>, Vec<PatId>),
+     Record(Partial<PathId<'db>>, Vec<RecordPatField<'db>>),
+     Or(PatId, PatId),
++    /// `lo..=hi`, `lo..hi`, `lo..` or `..=hi`, whose bounds are literal or
++    /// path patterns.
++    Range {
++        start: Option<PatId>,
++        end: Option<PatId>,
++        inclusive: bool,
++    },
++    /// `name @ pat`: a name pattern, and the pattern whose value it binds.
++    At(PatId, PatId),
+ }
+ 
+ /// The marker in front of a binding name.
+diff --git a/crates/hir/src/core/lower/body.rs b/crates/hir/src/core/lower/body.rs
+index 61bf1fb01..119af4774 100644
+--- a/crates/hir/src/core/lower/body.rs
++++ b/crates/hir/src/core/lower/body.rs
+@@ -220,9 +220,16 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
+             Partial::Present(Pat::Record(_, fields)) => {
+                 fields.iter().any(|field| self.has_name(field.pat))
+             }
+-            Partial::Present(Pat::Or(lhs, rhs)) => self.has_name(*lhs) || self.has_name(*rhs),
++            Partial::Present(Pat::Or(lhs, rhs) | Pat::At(lhs, rhs)) => {
++                self.has_name(*lhs) || self.has_name(*rhs)
++            }
+             Partial::Present(
+-                Pat::Path(Partial::Absent, _) | Pat::WildCard | Pat::Rest | Pat::Lit(_),
++                Pat::Path(Partial::Absent, _)
++                | Pat::WildCard
++                | Pat::Rest
++                | Pat::Lit(_)
++                | Pat::NegLit(_)
++                | Pat::Range { .. },
+             )
+             | Partial::Absent => false,
+         }
+diff --git a/crates/hir/src/core/lower/pat.rs b/crates/hir/src/core/lower/pat.rs
+index 6ff72d2ba..8fb4fd39f 100644
+--- a/crates/hir/src/core/lower/pat.rs
++++ b/crates/hir/src/core/lower/pat.rs
+@@ -18,9 +18,25 @@ impl<'db> Pat<'db> {
+                     .lit()
+                     .and_then(|lit| LitKind::lower_ast(ctxt.f_ctxt, lit))
+                     .into();
+-                Pat::Lit(lit_kind)
++                if lit_pat.minus().is_some() {
++                    Pat::NegLit(lit_kind)
++                } else {
++                    Pat::Lit(lit_kind)
++                }
++            }
++
++            ast::PatKind::At(at) => {
++                let binding = Self::lower_ast_opt(ctxt, at.binding());
++                let pat = Self::lower_ast_opt(ctxt, at.pat());
++                Pat::At(binding, pat)
+             }
+ 
++            ast::PatKind::Range(range) => Pat::Range {
++                start: range.start().map(|pat| Pat::lower_ast(ctxt, pat)),
++                end: range.end().map(|pat| Pat::lower_ast(ctxt, pat)),
++                inclusive: range.is_inclusive(),
++            },
++
+             ast::PatKind::Tuple(tup) => {
+                 let elems = match tup.elems() {
+                     Some(elems) => elems.iter().map(|pat| Pat::lower_ast(ctxt, pat)).collect(),
+diff --git a/crates/hir/src/core/print.rs b/crates/hir/src/core/print.rs
+index 902a891ca..ed6a0c46d 100644
+--- a/crates/hir/src/core/print.rs
++++ b/crates/hir/src/core/print.rs
+@@ -524,6 +524,33 @@ impl<'db> Pat<'db> {
+                 let lit = unwrap_partial_ref(lit, "Pat::Lit");
+                 lit.pretty_print(db)
+             }
++            Pat::NegLit(lit) => {
++                let lit = unwrap_partial_ref(lit, "Pat::NegLit");
++                format!("-{}", lit.pretty_print(db))
++            }
++            Pat::Range {
++                start,
++                end,
++                inclusive,
++            } => {
++                let bound = |bound: &Option<PatId>| {
++                    bound.map_or_else(String::new, |pat| {
++                        unwrap_partial_ref(pat.data(db, body), "Pat::Range bound")
++                            .pretty_print(db, body)
++                    })
++                };
++                let op = if *inclusive { "..=" } else { ".." };
++                format!("{}{op}{}", bound(start), bound(end))
++            }
++            Pat::At(binding, sub) => {
++                let binding = unwrap_partial_ref(binding.data(db, body), "Pat::At binding");
++                let sub = unwrap_partial_ref(sub.data(db, body), "Pat::At pattern");
++                format!(
++                    "{} @ {}",
++                    binding.pretty_print(db, body),
++                    sub.pretty_print(db, body)
++                )
++            }
+             Pat::Tuple(pats) => {
+                 let pats_str = pats
+                     .iter()
+diff --git a/crates/hir/src/core/semantic/reference/has_references.rs b/crates/hir/src/core/semantic/reference/has_references.rs
+index 10e07d3dc..b5cda99d6 100644
+--- a/crates/hir/src/core/semantic/reference/has_references.rs
++++ b/crates/hir/src/core/semantic/reference/has_references.rs
+@@ -437,21 +437,30 @@ impl<'db> TopLevelMod<'db> {
+                     .into_iter()
+                     .collect();
+ 
+-                // Filter body references by their expression ID context
++                // Keep the binding's uses and the other sites of a binding shared by `|`
+                 body.references(db)
+                     .iter()
+                     .filter_map(|r| {
+-                        if let ReferenceView::Path(path_view) = r
+-                            && let Some(super::BodyPathContext::Expr(expr_id)) = path_view.body_ctx
+-                            && expr_ids.contains(&expr_id)
+-                        {
+-                            Some(MatchedReference {
+-                                span: r.span(),
+-                                is_self_ty: false,
+-                            })
+-                        } else {
+-                            None
+-                        }
++                        let ReferenceView::Path(path_view) = r else {
++                            return None;
++                        };
++                        let matched = match path_view.body_ctx {
++                            Some(super::BodyPathContext::Expr(expr_id)) => {
++                                expr_ids.contains(&expr_id)
++                            }
++                            Some(super::BodyPathContext::PatBinding(pat)) => {
++                                let is_owner = matches!(
++                                    binding,
++                                    LocalBinding::Local { pat: owner, .. } if *owner == pat
++                                );
++                                typed_body.pat_binding(pat) == Some(*binding) && !is_owner
++                            }
++                            _ => false,
++                        };
++                        matched.then(|| MatchedReference {
++                            span: r.span(),
++                            is_self_ty: false,
++                        })
+                     })
+                     .collect()
+             }
+diff --git a/crates/hir/src/core/semantic/reference/mod.rs b/crates/hir/src/core/semantic/reference/mod.rs
+index 28d364768..5ad67fd52 100644
+--- a/crates/hir/src/core/semantic/reference/mod.rs
++++ b/crates/hir/src/core/semantic/reference/mod.rs
+@@ -428,7 +428,11 @@ impl<'db> PathView<'db> {
+                 // Otherwise it's something else (enum variant, etc.) - return None.
+                 let binding = typed_body.pat_binding(pat_id)?;
+                 let ty = typed_body.pat_ty(db, pat_id);
+-                let def_span = pat_id.span(body).into();
++                let def_pat = match binding {
++                    LocalBinding::Local { pat, .. } => pat,
++                    _ => pat_id,
++                };
++                let def_span = def_pat.span(body).into();
+ 
+                 Some(Target::Local {
+                     span: def_span,
+diff --git a/crates/hir/src/core/visitor.rs b/crates/hir/src/core/visitor.rs
+index 926db1890..ffef05c98 100644
+--- a/crates/hir/src/core/visitor.rs
++++ b/crates/hir/src/core/visitor.rs
+@@ -1478,7 +1478,7 @@ where
+     };
+ 
+     match data {
+-        Pat::Lit(lit) => {
++        Pat::Lit(lit) | Pat::NegLit(lit) => {
+             if let Some(lit) = lit.to_opt() {
+                 ctxt.with_new_ctxt(
+                     |span| span.into_lit_pat().lit(),
+@@ -1487,6 +1487,17 @@ where
+             };
+         }
+ 
++        Pat::Range { start, end, .. } => {
++            for bound in start.iter().chain(end) {
++                visit_node_in_body!(visitor, ctxt, bound, pat);
++            }
++        }
++
++        Pat::At(binding, sub) => {
++            visit_node_in_body!(visitor, ctxt, binding, pat);
++            visit_node_in_body!(visitor, ctxt, sub, pat);
++        }
++
+         Pat::Tuple(elems) => {
+             for elem in elems {
+                 visit_node_in_body!(visitor, ctxt, elem, pat);
+diff --git a/crates/hir/tests/frontend/decision_tree.rs b/crates/hir/tests/frontend/decision_tree.rs
+index 0412170c8..f27471c7c 100644
+--- a/crates/hir/tests/frontend/decision_tree.rs
++++ b/crates/hir/tests/frontend/decision_tree.rs
+@@ -122,6 +122,11 @@ fn render_constructor<'db>(
+             }
+         }
+         ConstructorKind::Literal(lit, _) => lit.pretty_print(db),
++        ConstructorKind::Range(lo, hi, _) => format!(
++            "{}..={}",
++            lo.map_or(String::new(), |lo| lo.data(db).to_string()),
++            hi.map_or(String::new(), |hi| hi.data(db).to_string())
++        ),
+     }
+ }
+ 
+diff --git a/crates/hir/tests/frontend/pattern_ir.rs b/crates/hir/tests/frontend/pattern_ir.rs
+index dfcaa80a1..750f6f12c 100644
+--- a/crates/hir/tests/frontend/pattern_ir.rs
++++ b/crates/hir/tests/frontend/pattern_ir.rs
+@@ -274,7 +274,7 @@ fn test(x: (u8, u8)) -> u8 {
+ }
+ 
+ #[test]
+-fn or_pattern_bindings_are_rejected_and_not_seeded_into_scope() {
++fn or_pattern_bindings_missing_from_an_alternative_are_rejected_and_not_seeded_into_scope() {
+     with_func_body(
+         r#"
+ enum E {
+diff --git a/crates/mir/src/runtime/lower/body.rs b/crates/mir/src/runtime/lower/body.rs
+index 633987b23..9df9bb403 100644
+--- a/crates/mir/src/runtime/lower/body.rs
++++ b/crates/mir/src/runtime/lower/body.rs
+@@ -409,6 +409,15 @@ pub(super) struct RmirEmitter<'db> {
+     lane_copies: FxHashMap<RLocalId, LaneSite<'db>>,
+     /// The lane copies held for each extent, whose end stores them back.
+     lane_extents: FxHashMap<LaneExtent, Vec<RLocalId>>,
++    /// Each access an `End` names through a block parameter, as a binding
++    /// `|` alternatives borrow at different places is: the tag recording the
++    /// borrow that ran, and the borrows.
++    joined_accesses: FxHashMap<NValueId, (RLocalId, Vec<NValueId>)>,
++    /// The tags each such borrow sets.
++    borrow_tags: FxHashMap<NValueId, Vec<RLocalId>>,
++    /// Each `End` of a joined access: its block, the block lowering goes on
++    /// in, and the access.
++    joined_ends: Vec<(RBlockId, RBlockId, NValueId)>,
+     /// The extent whose hold of a lane copy is marked (`HoldLane`): the
+     /// first it is held for, which the others lie inside.
+     lane_owners: FxHashMap<RLocalId, LaneExtent>,
+@@ -658,6 +667,9 @@ impl<'db> RmirEmitter<'db> {
+             sessions: FxHashMap::default(),
+             lane_copies: FxHashMap::default(),
+             lane_extents: FxHashMap::default(),
++            joined_accesses: FxHashMap::default(),
++            borrow_tags: FxHashMap::default(),
++            joined_ends: Vec::new(),
+             lane_owners: FxHashMap::default(),
+             call_lane_copies: Vec::new(),
+             locals,
+@@ -727,6 +739,7 @@ impl<'db> RmirEmitter<'db> {
+             vec![SemOrigin::Synthetic; self.semantic_body.normalized.blocks.len()];
+         self.terminated_blocks = vec![false; self.semantic_body.normalized.blocks.len()];
+         let blocks = self.semantic_body.normalized.blocks.clone();
++        self.prepare_joined_accesses();
+         self.prepare_drop_flags();
+         // Each block is lowered after the blocks dominating it, which block
+         // allocation can put later: an `End` needs what the definition of its
+@@ -760,6 +773,69 @@ impl<'db> RmirEmitter<'db> {
+                 });
+             }
+         }
++        self.finish_joined_ends();
++    }
++
++    /// Tags each access an `End` names through a block parameter with the
++    /// borrow that reaches it.
++    fn prepare_joined_accesses(&mut self) {
++        let normalized = &self.semantic_body.normalized;
++        let mut joined: Vec<_> = normalized
++            .blocks
++            .iter()
++            .flat_map(|block| &block.statements)
++            .filter_map(|stmt| match stmt.kind {
++                NStatementKind::End { access } => Some(access),
++                _ => None,
++            })
++            .filter(|access| {
++                matches!(
++                    normalized.values[access.index()].definition,
++                    NValueDefinition::BlockParam { .. }
++                )
++            })
++            .map(|access| (access, normalized.reaching_definitions(access)))
++            .collect();
++        joined.sort_unstable_by_key(|(access, _)| *access);
++        joined.dedup_by_key(|(access, _)| *access);
++        for (access, borrows) in joined {
++            let tag = self.alloc_runtime_temp(
++                TyId::usize(self.db),
++                RuntimeCarrier::Value(RuntimeClass::Scalar(self.memory_int_class())),
++            );
++            for borrow in &borrows {
++                self.borrow_tags.entry(*borrow).or_default().push(tag);
++            }
++            self.joined_accesses.insert(access, (tag, borrows));
++        }
++    }
++
++    /// Ends each joined access by storing back the lane copy of the borrow
++    /// that ran, once every borrow is lowered and its copies are known.
++    fn finish_joined_ends(&mut self) {
++        for (bb, next, access) in std::mem::take(&mut self.joined_ends) {
++            let (tag, borrows) = self.joined_accesses[&access].clone();
++            let mut cases = Vec::new();
++            for borrow in borrows {
++                let extent = LaneExtent::Access(borrow);
++                if self.lane_extents.contains_key(&extent) {
++                    let store = self.new_block();
++                    self.end_lane_extent(store, extent);
++                    self.set_terminator(store, RTerminator::Goto(next));
++                    cases.push((memory_int_const(self.db, borrow.index() as u64), store));
++                }
++            }
++            let terminator = if cases.is_empty() {
++                RTerminator::Goto(next)
++            } else {
++                RTerminator::SwitchScalar {
++                    discr: tag,
++                    cases: cases.into_boxed_slice(),
++                    default: next,
++                }
++            };
++            self.set_terminator(bb, terminator);
++        }
+     }
+ 
+     fn set_terminator(&mut self, bb: RBlockId, terminator: RTerminator<'db>) {
+@@ -798,9 +874,26 @@ impl<'db> RmirEmitter<'db> {
+                 self.lower_index_check(bb, *index, *array)
+             }
+             NStatementKind::Define { result, expr } => {
++                for tag in self.borrow_tags.get(result).cloned().unwrap_or_default() {
++                    self.push_stmt(
++                        bb,
++                        RStmt::Assign {
++                            dst: tag,
++                            expr: RExpr::ConstScalar(memory_int_const(
++                                self.db,
++                                result.index() as u64,
++                            )),
++                        },
++                    );
++                }
+                 self.lower_assign(bb, block, stmt_idx, stmt.source, *result, expr)
+             }
+             NStatementKind::Drop { target } => return self.lower_drop(bb, stmt.id, target),
++            NStatementKind::End { access } if self.joined_accesses.contains_key(access) => {
++                let next = self.new_block();
++                self.joined_ends.push((bb, next, *access));
++                return next;
++            }
+             NStatementKind::End { access } => {
+                 self.end_lane_extent(bb, LaneExtent::Access(*access));
+                 if let NValueDefinition::Statement { block, statement } =
+diff --git a/crates/parser/src/ast/pat.rs b/crates/parser/src/ast/pat.rs
+index ab01455d7..9d2772fa2 100644
+--- a/crates/parser/src/ast/pat.rs
++++ b/crates/parser/src/ast/pat.rs
+@@ -15,6 +15,8 @@ ast_node! {
+     | SK::PathTuplePat
+     | SK::RecordPat
+     | SK::OrPat
++    | SK::RangePat
++    | SK::AtPat
+ }
+ impl Pat {
+     /// Returns the specific kind of the pattern.
+@@ -30,6 +32,8 @@ impl Pat {
+             }
+             SK::RecordPat => PatKind::Record(AstNode::cast(self.syntax().clone()).unwrap()),
+             SK::OrPat => PatKind::Or(AstNode::cast(self.syntax().clone()).unwrap()),
++            SK::RangePat => PatKind::Range(AstNode::cast(self.syntax().clone()).unwrap()),
++            SK::AtPat => PatKind::At(AstNode::cast(self.syntax().clone()).unwrap()),
+             _ => unreachable!(),
+         }
+     }
+@@ -57,6 +61,63 @@ impl LitPat {
+     pub fn lit(&self) -> Option<super::Lit> {
+         support::child(self.syntax())
+     }
++
++    /// Returns the `-` of a negative integer literal.
++    pub fn minus(&self) -> Option<SyntaxToken> {
++        support::token(self.syntax(), SK::Minus)
++    }
++}
++
++ast_node! {
++    /// `n @ 1..=9`
++    pub struct AtPat,
++    SK::AtPat,
++}
++impl AtPat {
++    /// Returns the name the matched value is bound to.
++    pub fn binding(&self) -> Option<Pat> {
++        support::child(self.syntax())
++    }
++
++    /// Returns the pattern after `@`.
++    pub fn pat(&self) -> Option<Pat> {
++        support::children(self.syntax()).nth(1)
++    }
++}
++
++ast_node! {
++    /// `1..=9`, `1..10`, `1..` or `..=9`
++    pub struct RangePat,
++    SK::RangePat,
++}
++impl RangePat {
++    /// Returns the lower bound, absent in `..=hi`.
++    pub fn start(&self) -> Option<Pat> {
++        self.bound(true)
++    }
++
++    /// Returns the upper bound, absent in `lo..`.
++    pub fn end(&self) -> Option<Pat> {
++        self.bound(false)
++    }
++
++    /// Returns the `..` token.
++    pub fn dot2(&self) -> Option<SyntaxToken> {
++        support::token(self.syntax(), SK::Dot2)
++    }
++
++    /// Whether the range includes its upper bound, as `..=` does.
++    pub fn is_inclusive(&self) -> bool {
++        support::token(self.syntax(), SK::Eq).is_some()
++    }
++
++    fn bound(&self, before_op: bool) -> Option<Pat> {
++        let op = self.dot2()?.text_range().start();
++        self.syntax()
++            .children()
++            .filter_map(Pat::cast)
++            .find(|pat| (pat.syntax().text_range().start() < op) == before_op)
++    }
+ }
+ 
+ ast_node! {
+@@ -187,6 +248,8 @@ pub enum PatKind {
+     PathTuple(PathTuplePat),
+     Record(RecordPat),
+     Or(OrPat),
++    Range(RangePat),
++    At(AtPat),
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/parser/src/parser/expr.rs b/crates/parser/src/parser/expr.rs
+index cd07d005e..44c49939f 100644
+--- a/crates/parser/src/parser/expr.rs
++++ b/crates/parser/src/parser/expr.rs
+@@ -102,6 +102,9 @@ fn parse_expr_with_min_bp<S: TokenStream>(
+             && has_line_break_before(parser)
+             && !is_aug_assign(parser)
+         {
++            if parser.in_scope_set(&[SyntaxKind::MatchArm]) && starts_negative_arm_pattern(parser) {
++                break;
++            }
+             let range = line_start_op_range(parser);
+             parser.add_error(ParseError::Msg(
+                 "line-start `-` after an expression is ambiguous; move `-` to the previous line for subtraction or parenthesize explicitly"
+@@ -110,6 +113,14 @@ fn parse_expr_with_min_bp<S: TokenStream>(
+             ));
+             break;
+         }
++        if min_bp == 0
++            && kind == SyntaxKind::Dot2
++            && has_line_break_before(parser)
++            && parser.in_scope_set(&[SyntaxKind::MatchArm])
++            && starts_range_to_arm_pattern(parser)
++        {
++            break;
++        }
+         if min_bp == 0 && kind == SyntaxKind::Lt && has_line_break_before(parser) {
+             if is_line_start_qualified_type(parser) {
+                 break;
+@@ -742,6 +753,28 @@ fn is_line_start_qualified_type<S: TokenStream>(parser: &mut Parser<S>) -> bool
+     is_qualified
+ }
+ 
++/// Whether a line-start `-` begins the next arm's negative literal pattern,
++/// as in `-1 => ...`, `-9..=-1 => ...`, `-1 | 1 => ...` or `-1 @ ...`.
++fn starts_negative_arm_pattern<S: TokenStream>(parser: &mut Parser<S>) -> bool {
++    let nt = parser.set_newline_as_trivia(true);
++    let tokens = parser.peek_n_non_trivia(3);
++    parser.set_newline_as_trivia(nt);
++    matches!(
++        tokens.as_slice(),
++        [
++            SyntaxKind::Minus,
++            SyntaxKind::Int,
++            SyntaxKind::FatArrow | SyntaxKind::Dot2 | SyntaxKind::Pipe | SyntaxKind::At
++        ]
++    )
++}
++
++/// Whether a line-start `..=` begins the next arm's range pattern, as in
++/// `..=9 => ...`; no expression continues with `..=`.
++fn starts_range_to_arm_pattern<S: TokenStream>(parser: &mut Parser<S>) -> bool {
++    parser.peek_two() == (Some(SyntaxKind::Dot2), Some(SyntaxKind::Eq))
++}
++
+ fn is_allowed_line_start_lt_context<S: TokenStream>(parser: &Parser<S>) -> bool {
+     parser.in_scope_set(&LINE_START_LT_ALLOWED_SCOPES)
+ }
+diff --git a/crates/parser/src/parser/pat.rs b/crates/parser/src/parser/pat.rs
+index 7ec9e71f3..cab2fe161 100644
+--- a/crates/parser/src/parser/pat.rs
++++ b/crates/parser/src/parser/pat.rs
+@@ -35,18 +35,122 @@ pub(crate) fn parse_pat_operand<S: TokenStream>(
+         Some(Underscore) => parser
+             .parse_cp(WildCardPatScope::default(), Some(checkpoint))
+             .unwrap(),
++        Some(Dot2) if is_inclusive_range_op(parser) => {
++            parser.parse_cp(RangePatScope::default(), Some(checkpoint))?
++        }
+         Some(Dot2) => parser
+             .parse_cp(RestPatScope::default(), Some(checkpoint))
+             .unwrap(),
+         Some(LParen) => parser.parse_cp(TuplePatScope::default(), Some(checkpoint))?,
+-        Some(kind) if is_lit(kind) => parser
+-            .parse_cp(LitPatScope::default(), Some(checkpoint))
+-            .unwrap(),
+-        _ => parser.parse_cp(PathPatScope::default(), Some(checkpoint))?,
++        Some(kind) if is_lit(kind) || is_negative_int(parser) => {
++            parser
++                .parse_cp(LitPatScope::default(), Some(checkpoint))
++                .unwrap();
++            parse_range_rest(parser, checkpoint)?
++        }
++        _ => {
++            parser.parse_cp(PathPatScope::default(), Some(checkpoint))?;
++            if parser.current_kind_same_line() == Some(At) {
++                parser.parse_cp(AtPatScope::default(), Some(checkpoint))?
++            } else {
++                parse_range_rest(parser, checkpoint)?
++            }
++        }
+     };
+     Ok(checkpoint)
+ }
+ 
++define_scope! { AtPatScope, AtPat, (Pipe) }
++impl super::Parse for AtPatScope {
++    type Error = Recovery<ErrProof>;
++
++    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
++        parser.set_newline_as_trivia(false);
++        parser.bump_expected(SyntaxKind::At);
++        parse_pat_operand(parser)?;
++        Ok(())
++    }
++}
++
++/// Whether the parser is at `..=`, written without a space between `..` and
++/// `=`.
++fn is_inclusive_range_op<S: TokenStream>(parser: &mut Parser<S>) -> bool {
++    parser.peek_two() == (Some(SyntaxKind::Dot2), Some(SyntaxKind::Eq))
++}
++
++/// Whether the parser is at a `-` that negates an integer literal.
++fn is_negative_int<S: TokenStream>(parser: &mut Parser<S>) -> bool {
++    parser.peek_n_non_trivia(2).as_slice() == [SyntaxKind::Minus, SyntaxKind::Int]
++}
++
++/// Makes the pattern that starts at `checkpoint` the start of a range when a
++/// `..` follows it.
++fn parse_range_rest<S: TokenStream>(
++    parser: &mut Parser<S>,
++    checkpoint: Checkpoint,
++) -> Result<Checkpoint, Recovery<ErrProof>> {
++    if parser.current_kind_same_line() == Some(SyntaxKind::Dot2) {
++        parser.parse_cp(RangePatScope::default(), Some(checkpoint))
++    } else {
++        Ok(checkpoint)
++    }
++}
++
++fn starts_range_bound<S: TokenStream>(parser: &mut Parser<S>) -> bool {
++    use SyntaxKind::*;
++    match parser.current_kind() {
++        Some(kind) if is_lit(kind) => true,
++        Some(Ident | SelfTypeKw | SelfKw | SuperKw | IngotKw | Lt) => true,
++        Some(Minus) => is_negative_int(parser),
++        _ => false,
++    }
++}
++
++define_scope! { RangePatScope, RangePat, (Pipe) }
++impl super::Parse for RangePatScope {
++    type Error = Recovery<ErrProof>;
++
++    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
++        parser.set_newline_as_trivia(false);
++        let inclusive = is_inclusive_range_op(parser);
++        parser.bump_expected(SyntaxKind::Dot2);
++        if inclusive {
++            parser.bump_expected(SyntaxKind::Eq);
++        }
++        if starts_range_bound(parser) {
++            parser.bump_trivias();
++            let checkpoint = parser.checkpoint();
++            if parser.current_kind() == Some(SyntaxKind::Minus)
++                || parser.current_kind().is_some_and(is_lit)
++            {
++                parser
++                    .parse_cp(LitPatScope::default(), Some(checkpoint))
++                    .unwrap();
++            } else {
++                parser.parse_cp(RangeBoundPathScope::default(), Some(checkpoint))?;
++            }
++        } else if inclusive {
++            parser.error_msg_on_current_token("expected the end of the range after `..=`");
++        }
++        Ok(())
++    }
++}
++
++define_scope! { RangeBoundPathScope, PathPat, (Pipe) }
++impl super::Parse for RangeBoundPathScope {
++    type Error = Recovery<ErrProof>;
++
++    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
++        parser.or_recover(|p| {
++            let pos = p.current_pos;
++            p.parse(PathScope::default())
++                .map_err(|_| ParseError::expected(&[SyntaxKind::PathPat], None, pos))
++        })?;
++        parser.set_newline_as_trivia(false);
++        Ok(())
++    }
++}
++
+ /// Bumps a binding's `mut`, `mut?`, `ref` or `var` marker, reporting one in
+ /// front of a pattern that binds nothing or a second marker.
+ fn bump_binding_marker<S: TokenStream>(parser: &mut Parser<S>) {
+@@ -108,6 +212,7 @@ impl super::Parse for LitPatScope {
+ 
+     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+         parser.set_newline_as_trivia(false);
++        parser.bump_if(SyntaxKind::Minus);
+         parser.parse(LitScope::default())
+     }
+ }
+diff --git a/crates/parser/src/syntax_kind.rs b/crates/parser/src/syntax_kind.rs
+index ec9eb8506..cb2c2d089 100644
+--- a/crates/parser/src/syntax_kind.rs
++++ b/crates/parser/src/syntax_kind.rs
+@@ -80,6 +80,9 @@ pub enum SyntaxKind {
+     /// `#`
+     #[token("#")]
+     Pound,
++    /// `@`
++    #[token("@")]
++    At,
+     /// `// Comment`
+     #[regex(r"//[^\n\r]*")]
+     Comment,
+@@ -397,6 +400,10 @@ pub enum SyntaxKind {
+     RecordPatField,
+     /// `pat1 | pat2`
+     OrPat,
++    /// `lo..=hi`, `lo..hi`, `lo..` or `..=hi`
++    RangePat,
++    /// `name @ pat`
++    AtPat,
+ 
+     // MatchArms.
+     // `pat => { stmtlist }`
+@@ -666,6 +673,7 @@ impl SyntaxKind {
+             SyntaxKind::FatArrow => "`=>`",
+             SyntaxKind::Underscore => "`_`",
+             SyntaxKind::Pound => "`#`",
++            SyntaxKind::At => "`@`",
+             SyntaxKind::Plus => "`+`",
+             SyntaxKind::Minus => "`-`",
+             SyntaxKind::Star => "`*`",
+@@ -803,6 +811,8 @@ impl SyntaxKind {
+             SyntaxKind::RecordPatFieldList => "record pattern field list",
+             SyntaxKind::RecordPatField => "record pattern field",
+             SyntaxKind::OrPat => "`or` pattern",
++            SyntaxKind::RangePat => "range pattern",
++            SyntaxKind::AtPat => "`@` pattern",
+             SyntaxKind::MatchArm => "`match` arm",
+             SyntaxKind::MatchArmList => "`match` arm list",
+             SyntaxKind::Item => "item",
+@@ -908,6 +918,7 @@ impl SyntaxKind {
+                 | SyntaxKind::FatArrow
+                 | SyntaxKind::Underscore
+                 | SyntaxKind::Pound
++                | SyntaxKind::At
+                 | SyntaxKind::Plus
+                 | SyntaxKind::Minus
+                 | SyntaxKind::Star
+diff --git a/crates/parser/test_files/error_recovery/items/impl_trait.snap b/crates/parser/test_files/error_recovery/items/impl_trait.snap
+index 469c9f763..249483957 100644
+--- a/crates/parser/test_files/error_recovery/items/impl_trait.snap
++++ b/crates/parser/test_files/error_recovery/items/impl_trait.snap
+@@ -118,7 +118,7 @@ Root@0..90
+               Ident@78..79 "E"
+         WhiteSpace@79..80 " "
+         Error@80..81
+-          InvalidToken@80..81 "@"
++          At@80..81 "@"
+         WhiteSpace@81..82 " "
+         ForKw@82..85 "for"
+         WhiteSpace@85..86 " "
+diff --git a/crates/parser/test_files/error_recovery/stmts/for_.snap b/crates/parser/test_files/error_recovery/stmts/for_.snap
+index 1ce65edae..8424150e6 100644
+--- a/crates/parser/test_files/error_recovery/stmts/for_.snap
++++ b/crates/parser/test_files/error_recovery/stmts/for_.snap
+@@ -51,7 +51,7 @@ Root@0..71
+           Path@37..37
+             PathSegment@37..37
+           Error@37..38
+-            InvalidToken@37..38 "@"
++            At@37..38 "@"
+         WhiteSpace@38..39 " "
+         InKw@39..41 "in"
+         WhiteSpace@41..42 " "
+@@ -71,7 +71,7 @@ Root@0..71
+           Path@54..54
+             PathSegment@54..54
+           Error@54..55
+-            InvalidToken@54..55 "@"
++            At@54..55 "@"
+         WhiteSpace@55..56 " "
+         InKw@56..58 "in"
+         WhiteSpace@58..59 " "
+diff --git a/crates/parser/test_files/error_recovery/stmts/loop_.snap b/crates/parser/test_files/error_recovery/stmts/loop_.snap
+index e4fbf14cb..5edd04708 100644
+--- a/crates/parser/test_files/error_recovery/stmts/loop_.snap
++++ b/crates/parser/test_files/error_recovery/stmts/loop_.snap
+@@ -8,7 +8,7 @@ Root@0..46
+     LoopKw@0..4 "loop"
+     WhiteSpace@4..5 " "
+     Error@5..6
+-      InvalidToken@5..6 "@"
++      At@5..6 "@"
+     WhiteSpace@6..7 " "
+     BlockExpr@7..9
+       LBrace@7..8 "{"
+diff --git a/crates/parser/test_files/error_recovery/stmts/while_.snap b/crates/parser/test_files/error_recovery/stmts/while_.snap
+index a14881637..c6531bebe 100644
+--- a/crates/parser/test_files/error_recovery/stmts/while_.snap
++++ b/crates/parser/test_files/error_recovery/stmts/while_.snap
+@@ -8,7 +8,7 @@ Root@0..56
+     WhileKw@0..5 "while"
+     WhiteSpace@5..6 " "
+     Error@6..7
+-      InvalidToken@6..7 "@"
++      At@6..7 "@"
+     WhiteSpace@7..8 " "
+     BlockExpr@8..10
+       LBrace@8..9 "{"
+diff --git a/newsfragments/2077.feature.md b/newsfragments/2077.feature.md
+new file mode 100644
+index 000000000..f60009b2e
+--- /dev/null
++++ b/newsfragments/2077.feature.md
+@@ -0,0 +1 @@
++Patterns can match ranges of integers: `lo..=hi`, `lo..hi`, `lo..` and `..=hi`, whose ends are integer or byte literals or constants, and a negative integer literal is a pattern too. `name @ pattern` binds what `pattern` matches to `name`, and an or-pattern whose alternatives all bind the same names binds them, as in `(x, 0) | (0, x)`. Exhaustiveness and reachability checks treat each integer type as the finite set of its values, so a `match` that covers every value of an integer type needs no `_` arm.

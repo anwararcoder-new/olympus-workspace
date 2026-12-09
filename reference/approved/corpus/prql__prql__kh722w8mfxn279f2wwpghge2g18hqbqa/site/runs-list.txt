@@ -1,0 +1,127 @@
+  Agent runs on v6
+
+  Run                               Agent       Status                Verdict                         Flags             Started            Finished
+  ────────────────────────────────  ──────────  ────────────────────  ──────────────────────────────  ────────────────  ─────────────────  ─────────────────
+  rd7dqfk66ex76ywnzywtvma4z58jtwc9  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd7eja66kkj54a1dh308rt6aj18jt8ty  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd7f80tf0ywey9nwwrebjh2hp98jtsy2  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd7f9a54z22h79ggs6qs4bxje98jtwqt  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd70srpcrvjyjbfkb8d8rw1mjs8jtdw3  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:26
+  rd78ygv0814867k3gnmwngahdn8jv16b  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd71ck1nfd64wyx76cnfawct3d8jvndd  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:26
+  rd781ehx2c9tgvxg2j644rvc9s8jvwgh  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:24
+  rd70hjnxp0v8k70j9dff6k5avs8jvaye  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:21
+  rd71cfzna33xjcjf1wnsqgymt58jv1vn  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:26
+  rd78p5gx8yp0a25cgyvptts5kn8jvmea  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd7bj1vya7xshp562tdw6jtp758jtz9r  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd78k49ckdbw7sjsypknn84br58jvavz  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd78jfvkja2ay1b30158sg1mwh8jv9cm  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd74tr3d1m24qw3xwabfxdbc6x8jtg7c  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:26
+  rd7dz5fpa1xnmync9zdeb29abh8jtrc9  Orion       ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd78gxkvmny3syzysfzbsjvm1d8jtbfj  Orion       ✓ completed           PASS_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:23
+  rd7679en3947m018zjyb4tbhgs8jtegz  Vega        ✓ completed           FAIL_VERIFIED                                     2026-11-24 19:17   2026-11-24 19:25
+  rd76npgrjgg1d7908m6xe6cd758jtyma  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:39
+  rd7f9n77jpfj1hqe6py5gtwqc98jvwzn  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:40
+  rd70r263v5jtcrmr354b77wgzs8jv1fb  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:38
+  rd7f0hj8y419947xwkg4nk70rx8jv8p0  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:41
+  rd7ax7d7va6dxntvwxw7cqs1an8jv8af  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:41
+  rd7ejk16zvkh4rtmzm6m463vqx8jtdmd  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:38
+  rd7ewr10089acs5c1kn76cpx118jthzs  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:40
+  rd7dzx9ccfachbxk7cqp8n1jkh8jvr6f  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:42
+  rd7d68sgpfhesgd77kcgn8n2c18jtrd9  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:37
+  rd7ep60chrxjr41yxt9ak2d7gs8jvg2y  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:39
+  rd73exfh51htn17b3z1t4gqjvd8jtrtd  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:36
+  rd7ffk6b8c65vhg477zhd6pay58jtdj9  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:35
+  rd79st5evyn99m1p5v0qmgw5ts8jvtxm  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:38
+  rd7fs3wc5qxyv98shf11fxnvk58jt9y0  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:39
+  rd75s6qyk4f4n9az0vyk1ptca18jtch3  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:38
+  rd79smmmejfv0nh7x36xwcsfv98jv86m  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:38
+  rd7b3q8cp0wsmnhkmr1m3dm7v58jtddz  Orion       ✓ completed           PASS_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:39
+  rd76yw231y1d2r2nvhx39gkw5n8jvf8z  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-24 15:33   2026-11-24 15:40
+  rd7apfedtajezrjn8h1fp1c97s8jrb32  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-23 17:24   2026-11-23 18:55
+  rd79hz8xvbwecv60dhxh79y7yn8js0cm  Orion       ✓ completed           PASS_VERIFIED                   stale             2026-11-23 15:27   2026-11-23 16:17
+  rd7aasdae0w4znft5k284g07sx8js44v  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-23 14:40   2026-11-23 15:20
+  rd77nrjzkt6phxb5ewrhtkpgzs8jr5vr  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-23 14:40   2026-11-23 15:23
+  rd75gwjh59s1y24ejn7ymjhy7d8js2yk  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-23 13:10   2026-11-23 13:54
+  rd79k1pdfjawfqph507jbgtcps8jp8ek  Orion       ✗ failed                                              stale,scratched   2026-11-22 06:42   2026-11-22 06:44
+  rd74g4h7s1nf3tnvjwdqk84kpn8jqtb9  Vega        ✗ failed                                              stale,scratched   2026-11-22 05:57   2026-11-22 06:44
+  rd713gk1f0ry42nk4t89dwjsad8jqwzh  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-22 05:57   2026-11-22 06:36
+  rd748ppa0k1ek5swrf7hy6zs5d8jmsqt  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-21 08:19   2026-11-21 09:35
+  rd70xs1dtqed6enq62gkgtfqg18jm2f7  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-21 08:19   2026-11-21 11:01
+  rd79e5y8w37ptd8zrm58en9fms8jnwj4  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-21 08:19   2026-11-21 09:20
+  rd765a9zzy864vwtn3zyk9gyk18jnf7z  Vega        ✓ completed           FAIL_VERIFIED                   stale             2026-11-21 08:19   2026-11-21 09:31
+  rd7254bechv3rtv9pnj0rv43y18jn6r6  Orion       ✗ failed                                              stale             2026-11-21 07:06   2026-11-21 11:53
+  rd7dcr3zz3cyyf1e3hmcee6ezx8jkejf  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-20 22:59   2026-11-20 23:45
+  rd7ahrsvdethca8evcrpjpj6658jj15x  Orion       ✗ failed                                              stale             2026-11-20 05:41   2026-11-20 10:30
+  rd764dbd3sa6t11493qhy0hgth8jkwht  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-20 05:41   2026-11-20 06:22
+  rd766yvh6mg0yqsjtx177fk5pn8jjcsh  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-20 03:46   2026-11-20 04:32
+  rd7ekp5t7b0jfev9kw4wm0c22n8jgnfv  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-19 18:06   2026-11-19 18:48
+  rd756vdadc2v9ze7keteg49c498jgwkm  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-19 17:08   2026-11-19 17:52
+  rd7av49tfcfb8fm8ak29ypsy758jh7q0  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-19 17:08   2026-11-19 17:46
+  rd768ddr1wa6nh248t8pp9br858jh43b  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-19 17:08   2026-11-19 18:02
+  rd7fj5c2z5d8pcd0j7s1zdvr498jhf5e  Orion       ✓ completed           FAIL_VERIFIED                   stale             2026-11-19 17:08   2026-11-19 17:46
+  rd73akmx9mrxrt7b1m0rsv87798jg7t4  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-19 06:05   2026-11-19 06:44
+  rd74sj3vzs44wf5np9c1ts5w7s8jg8vs  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-19 05:15   2026-11-19 05:50
+  rd70htzbxsgd7zvwkx6cds3n6n8jggtx  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-19 04:37   2026-11-19 05:13
+  rd70rx286z73etgkdx6g3hhj9d8jg2z9  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-19 04:37   2026-11-19 05:15
+  rd74gbps7gshf3d00km79h9yes8jgsdg  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-19 04:37   2026-11-19 05:13
+  rd744k0azt22s7rkw4sane2me98jhfa9  Orion       ✓ completed           FAIL_REGRESSION                 stale             2026-11-19 04:37   2026-11-19 05:11
+  rd78svrkhyrgyj6at47fkmzfhs8j36pn  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 14:21   2026-11-12 17:29
+  rd7aaf2qsnsswmkrb9cny5kk6h8j2cmf  Orion       ✓ completed           FAIL_WRONG_LOGIC                stale             2026-11-12 08:31   2026-11-12 09:48
+  rd7ev7x6pmj87jkjhtr39ycwk98j3vpq  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-12 08:31   2026-11-12 11:39
+  rd7ed3qns5n0pqjb8wrnjx94n58j3shd  Nova        ✓ completed           FAIL_STUCK_IN_LOOP              stale             2026-11-12 08:31   2026-11-12 11:39
+  rd710ye5bnyvjw5xk81bjwegcd8j32q3  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 04:49   2026-11-12 07:56
+  rd71am4k9gdaqsr51cve9nmwhn8j3760  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-12 04:49   2026-11-12 07:55
+  rd7epyaa4g507881052vd7wgax8j31p9  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-12 04:49   2026-11-12 07:54
+  rd708kq5nb2j553gbzgq6ztjw98j3da5  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 04:49   2026-11-12 06:13
+  rd7dk712hs24dzvgznrbqwettd8j2svn  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 04:49   2026-11-12 05:39
+  rd72v78dzadpzc8cec700f77d98j2abh  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 03:27   2026-11-12 04:27
+  rd78k4h7p20e5e91kjtytncewx8j3ef7  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 03:27   2026-11-12 04:36
+  rd73xb2hna46f5tw9kzv67c6218j3yzy  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-12 00:52   2026-11-12 01:58
+  rd77p3zkag1633vqggshmm6xp58j0tr5  Nova        ✗ failed                                              stale             2026-11-11 20:52   2026-11-11 23:58
+  rd79n38pexyyssfrb3nyf3gnrx8j043r  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-11 20:52   2026-11-11 23:58
+  rd787d9cnt16fbndgjzpw5f4qd8j0f9c  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-11 20:52   2026-11-11 23:58
+  rd71c9y96wjhdm1qz6srk2dp398j13wb  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:51
+  rd7dkt03c52wbb5xxdv4j97ffn8j0n14  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:42
+  rd758k7shfaje98w708m3ad4ds8j0a02  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:43
+  rd79dvc38093r5bk4tn2z55dgd8j0rdd  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:39
+  rd7a8wqe5n15p3rr4f4m2r0grd8j1nyp  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:22
+  rd76vj441v7b5sb2fnyyg9bmj98j07eg  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:19
+  rd79esg184esmms09h83qf7gn58j05rw  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:27
+  rd72240en3z59knabmn1m2fb518j1w3q  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-11 17:28   2026-11-11 18:43
+  rd7cx8xaqnf1m5hw433ez9mezn8j0aq7  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-11 17:28   2026-11-11 20:33
+  rd74qq7684pxfx1e97yc394yv18j05m0  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-11 17:28   2026-11-11 20:35
+  rd76gbg28r5bkcgznc7gmtjhjn8j020a  Nova        ✓ completed           FAIL_REGRESSION                 stale             2026-11-11 17:28   2026-11-11 20:37
+  rd799yk5kxkcv6jeysrrgnppqd8j01dc  Nova        ✓ completed           FAIL_EARLY_TERMINATION          stale             2026-11-11 17:28   2026-11-11 20:33
+  rd771p2mybw6rj448azgyevp0n8ht0wp  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:48   2026-11-08 07:42
+  rd75gahdz3tgf15k323rgzc5zh8htzqx  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:41
+  rd78f4bj9aw2w7wpjvb7n55sps8hvnzp  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7bk3cepkw6972whzp3fdfx798hvyfz  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:43
+  rd75an8vp111nbfa7aq3y2zkpx8hvgxy  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7ckfg0zd5kpappejz8vepkjh8htsrn  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7d8q67xfvmh2aqpsfgnhzh358htw54  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7fc8bjvp4q7j2b4bccs4kefs8hte03  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd70b3j8s0aef0cx7s4apqjcr98hvp7z  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7fjabmv2061yaavs9ekhbvyh8htqd3  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd7eb00t4yvmamgnv12795gjt58hv4ak  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:40
+  rd74b0dp2crmytbggn51k9yd9h8ht3t7  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:39
+  rd79yz3tzmgbk6bdg2n6t9gh318hvngw  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-08 06:33   2026-11-08 06:40
+  rd7217e5fk0jezyv29khknv21s8hs5s5  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 01:10
+  rd755sm7hpvb69hayae6sjtq9n8hsv4c  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 01:04
+  rd7fd28kbv9fgbgx037a1vq5rx8hs2rv  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 01:24
+  rd72t66dww7ne4d41c5awca5tx8hs8qa  Vega        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 01:17
+  rd7d0gw984s5b0bc2j7rmvv5r58hs4fp  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 00:40
+  rd7b62cv8b3ejg4vp4p60vy5qx8hsmf3  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 00:33
+  rd79av761zt6dm0zb5ftyxeb1s8hrwp0  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 00:45
+  rd76hr59zgyfk23m5cd8xhjsfx8hr3am  Orion       ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 00:56
+  rd7aqspjfektdfq1xz7md2caw98hrg8j  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 03:06
+  rd75tjp4waswek5d7a6majgvah8hr0rv  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 02:53
+  rd7fvaeqneresyh5bcwwbp3xcn8hrx4z  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 03:07
+  rd77yf7nz8zs22qcvr6dkanzhx8hsab2  Nova        ✓ completed           FAIL_MISSED_REQUIREMENT         stale             2026-11-07 23:59   2026-11-08 03:06
+  rd79k1pdfjawfqph507jbgtcps8jp8ek: Check could not complete. Please retry.
+  rd74g4h7s1nf3tnvjwdqk84kpn8jqtb9: Check could not complete. Please retry.
+  rd7254bechv3rtv9pnj0rv43y18jn6r6: Check could not complete. Please retry.
+  rd7ahrsvdethca8evcrpjpj6658jj15x: Check could not complete. Please retry.
+  rd77p3zkag1633vqggshmm6xp58j0tr5: Check could not complete. Please retry.
+
+  Download: shipd runs download kh722w8mfxn279f2wwpghge2g18hqbqa --run <Run> [--artifact trajectory|workspaceDiff|solutionPatch|testLog|junitBaselineXml|junitNewXml|evalResult] -d <dir>

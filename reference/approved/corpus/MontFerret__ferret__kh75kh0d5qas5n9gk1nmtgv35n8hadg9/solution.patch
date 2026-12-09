@@ -1,0 +1,1510 @@
+diff --git a/docs/maintainers/architecture/debugger.md b/docs/maintainers/architecture/debugger.md
+index 73d1c175..6121b14b 100644
+--- a/docs/maintainers/architecture/debugger.md
++++ b/docs/maintainers/architecture/debugger.md
+@@ -155,6 +155,24 @@ frame bindings and supports the documented expression subset; calls, mutation,
+ queries, async/event behavior, and full collection execution remain outside the
+ debug evaluator.
+ 
++`Session.Invoke` is the exception: the same subset plus calls to the query's
++functions, the `LENGTH`/`TYPENAME`/`WAIT` built-ins, and host functions, all
++resolved before any runs as the compiler would resolve them where the frame is
++paused (`vm.DebugInvoker`). Debug builds record the USE aliases, each
++function's declaring function, captures, and the captured outer bindings in
++scope where it is declared (`Metadata.DebugFunctions`), and, per debug point,
++the captured bindings in scope (`DebugPoint.Captured`). A call is refused where
++the paused function could not pass one of its captures. A capture
++is read from the nearest frame running its declaring function. Debug builds
++also pass a captured VAR in its cell to the functions that only read it when
++some function reassigns it, so running functions see assignments a call makes;
++a VAR no function reassigns stays a value, since nothing a call runs can change
++it. Only debug builds pay for this: the per-point capture lists and the cell
++reads of reassigned captured VARs. Other builds are unchanged. A call
++runs on its own call stack above the paused state with source points ignored,
++so failures cannot reach recovery in the paused frames, and the paused
++registers, frames, and failure state are restored afterwards. Effects stay.
++
+ Formatting limits bound depth, item count, and rendered bytes. Expansion should
+ be deterministic and must not mutate the live paused value.
+ 
+diff --git a/pkg/bytecode/internal/persist/frame.go b/pkg/bytecode/internal/persist/frame.go
+index ac3f1d71..7dd76b8a 100644
+--- a/pkg/bytecode/internal/persist/frame.go
++++ b/pkg/bytecode/internal/persist/frame.go
+@@ -2,6 +2,8 @@ package persist
+ 
+ import (
+ 	"fmt"
++	"maps"
++	"slices"
+ 	"sort"
+ 	"strconv"
+ 	"time"
+@@ -84,18 +86,40 @@ type (
+ 		MatchFailTargets       []int                `json:"matchFailTargets,omitempty" msgpack:"matchFailTargets,omitempty"`
+ 		DebugSpans             []SpanFrame          `json:"debugSpans,omitempty" msgpack:"debugSpans,omitempty"`
+ 		DebugPoints            []DebugPointFrame    `json:"debugPoints,omitempty" msgpack:"debugPoints,omitempty"`
++		DebugAliases           []DebugAliasFrame    `json:"debugAliases,omitempty" msgpack:"debugAliases,omitempty"`
++		DebugFunctions         []DebugFunctionFrame `json:"debugFunctions,omitempty" msgpack:"debugFunctions,omitempty"`
+ 		OptimizationLevel      int                  `json:"optimizationLevel" msgpack:"optimizationLevel"`
+ 	}
+ 
+ 	DebugBindingFrame struct {
+ 		Name     string `json:"name" msgpack:"name"`
+ 		Register int64  `json:"register" msgpack:"register"`
++		ID       int    `json:"id,omitempty" msgpack:"id,omitempty"`
+ 		Mutable  bool   `json:"mutable,omitempty" msgpack:"mutable,omitempty"`
+ 		Cell     bool   `json:"cell,omitempty" msgpack:"cell,omitempty"`
+ 	}
+ 
++	// DebugAliasFrame is one USE alias; frames list them sorted by name.
++	DebugAliasFrame struct {
++		Name   string `json:"name" msgpack:"name"`
++		Target string `json:"target" msgpack:"target"`
++	}
++
++	DebugFunctionFrame struct {
++		Captures []DebugCaptureFrame `json:"captures,omitempty" msgpack:"captures,omitempty"`
++		Visible  []int               `json:"visible,omitempty" msgpack:"visible,omitempty"`
++		Scope    int                 `json:"scope" msgpack:"scope"`
++	}
++
++	DebugCaptureFrame struct {
++		Name  string `json:"name" msgpack:"name"`
++		ID    int    `json:"id" msgpack:"id"`
++		Owner int    `json:"owner" msgpack:"owner"`
++	}
++
+ 	DebugPointFrame struct {
+ 		Bindings   []DebugBindingFrame `json:"bindings,omitempty" msgpack:"bindings,omitempty"`
++		Captured   []DebugBindingFrame `json:"captured,omitempty" msgpack:"captured,omitempty"`
+ 		Span       SpanFrame           `json:"span" msgpack:"span"`
+ 		ID         int                 `json:"id" msgpack:"id"`
+ 		PC         int                 `json:"pc" msgpack:"pc"`
+@@ -220,6 +244,11 @@ func FromProgram(program *bytecode.Program) (ProgramFrame, error) {
+ 			}
+ 		}
+ 
++		var captured []DebugBindingFrame
++		for _, binding := range point.Captured {
++			captured = append(captured, DebugBindingFrame{Name: binding.Name, Register: int64(binding.Register), ID: binding.ID})
++		}
++
+ 		debugPoints[i] = DebugPointFrame{
+ 			ID:         int(point.ID),
+ 			PC:         point.PC,
+@@ -227,9 +256,20 @@ func FromProgram(program *bytecode.Program) (ProgramFrame, error) {
+ 			Kind:       int(point.Kind),
+ 			Span:       SpanFrame{Start: point.Span.Start, End: point.Span.End},
+ 			Bindings:   bindings,
++			Captured:   captured,
+ 		}
+ 	}
+ 
++	var debugFunctions []DebugFunctionFrame
++	for _, fn := range program.Metadata.DebugFunctions {
++		var captures []DebugCaptureFrame
++		for _, capture := range fn.Captures {
++			captures = append(captures, DebugCaptureFrame{Name: capture.Name, ID: capture.ID, Owner: int(capture.Owner)})
++		}
++
++		debugFunctions = append(debugFunctions, DebugFunctionFrame{Captures: captures, Visible: slices.Clone(fn.Visible), Scope: int(fn.Scope)})
++	}
++
+ 	callArgumentSpans := make([][]SpanFrame, len(program.Metadata.CallArgumentSpans))
+ 	for i, spans := range program.Metadata.CallArgumentSpans {
+ 		if len(spans) == 0 {
+@@ -294,6 +334,8 @@ func FromProgram(program *bytecode.Program) (ProgramFrame, error) {
+ 			MatchFailTargets:       append([]int(nil), program.Metadata.MatchFailTargets...),
+ 			DebugSpans:             debugSpans,
+ 			DebugPoints:            debugPoints,
++			DebugFunctions:         debugFunctions,
++			DebugAliases:           debugAliasFrames(program.Metadata.DebugAliases),
+ 			OptimizationLevel:      program.Metadata.OptimizationLevel,
+ 		},
+ 		Source: source,
+@@ -411,6 +453,16 @@ func ToProgram(frame ProgramFrame) (*bytecode.Program, error) {
+ 			}
+ 		}
+ 
++		var captured []bytecode.DebugBinding
++		for j, binding := range point.Captured {
++			op, err := decodeInstructionOperand(binding.Register)
++			if err != nil {
++				return nil, fmt.Errorf("decode debug point %d captured binding %d: %w", i, j, err)
++			}
++
++			captured = append(captured, bytecode.DebugBinding{Name: binding.Name, Register: op, ID: binding.ID})
++		}
++
+ 		debugPoints[i] = bytecode.DebugPoint{
+ 			ID:         bytecode.DebugPointID(point.ID),
+ 			PC:         point.PC,
+@@ -418,7 +470,18 @@ func ToProgram(frame ProgramFrame) (*bytecode.Program, error) {
+ 			Kind:       bytecode.DebugPointKind(point.Kind),
+ 			Span:       source.Span{Start: point.Span.Start, End: point.Span.End},
+ 			Bindings:   bindings,
++			Captured:   captured,
++		}
++	}
++
++	var debugFunctions []bytecode.DebugFunction
++	for _, fn := range frame.Metadata.DebugFunctions {
++		var captures []bytecode.DebugCapture
++		for _, capture := range fn.Captures {
++			captures = append(captures, bytecode.DebugCapture{Name: capture.Name, ID: capture.ID, Owner: bytecode.FunctionID(capture.Owner)})
+ 		}
++
++		debugFunctions = append(debugFunctions, bytecode.DebugFunction{Captures: captures, Visible: slices.Clone(fn.Visible), Scope: bytecode.FunctionID(fn.Scope)})
+ 	}
+ 
+ 	callArgumentSpans := make([][]source.Span, len(frame.Metadata.CallArgumentSpans))
+@@ -473,6 +536,8 @@ func ToProgram(frame ProgramFrame) (*bytecode.Program, error) {
+ 			MatchFailTargets:       append([]int(nil), frame.Metadata.MatchFailTargets...),
+ 			DebugSpans:             debugSpans,
+ 			DebugPoints:            debugPoints,
++			DebugFunctions:         debugFunctions,
++			DebugAliases:           debugAliasMap(frame.Metadata.DebugAliases),
+ 			OptimizationLevel:      frame.Metadata.OptimizationLevel,
+ 		},
+ 		ISAVersion: *frame.ISAVersion,
+@@ -597,3 +662,27 @@ func decodeConstant(value ConstantFrame) (runtime.Value, error) {
+ 		return nil, fmt.Errorf("%w: unsupported constant type %q", bytecode.ErrInvalidConstant, value.Type)
+ 	}
+ }
++
++// debugAliasFrames lists aliases sorted by name, so equal programs encode to
++// the same bytes.
++func debugAliasFrames(aliases map[string]string) []DebugAliasFrame {
++	var out []DebugAliasFrame
++	for _, name := range slices.Sorted(maps.Keys(aliases)) {
++		out = append(out, DebugAliasFrame{Name: name, Target: aliases[name]})
++	}
++
++	return out
++}
++
++func debugAliasMap(frames []DebugAliasFrame) map[string]string {
++	var out map[string]string
++	for _, alias := range frames {
++		if out == nil {
++			out = make(map[string]string, len(frames))
++		}
++
++		out[alias.Name] = alias.Target
++	}
++
++	return out
++}
+diff --git a/pkg/bytecode/program.go b/pkg/bytecode/program.go
+index 56b0be14..0b526dac 100644
+--- a/pkg/bytecode/program.go
++++ b/pkg/bytecode/program.go
+@@ -31,21 +31,28 @@ type (
+ 		MatchFailTargets       []int           `json:"matchFailTargets,omitempty"`
+ 		DebugSpans             []source.Span   `json:"debugSpans"`
+ 		DebugPoints            []DebugPoint    `json:"debugPoints,omitempty"`
+-		OptimizationLevel      int             `json:"optimizationLevel"`
++		// Debug builds record the USE aliases and one DebugFunction per
++		// user-defined function, indexed by function ID.
++		DebugAliases      map[string]string `json:"debugAliases,omitempty"`
++		DebugFunctions    []DebugFunction   `json:"debugFunctions,omitempty"`
++		OptimizationLevel int               `json:"optimizationLevel"`
+ 	}
+ 
+ 	// DebugBinding records one source-visible binding at a logical debug point.
+ 	DebugBinding struct {
+ 		Name     string  `json:"name"`
+ 		Register Operand `json:"register"`
++		ID       int     `json:"id,omitempty"` // declaration identity, set in DebugPoint.Captured
+ 		Mutable  bool    `json:"mutable,omitempty"`
+ 		Cell     bool    `json:"cell,omitempty"`
+ 	}
+ 
+ 	// DebugPoint identifies an executable logical source location and the
+-	// bindings visible before it executes.
++	// bindings visible before it executes. Captured lists the bindings its
++	// function has declared there that functions capture, shadowed ones too.
+ 	DebugPoint struct {
+ 		Bindings   []DebugBinding `json:"bindings,omitempty"`
++		Captured   []DebugBinding `json:"captured,omitempty"`
+ 		Span       source.Span    `json:"span"`
+ 		ID         DebugPointID   `json:"id"`
+ 		PC         int            `json:"pc"`
+@@ -53,6 +60,25 @@ type (
+ 		Kind       DebugPointKind `json:"kind,omitempty"`
+ 	}
+ 
++	// DebugFunction describes the function whose body declares a user-defined
++	// function, or NoFunction, and the outer bindings its calls pass after the
++	// arguments. Debug builds pass a captured VAR in its cell. Visible lists
++	// the captured bindings of enclosing functions in scope where it is
++	// declared: calls inside it can pass only those and its own.
++	DebugFunction struct {
++		Captures []DebugCapture `json:"captures,omitempty"`
++		Visible  []int          `json:"visible,omitempty"`
++		Scope    FunctionID     `json:"scope"`
++	}
++
++	// DebugCapture identifies a captured binding and the function that
++	// declares it, or NoFunction for the top level.
++	DebugCapture struct {
++		Name  string     `json:"name"`
++		ID    int        `json:"id"`
++		Owner FunctionID `json:"owner"`
++	}
++
+ 	Program struct {
+ 		Functions  Functions
+ 		Bytecode   []Instruction
+diff --git a/pkg/bytecode/validation.go b/pkg/bytecode/validation.go
+index 8250dc3e..d0de9f14 100644
+--- a/pkg/bytecode/validation.go
++++ b/pkg/bytecode/validation.go
+@@ -191,19 +191,34 @@ func validateMetadata(program *Program) error {
+ 			return fmt.Errorf("%w: debug point %d has invalid span", ErrInvalidProgram, i)
+ 		}
+ 
+-		for _, binding := range point.Bindings {
+-			if binding.Name == "" {
+-				return fmt.Errorf("%w: debug point %d has empty binding name", ErrInvalidProgram, i)
+-			}
++		for _, bindings := range [...][]DebugBinding{point.Bindings, point.Captured} {
++			for _, binding := range bindings {
++				if binding.Name == "" {
++					return fmt.Errorf("%w: debug point %d has empty binding name", ErrInvalidProgram, i)
++				}
+ 
+-			if !binding.Register.IsRegister() || binding.Register.Register() >= program.Registers {
+-				return fmt.Errorf("%w: debug point %d binding %q has invalid register %s", ErrInvalidProgram, i, binding.Name, binding.Register)
++				if !binding.Register.IsRegister() || binding.Register.Register() >= program.Registers {
++					return fmt.Errorf("%w: debug point %d binding %q has invalid register %s", ErrInvalidProgram, i, binding.Name, binding.Register)
++				}
+ 			}
+ 		}
+ 
+ 		lastDebugPC = point.PC
+ 	}
+ 
++	if functions := program.Metadata.DebugFunctions; len(functions) > 0 {
++		if len(functions) != len(program.Functions.UserDefined) {
++			return fmt.Errorf("%w: debug function metadata length %d does not match function count %d", ErrInvalidProgram, len(functions), len(program.Functions.UserDefined))
++		}
++
++		// A function is declared after the one whose body declares it.
++		for id, fn := range functions {
++			if fn.Scope != NoFunction && (fn.Scope < 0 || int(fn.Scope) >= id) {
++				return fmt.Errorf("%w: debug function %d has invalid scope %d", ErrInvalidProgram, id, fn.Scope)
++			}
++		}
++	}
++
+ 	for pc, inst := range program.Bytecode {
+ 		if inst.Opcode != OpSourcePoint {
+ 			continue
+diff --git a/pkg/compiler/internal/capture_analyzer.go b/pkg/compiler/internal/capture_analyzer.go
+index 1647ee2c..594e25bd 100644
+--- a/pkg/compiler/internal/capture_analyzer.go
++++ b/pkg/compiler/internal/capture_analyzer.go
+@@ -1,8 +1,11 @@
+ package internal
+ 
+ import (
++	"slices"
++
+ 	"github.com/antlr4-go/antlr/v4"
+ 
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
+ 	"github.com/MontFerret/ferret/v2/pkg/compiler/internal/core"
+ 	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
+ )
+@@ -12,6 +15,9 @@ type CaptureAnalyzer struct {
+ 	bindings *BindingCompiler
+ 	calls    *CallResolver
+ 	states   map[*core.UDFInfo]*udfCaptureState
++	// varReads are, in debug builds, the declarations of the VARs functions
++	// read without reassigning them (see passReassignedVarCells).
++	varReads map[core.BindingID]antlr.ParserRuleContext
+ }
+ 
+ func NewCaptureAnalyzer(ctx *CompilationSession) *CaptureAnalyzer {
+@@ -54,6 +60,7 @@ func (c *CaptureAnalyzer) AnalyzeProgram(body *fql.BodyContext) {
+ 	}
+ 
+ 	c.collectCallGraph()
++	c.passReassignedVarCells()
+ 	c.propagateCallCaptures()
+ 	c.publishCaptures()
+ }
+@@ -392,7 +399,7 @@ func (c *CaptureAnalyzer) collectVariable(
+ 	addUDFCapture(state.captures, &state.order, core.UDFCapture{
+ 		ID:      binding.ID,
+ 		Name:    binding.Name,
+-		Storage: core.BindingStorageValue,
++		Storage: c.readStorage(binding),
+ 		Visible: true,
+ 	})
+ }
+@@ -429,7 +436,7 @@ func (c *CaptureAnalyzer) collectAssignment(
+ 		addUDFCapture(state.captures, &state.order, core.UDFCapture{
+ 			ID:      binding.ID,
+ 			Name:    binding.Name,
+-			Storage: core.BindingStorageValue,
++			Storage: c.readStorage(binding),
+ 			Visible: true,
+ 		})
+ 
+@@ -454,6 +461,45 @@ func (c *CaptureAnalyzer) collectAssignment(
+ 	})
+ }
+ 
++// readStorage passes a binding the function does not reassign by value. Debug
++// builds remember the VARs read this way (see passReassignedVarCells).
++func (c *CaptureAnalyzer) readStorage(binding captureBindingInfo) core.BindingStorage {
++	if binding.Mutable && binding.Decl != nil && c.ctx.Program.DebugInfo {
++		if c.varReads == nil {
++			c.varReads = make(map[core.BindingID]antlr.ParserRuleContext)
++		}
++
++		c.varReads[binding.ID] = binding.Decl
++	}
++
++	return core.BindingStorageValue
++}
++
++// passReassignedVarCells makes debug builds pass a VAR that some function
++// reassigns in its cell to the functions that only read it, so a running
++// function sees an assignment a debugger call makes. Only a function can
++// reassign a VAR while another one runs, so a VAR no function reassigns stays a
++// value. It runs before captures are propagated to callers, which then pass
++// the cell too.
++func (c *CaptureAnalyzer) passReassignedVarCells() {
++	if len(c.varReads) == 0 {
++		return
++	}
++
++	for _, state := range c.states {
++		for id, capture := range state.captures {
++			decl, read := c.varReads[id]
++			if !read || capture.Storage == core.BindingStorageCell || !c.bindings.IsPromotedDeclaration(decl) {
++				continue
++			}
++
++			capture.Storage = core.BindingStorageCell
++			capture.Mutable = true
++			state.captures[id] = capture
++		}
++	}
++}
++
+ func (c *CaptureAnalyzer) collectCallGraph() {
+ 	if c == nil || c.ctx == nil || c.ctx.Program.UDFs == nil || c.calls == nil {
+ 		return
+@@ -541,6 +587,13 @@ func (c *CaptureAnalyzer) publishCaptures() {
+ 		return
+ 	}
+ 
++	owners := make(map[core.BindingID]bytecode.FunctionID)
++	for fn, state := range c.states {
++		for id := range state.owned {
++			owners[id] = fn.ID
++		}
++	}
++
+ 	for _, fn := range c.ctx.Program.UDFs.Functions {
+ 		state := c.states[fn]
+ 		if fn == nil || state == nil {
+@@ -548,5 +601,39 @@ func (c *CaptureAnalyzer) publishCaptures() {
+ 		}
+ 
+ 		fn.Captures = orderedUDFCaptures(state.captures, state.order)
++
++		for i := range fn.Captures {
++			owner, ok := owners[fn.Captures[i].ID]
++			if !ok {
++				owner = bytecode.NoFunction
++			}
++
++			fn.Captures[i].Owner = owner
++		}
++	}
++
++	if !c.ctx.Program.DebugInfo {
++		return
++	}
++
++	c.ctx.Program.UDFs.IndexOwnedCaptures()
++
++	captured := make(map[core.BindingID]struct{})
++	for _, fn := range c.ctx.Program.UDFs.Functions {
++		for _, capture := range fn.Captures {
++			captured[capture.ID] = struct{}{}
++		}
++	}
++
++	// Calls inside a function can pass only the outer bindings in scope where
++	// it is declared, so debugger calls are refused where the query's would be.
++	for fn, state := range c.states {
++		for id := range state.outer {
++			if _, ok := captured[id]; ok {
++				fn.Visible = append(fn.Visible, id)
++			}
++		}
++
++		slices.Sort(fn.Visible)
+ 	}
+ }
+diff --git a/pkg/compiler/internal/core/symbols.go b/pkg/compiler/internal/core/symbols.go
+index 60862e55..82f10047 100644
+--- a/pkg/compiler/internal/core/symbols.go
++++ b/pkg/compiler/internal/core/symbols.go
+@@ -403,6 +403,19 @@ func (st *SymbolTable) ResolveBindingByID(id BindingID) (*Variable, bool) {
+ 	return nil, false
+ }
+ 
++// VisitBindings calls visit for every binding in scope, in the order
++// ResolveBindingByID looks at them: the innermost local first, then the
++// globals.
++func (st *SymbolTable) VisitBindings(visit func(*Variable)) {
++	for i := len(st.locals) - 1; i >= 0; i-- {
++		visit(st.locals[i])
++	}
++
++	for _, binding := range st.globals {
++		visit(binding)
++	}
++}
++
+ func (st *SymbolTable) Lookup(name string) (*Variable, bool) {
+ 	return st.ResolveBinding(name)
+ }
+diff --git a/pkg/compiler/internal/core/udf.go b/pkg/compiler/internal/core/udf.go
+index 4214fd97..5a61d251 100644
+--- a/pkg/compiler/internal/core/udf.go
++++ b/pkg/compiler/internal/core/udf.go
+@@ -15,13 +15,20 @@ type (
+ 		Name    string
+ 		ID      BindingID
+ 		Storage BindingStorage
++		// Owner is the function that declares the binding, or bytecode.NoFunction.
++		Owner   bytecode.FunctionID
+ 		Mutable bool
+ 		Visible bool
+ 	}
+ 
+ 	UDFTable struct {
+ 		GlobalScope *UDFScope
+-		Functions   []*UDFInfo
++		// owned lists, for each function, the distinct bindings it declares
++		// that some function captures, and ownedAt the position of each in its
++		// function's list (see IndexOwnedCaptures).
++		owned     map[bytecode.FunctionID][]BindingID
++		ownedAt   map[BindingID]int
++		Functions []*UDFInfo
+ 	}
+ 
+ 	UDFScope struct {
+@@ -38,6 +45,7 @@ type (
+ 		DisplayName string
+ 		Params      []UDFParam
+ 		Captures    []UDFCapture
++		Visible     []BindingID // debug builds: captured outer bindings in scope at the declaration
+ 		ID          bytecode.FunctionID
+ 		Entry       int
+ 		Registers   int
+@@ -81,6 +89,76 @@ func (t *UDFTable) Metadata() []bytecode.UDF {
+ 	return out
+ }
+ 
++// IndexOwnedCaptures records, once the captures and their owners are known,
++// the distinct captured bindings each function declares, in capture order.
++func (t *UDFTable) IndexOwnedCaptures() {
++	t.owned = make(map[bytecode.FunctionID][]BindingID)
++	t.ownedAt = make(map[BindingID]int)
++
++	for _, fn := range t.Functions {
++		for _, capture := range fn.Captures {
++			if _, dup := t.ownedAt[capture.ID]; dup {
++				continue
++			}
++
++			t.ownedAt[capture.ID] = len(t.owned[capture.Owner])
++			t.owned[capture.Owner] = append(t.owned[capture.Owner], capture.ID)
++		}
++	}
++}
++
++// OwnedCaptures returns the distinct bindings owner declares that some function
++// captures, as indexed by IndexOwnedCaptures.
++func (t *UDFTable) OwnedCaptures(owner bytecode.FunctionID) []BindingID {
++	if t == nil {
++		return nil
++	}
++
++	return t.owned[owner]
++}
++
++// OwnedCaptureAt returns the position of id in its owner's OwnedCaptures.
++func (t *UDFTable) OwnedCaptureAt(id BindingID) (int, bool) {
++	at, ok := t.ownedAt[id]
++
++	return at, ok
++}
++
++// DebugMetadata describes, in Metadata order, the function whose body declares
++// each function and the captures its callers pass.
++func (t *UDFTable) DebugMetadata() []bytecode.DebugFunction {
++	if t == nil {
++		return nil
++	}
++
++	var out []bytecode.DebugFunction
++
++	declaring := make(map[*UDFScope]bytecode.FunctionID, len(t.Functions))
++	for _, parent := range t.Functions {
++		declaring[parent.BodyScope] = parent.ID
++	}
++
++	for _, fn := range t.Functions {
++		entry := bytecode.DebugFunction{Scope: bytecode.NoFunction}
++
++		if id, ok := declaring[fn.Scope]; ok {
++			entry.Scope = id
++		}
++
++		for _, capture := range fn.Captures {
++			entry.Captures = append(entry.Captures, bytecode.DebugCapture{Name: capture.Name, ID: int(capture.ID), Owner: capture.Owner})
++		}
++
++		for _, id := range fn.Visible {
++			entry.Visible = append(entry.Visible, int(id))
++		}
++
++		out = append(out, entry)
++	}
++
++	return out
++}
++
+ func (t *UDFTable) Resolve(name string, scope *UDFScope) (*UDFInfo, bool) {
+ 	if scope == nil {
+ 		return nil, false
+diff --git a/pkg/compiler/internal/debug_point.go b/pkg/compiler/internal/debug_point.go
+index 9b31c6ca..60286463 100644
+--- a/pkg/compiler/internal/debug_point.go
++++ b/pkg/compiler/internal/debug_point.go
+@@ -63,6 +63,7 @@ func (c *CompilationSession) withDebugPointKind(
+ 		Kind:       kind,
+ 		Span:       span,
+ 		Bindings:   bindings,
++		Captured:   c.debugCaptured(),
+ 	})
+ 
+ 	c.Program.Emitter.WithSpan(span, func() {
+@@ -76,3 +77,37 @@ func (c *CompilationSession) withDebugPointKind(
+ 		c.Program.DebugPoints = c.Program.DebugPoints[:len(c.Program.DebugPoints)-1]
+ 	}
+ }
++
++// debugCaptured lists the bindings in scope that the current function declares
++// and some function captures, so a debugger call can pass them as call
++// lowering at this location would.
++func (c *CompilationSession) debugCaptured() []bytecode.DebugBinding {
++	// Only the bindings this function declares can be captured from here, and
++	// the table lists each of them once.
++	owned := c.Program.UDFs.OwnedCaptures(c.Function.FunctionID)
++	if len(owned) == 0 {
++		return nil
++	}
++
++	// One pass over the bindings in scope finds every owned one that is
++	// declared by now. A binding owned by another function, such as a capture
++	// passed into this one, has its position in that function's list.
++	inScope := make([]*core.Variable, len(owned))
++
++	c.Function.Symbols.VisitBindings(func(binding *core.Variable) {
++		at, ok := c.Program.UDFs.OwnedCaptureAt(binding.ID)
++		if ok && at < len(owned) && owned[at] == binding.ID && inScope[at] == nil {
++			inScope[at] = binding
++		}
++	})
++
++	var out []bytecode.DebugBinding
++
++	for _, binding := range inScope {
++		if binding != nil {
++			out = append(out, bytecode.DebugBinding{Name: binding.Name, Register: binding.Register, ID: int(binding.ID)})
++		}
++	}
++
++	return out
++}
+diff --git a/pkg/compiler/program_build.go b/pkg/compiler/program_build.go
+index 453c7a34..705dd5b7 100644
+--- a/pkg/compiler/program_build.go
++++ b/pkg/compiler/program_build.go
+@@ -7,12 +7,24 @@ import (
+ )
+ 
+ func buildProgram(visitor *Visitor, src source.Source, level optimization.Level) (*bytecode.Program, error) {
+-	var udfs []bytecode.UDF
++	var (
++		udfs           []bytecode.UDF
++		debugFunctions []bytecode.DebugFunction
++		debugAliases   map[string]string
++	)
+ 
+ 	if visitor.Session.Program.UDFs != nil {
+ 		udfs = visitor.Session.Program.UDFs.Metadata()
+ 	}
+ 
++	if visitor.Session.Program.DebugInfo {
++		debugFunctions = visitor.Session.Program.UDFs.DebugMetadata()
++
++		if len(visitor.Session.Program.UseAliases) > 0 {
++			debugAliases = visitor.Session.Program.UseAliases
++		}
++	}
++
+ 	registers := visitor.Session.Function.Registers.Size()
+ 
+ 	for _, udf := range udfs {
+@@ -36,6 +48,8 @@ func buildProgram(visitor *Visitor, src source.Source, level optimization.Level)
+ 			MatchFailTargets:       visitor.Session.Program.Emitter.MatchFailTargets(),
+ 			DebugSpans:             visitor.Session.Program.Emitter.Spans(),
+ 			DebugPoints:            visitor.Session.Program.DebugPoints,
++			DebugFunctions:         debugFunctions,
++			DebugAliases:           debugAliases,
+ 			Labels:                 visitor.Session.Program.Emitter.Labels(),
+ 		},
+ 		Source:     src,
+diff --git a/pkg/debugger/eval.go b/pkg/debugger/eval.go
+index 48b0c1b7..3300af1c 100644
+--- a/pkg/debugger/eval.go
++++ b/pkg/debugger/eval.go
+@@ -7,6 +7,8 @@ import (
+ 	"strconv"
+ 	"strings"
+ 
++	"github.com/antlr4-go/antlr/v4"
++
+ 	"github.com/MontFerret/ferret/v2/pkg/internal/operator"
+ 	"github.com/MontFerret/ferret/v2/pkg/parser"
+ 	"github.com/MontFerret/ferret/v2/pkg/parser/fql"
+@@ -41,6 +43,24 @@ func evaluateExpression(ctx context.Context, text string, scope evalScope) (runt
+ 		return nil, runtime.Error(runtime.ErrInvalidArgument, "debug expression contains unsupported trailing input")
+ 	}
+ 
++	if scope.resolve != nil {
++		if err := resolveDebugCalls(expr, scope.resolve); err != nil {
++			return nil, err
++		}
++
++		// A dry pass over the whole expression, which makes no call and
++		// applies no operator, rejects what is not supported before any call runs.
++		dry := scope
++		dry.check = true
++		dry.call = func(context.Context, string, []runtime.Value) (runtime.Value, error) {
++			return runtime.None, nil
++		}
++
++		if _, err := evalDebugExpression(ctx, expr, dry); err != nil {
++			return nil, err
++		}
++	}
++
+ 	return evalDebugExpression(ctx, expr, scope)
+ }
+ 
+@@ -57,8 +77,8 @@ func evalDebugExpression(ctx context.Context, expr fql.IExpressionContext, scope
+ 
+ 	if node.UnaryOperator() != nil {
+ 		value, err := evalDebugExpression(ctx, node.GetRight(), scope)
+-		if err != nil {
+-			return nil, err
++		if err != nil || scope.check {
++			return runtime.None, err
+ 		}
+ 
+ 		return evalDebugUnary(node.UnaryOperator().GetText(), value, scope.values)
+@@ -70,6 +90,10 @@ func evalDebugExpression(ctx context.Context, expr fql.IExpressionContext, scope
+ 			return nil, err
+ 		}
+ 
++		if scope.check {
++			return evalDebugDry(ctx, scope, node.GetRight())
++		}
++
+ 		if left != runtime.None {
+ 			return left, nil
+ 		}
+@@ -83,6 +107,10 @@ func evalDebugExpression(ctx context.Context, expr fql.IExpressionContext, scope
+ 			return nil, err
+ 		}
+ 
++		if scope.check {
++			return evalDebugDry(ctx, scope, node.GetRight())
++		}
++
+ 		op := ""
+ 		if node.LogicalAndOperator() != nil {
+ 			op = node.LogicalAndOperator().GetText()
+@@ -124,12 +152,21 @@ func evalDebugExpression(ctx context.Context, expr fql.IExpressionContext, scope
+ 			return nil, err
+ 		}
+ 
++		if scope.check {
++			return evalDebugDry(ctx, scope, node.GetOnTrue(), node.GetOnFalse())
++		}
++
+ 		ok, isBool := condition.(runtime.Boolean)
+ 		if !isBool {
+ 			return nil, debugEvalTypeError(condition, runtime.TypeBoolean.Name(), scope.values)
+ 		}
+ 
+-		if ok && node.GetOnTrue() != nil {
++		if ok {
++			// `a ? : b` gives a itself when it is true.
++			if node.GetOnTrue() == nil {
++				return condition, nil
++			}
++
+ 			return evalDebugExpression(ctx, node.GetOnTrue(), scope)
+ 		}
+ 
+@@ -160,8 +197,8 @@ func evalDebugPredicate(ctx context.Context, predicate fql.IPredicateContext, sc
+ 		}
+ 
+ 		right, err := evalDebugPredicate(ctx, node.GetRight(), scope)
+-		if err != nil {
+-			return nil, err
++		if err != nil || scope.check {
++			return runtime.None, err
+ 		}
+ 
+ 		return evalDebugComparison(ctx, node.EqualityOperator().GetText(), left, right)
+@@ -196,6 +233,10 @@ func evalDebugAtom(ctx context.Context, atom fql.IExpressionAtomContext, scope e
+ 			return nil, unsupportedDebugExpression(atom)
+ 		}
+ 
++		if scope.check {
++			return runtime.None, nil
++		}
++
+ 		return evalDebugArithmetic(ctx, op, left, right)
+ 	}
+ 
+@@ -222,6 +263,13 @@ func evalDebugAtom(ctx context.Context, atom fql.IExpressionAtomContext, scope e
+ 		return evalDebugMember(ctx, node.MemberExpression(), scope)
+ 	case node.Expression() != nil && node.ForExpression() == nil && node.WaitForExpression() == nil && node.ErrorOperator() == nil && node.RecoveryTails() == nil:
+ 		return evalDebugExpression(ctx, node.Expression(), scope)
++	case node.FunctionCallExpression() != nil && scope.call != nil:
++		call := node.FunctionCallExpression()
++		if call.ErrorOperator() != nil || call.RecoveryTails() != nil {
++			return nil, unsupportedDebugExpression(atom)
++		}
++
++		return evalDebugCall(ctx, call.FunctionCall(), scope)
+ 	default:
+ 		return nil, unsupportedDebugExpression(atom)
+ 	}
+@@ -256,6 +304,8 @@ func evalDebugMember(ctx context.Context, member fql.IMemberExpressionContext, s
+ 		}
+ 	case source.Expression() != nil:
+ 		value, err = evalDebugExpression(ctx, source.Expression(), scope)
++	case source.FunctionCall() != nil && scope.call != nil:
++		value, err = evalDebugCall(ctx, source.FunctionCall(), scope)
+ 	default:
+ 		return nil, unsupportedDebugExpression(member)
+ 	}
+@@ -301,6 +351,10 @@ func evalDebugMember(ctx context.Context, member fql.IMemberExpressionContext, s
+ 			return nil, unsupportedDebugExpression(path)
+ 		}
+ 
++		if scope.check {
++			continue
++		}
++
+ 		value, err = scope.values.Lookup(value, key)
+ 		if err != nil {
+ 			return nil, err
+@@ -310,6 +364,73 @@ func evalDebugMember(ctx context.Context, member fql.IMemberExpressionContext, s
+ 	return value, nil
+ }
+ 
++// evalDebugDry checks every branch of a dry pass, whatever would be taken.
++func evalDebugDry(ctx context.Context, scope evalScope, branches ...fql.IExpressionContext) (runtime.Value, error) {
++	for _, branch := range branches {
++		if branch == nil {
++			continue
++		}
++
++		if _, err := evalDebugExpression(ctx, branch, scope); err != nil {
++			return nil, err
++		}
++	}
++
++	return runtime.None, nil
++}
++
++// evalDebugCall evaluates the arguments left to right, then makes the call.
++func evalDebugCall(ctx context.Context, call fql.IFunctionCallContext, scope evalScope) (runtime.Value, error) {
++	var args []runtime.Value
++
++	if list := call.ArgumentList(); list != nil {
++		for _, expr := range list.AllExpression() {
++			value, err := evalDebugExpression(ctx, expr, scope)
++			if err != nil {
++				return nil, err
++			}
++
++			args = append(args, value)
++		}
++	}
++
++	return scope.call(ctx, debugCallName(call), args)
++}
++
++// resolveDebugCalls checks every call in the expression before any runs.
++func resolveDebugCalls(tree antlr.Tree, resolve func(name string, argCount int) error) error {
++	if call, ok := tree.(*fql.FunctionCallContext); ok {
++		argCount := 0
++		if list := call.ArgumentList(); list != nil {
++			argCount = len(list.AllExpression())
++		}
++
++		if err := resolve(debugCallName(call), argCount); err != nil {
++			return err
++		}
++	}
++
++	for i := 0; i < tree.GetChildCount(); i++ {
++		if err := resolveDebugCalls(tree.GetChild(i), resolve); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++// debugCallName is the called name with its namespace, if it has one, as the
++// compiler's call resolution reads it.
++func debugCallName(call fql.IFunctionCallContext) string {
++	name := call.FunctionName().GetText()
++
++	if ns := call.Namespace(); ns != nil {
++		return ns.GetText() + name
++	}
++
++	return name
++}
++
+ func evalDebugLiteral(literal fql.ILiteralContext) (runtime.Value, error) {
+ 	switch {
+ 	case literal.NoneLiteral() != nil:
+diff --git a/pkg/debugger/eval_scope.go b/pkg/debugger/eval_scope.go
+index bf460543..3f9d7ceb 100644
+--- a/pkg/debugger/eval_scope.go
++++ b/pkg/debugger/eval_scope.go
+@@ -1,6 +1,8 @@
+ package debugger
+ 
+ import (
++	"context"
++
+ 	"github.com/MontFerret/ferret/v2/pkg/runtime"
+ 	"github.com/MontFerret/ferret/v2/pkg/vm"
+ )
+@@ -9,4 +11,11 @@ type evalScope struct {
+ 	locals map[string]runtime.Value
+ 	params runtime.Params
+ 	values vm.DebugValueAccess
++	// resolve and call support function calls in Invoke. EvaluateFrame leaves
++	// them nil, which rejects calls.
++	resolve func(name string, argCount int) error
++	call    func(ctx context.Context, name string, args []runtime.Value) (runtime.Value, error)
++	// check marks a dry pass: it visits every branch but makes no call and
++	// applies no operator.
++	check bool
+ }
+diff --git a/pkg/debugger/inspector.go b/pkg/debugger/inspector.go
+index 49adbabc..00f4c3b7 100644
+--- a/pkg/debugger/inspector.go
++++ b/pkg/debugger/inspector.go
+@@ -127,7 +127,9 @@ func (s *inspector) variables(reference ValueReference) ([]Variable, error) {
+ 	return out, nil
+ }
+ 
+-func (s *inspector) evaluateFrame(ctx context.Context, frame int, expression string) (Value, error) {
++// evaluateFrame evaluates an expression on one frame. A nil invoker rejects
++// function calls.
++func (s *inspector) evaluateFrame(ctx context.Context, frame int, expression string, invoker vm.DebugInvoker) (Value, error) {
+ 	locals, err := s.rawFrameLocals(frame)
+ 	if err != nil {
+ 		return Value{}, err
+@@ -139,11 +141,33 @@ func (s *inspector) evaluateFrame(ctx context.Context, frame int, expression str
+ 		values[local.Name] = local.Value
+ 	}
+ 
+-	value, err := evaluateExpression(ctx, expression, evalScope{
++	scope := evalScope{
+ 		locals: values,
+ 		params: s.execution.Params(),
+ 		values: s.values,
+-	})
++	}
++
++	if invoker != nil {
++		scope.resolve = func(name string, argCount int) error {
++			return invoker.ResolveCall(frame, name, argCount)
++		}
++		scope.call = func(ctx context.Context, name string, args []runtime.Value) (runtime.Value, error) {
++			out, err := invoker.Invoke(ctx, frame, name, args)
++			if err != nil {
++				return nil, err
++			}
++
++			// The call may have assigned the frame's variables.
++			locals, err := s.rawFrameLocals(frame)
++			for _, local := range locals {
++				values[local.Name] = local.Value
++			}
++
++			return out, err
++		}
++	}
++
++	value, err := evaluateExpression(ctx, expression, scope)
+ 	if err != nil {
+ 		return Value{}, err
+ 	}
+diff --git a/pkg/debugger/session.go b/pkg/debugger/session.go
+index 396315ad..57c382ff 100644
+--- a/pkg/debugger/session.go
++++ b/pkg/debugger/session.go
+@@ -298,7 +298,49 @@ func (s *Session) EvaluateFrame(ctx context.Context, frame int, expression strin
+ 		return Value{}, err
+ 	}
+ 
+-	return s.inspector.evaluateFrame(ctx, frame, expression)
++	return s.inspector.evaluateFrame(ctx, frame, expression, nil)
++}
++
++// Invoke evaluates an expression against one paused frame like EvaluateFrame,
++// but the expression may also call the query's functions and host functions.
++// A call runs as if the query made it where that frame is paused: it sees the
++// current values of the variables it uses, and its effects stay. Breakpoints
++// and pause requests do not stop it, and a failing call returns its error.
++// Calls the query could not make there are rejected before anything runs.
++// The session stays paused at the same place with the same frames.
++func (s *Session) Invoke(ctx context.Context, frame int, expression string) (Value, error) {
++	if err := checkContext(ctx); err != nil {
++		return Value{}, err
++	}
++
++	if err := s.lockCommand(); err != nil {
++		return Value{}, err
++	}
++	defer s.lifecycle.unlockCommand()
++
++	if err := checkContext(ctx); err != nil {
++		return Value{}, err
++	}
++
++	command, err := s.lifecycle.prepareResume(ctx, "invoke")
++	if err != nil {
++		return Value{}, err
++	}
++
++	if command.cleanup != nil {
++		defer s.lifecycle.finishResume(command)
++	}
++
++	if s.lifecycle.runtimeError {
++		return Value{}, &StateError{Operation: "invoke", State: "stopped at a runtime error"}
++	}
++
++	invoker, ok := s.lifecycle.execution.(vm.DebugInvoker)
++	if !ok {
++		return Value{}, runtime.Error(runtime.ErrInvalidOperation, "debug execution does not support function calls")
++	}
++
++	return s.inspector.evaluateFrame(s.lifecycle.services.ExtendContext(command.ctx), frame, expression, invoker)
+ }
+ 
+ // Close requests termination, then releases retained VM state and
+@@ -330,7 +372,7 @@ func (s *Session) resume(ctx context.Context, mode vm.DebugResumeMode) (*Event,
+ 		return nil, err
+ 	}
+ 
+-	command, err := s.lifecycle.prepareResume(ctx)
++	command, err := s.lifecycle.prepareResume(ctx, "resume")
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -384,6 +426,7 @@ func (s *Session) convertEvent(ctx context.Context, event *vm.DebugExecutionEven
+ 		out.Reason = ReasonPause
+ 	case vm.DebugStopRuntimeError:
+ 		out.Reason = ReasonRuntimeError
++		s.lifecycle.runtimeError = true
+ 		out.Error = s.lifecycle.settleRunError(event.Error)
+ 	case vm.DebugStopCompleted:
+ 		s.inspector.resetValueReferences()
+diff --git a/pkg/debugger/session_lifecycle.go b/pkg/debugger/session_lifecycle.go
+index 6adeaadc..162f75c7 100644
+--- a/pkg/debugger/session_lifecycle.go
++++ b/pkg/debugger/session_lifecycle.go
+@@ -34,6 +34,7 @@ type (
+ 		started         atomic.Bool
+ 		afterRun        bool
+ 		executionClosed bool
++		runtimeError    bool
+ 	}
+ 
+ 	// resumeCommand keeps cancellation bookkeeping on the command stack.
+@@ -108,20 +109,20 @@ func (s *sessionLifecycle) start() (*vm.DebugExecutionEvent, error) {
+ 	return event, err
+ }
+ 
+-func (s *sessionLifecycle) prepareResume(ctx context.Context) (resumeCommand, error) {
++func (s *sessionLifecycle) prepareResume(ctx context.Context, operation string) (resumeCommand, error) {
+ 	if err := s.ensureOpen(); err != nil {
+ 		return resumeCommand{}, err
+ 	}
+ 
+ 	if !s.started.Load() {
+-		return resumeCommand{}, &StateError{Operation: "resume", State: "new"}
++		return resumeCommand{}, &StateError{Operation: operation, State: "new"}
+ 	}
+ 
+ 	switch s.execution.Status() {
+ 	case vm.DebugExecutionCompleted:
+-		return resumeCommand{}, &StateError{Operation: "resume", State: "completed"}
++		return resumeCommand{}, &StateError{Operation: operation, State: "completed"}
+ 	case vm.DebugExecutionTerminated:
+-		return resumeCommand{}, &StateError{Operation: "resume", State: "terminated"}
++		return resumeCommand{}, &StateError{Operation: operation, State: "terminated"}
+ 	}
+ 
+ 	if ctx == s.runCtx || ctx == s.executionCtx {
+diff --git a/pkg/vm/debug.go b/pkg/vm/debug.go
+index 03296c77..66f4dade 100644
+--- a/pkg/vm/debug.go
++++ b/pkg/vm/debug.go
+@@ -247,27 +247,9 @@ func (d *debugExecution) FrameLocals(frame int) ([]DebugLocal, error) {
+ 		return nil, runtime.Error(runtime.ErrInvalidOperation, "debug execution is not paused at a source location")
+ 	}
+ 
+-	if frame < 0 {
+-		return nil, runtime.Error(runtime.ErrInvalidArgument, "debug frame index must not be negative")
+-	}
+-
+-	point := d.current
+-	registers := []runtime.Value(d.vm.state.registers)
+-
+-	if frame > 0 {
+-		callers := d.vm.state.frames.DebugTraceEntries()
+-		index := frame - 1
+-		if index >= len(callers) {
+-			return nil, runtime.Errorf(runtime.ErrNotFound, "debug frame %d", frame)
+-		}
+-
+-		caller := callers[index]
+-		point = d.points.NearestBeforeOrAtInFunction(caller.FunctionID, caller.PC)
+-		registers = caller.Registers
+-	}
+-
+-	if point == nil {
+-		return nil, runtime.Errorf(runtime.ErrNotFound, "debug frame %d has no source location", frame)
++	point, registers, err := d.debugFrame(frame)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+ 	out := make([]DebugLocal, 0, len(point.Bindings))
+@@ -291,6 +273,34 @@ func (d *debugExecution) FrameLocals(frame int) ([]DebugLocal, error) {
+ 	return out, nil
+ }
+ 
++// debugFrame returns the source point one paused frame is at and its registers.
++func (d *debugExecution) debugFrame(frame int) (*bytecode.DebugPoint, []runtime.Value, error) {
++	if frame < 0 {
++		return nil, nil, runtime.Error(runtime.ErrInvalidArgument, "debug frame index must not be negative")
++	}
++
++	point := d.current
++	registers := []runtime.Value(d.vm.state.registers)
++
++	if frame > 0 {
++		callers := d.vm.state.frames.DebugTraceEntries()
++		index := frame - 1
++		if index >= len(callers) {
++			return nil, nil, runtime.Errorf(runtime.ErrNotFound, "debug frame %d", frame)
++		}
++
++		caller := callers[index]
++		point = d.points.NearestBeforeOrAtInFunction(caller.FunctionID, caller.PC)
++		registers = caller.Registers
++	}
++
++	if point == nil {
++		return nil, nil, runtime.Errorf(runtime.ErrNotFound, "debug frame %d has no source location", frame)
++	}
++
++	return point, registers, nil
++}
++
+ func (d *debugExecution) debugBindingValue(
+ 	registers []runtime.Value,
+ 	operand bytecode.Operand,
+diff --git a/pkg/vm/debug_control.go b/pkg/vm/debug_control.go
+index daa39195..a926d8d2 100644
+--- a/pkg/vm/debug_control.go
++++ b/pkg/vm/debug_control.go
+@@ -16,6 +16,7 @@ type debugControl struct {
+ 	reason      DebugStopReason
+ 	skip        bool
+ 	entry       bool
++	invoking    bool
+ }
+ 
+ func (c *debugControl) onSourcePoint(ctx context.Context, state sourcePointState) (sourcePointAction, error) {
+@@ -25,6 +26,12 @@ func (c *debugControl) onSourcePoint(ctx context.Context, state sourcePointState
+ 		}
+ 	}
+ 
++	// A debugger call neither stops nor moves the paused location, and pause
++	// requests stay pending.
++	if c.invoking {
++		return sourcePointContinue, nil
++	}
++
+ 	point := c.owner.points.PointByID(state.pointID)
+ 	if point == nil || point.PC != state.pc {
+ 		return sourcePointTerminate, runtime.Errorf(runtime.ErrUnexpected, "source point id %d does not match pc %d", state.pointID, state.pc)
+diff --git a/pkg/vm/debug_invoke.go b/pkg/vm/debug_invoke.go
+new file mode 100644
+index 00000000..6a8c701f
+--- /dev/null
++++ b/pkg/vm/debug_invoke.go
+@@ -0,0 +1,288 @@
++package vm
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"strings"
++
++	"github.com/MontFerret/ferret/v2/pkg/bytecode"
++	"github.com/MontFerret/ferret/v2/pkg/runtime"
++	"github.com/MontFerret/ferret/v2/pkg/vm/internal/data"
++	"github.com/MontFerret/ferret/v2/pkg/vm/internal/frame"
++	"github.com/MontFerret/ferret/v2/pkg/vm/internal/mem"
++)
++
++type (
++	// DebugInvoker optionally runs functions on a paused execution as calls
++	// written where a frame is paused would run. Frame indexes follow
++	// DebugExecution.Frames.
++	DebugInvoker interface {
++		// ResolveCall reports why such a call could not be made, without
++		// running anything.
++		ResolveCall(frame int, name string, argCount int) error
++		// Invoke runs the call to completion. Source points do not stop it,
++		// failures do not reach recovery in the paused frames, and the paused
++		// state is restored afterwards; the call's effects stay.
++		Invoke(ctx context.Context, frame int, name string, args []runtime.Value) (runtime.Value, error)
++	}
++
++	debugCall struct {
++		udf      *bytecode.UDF
++		host     mem.CachedHostFunction
++		builtin  string
++		captures []runtime.Value
++		id       bytecode.FunctionID
++		site     int // the paused location's pc
++	}
++)
++
++var _ DebugInvoker = (*debugExecution)(nil)
++
++// ResolveCall implements DebugInvoker.
++func (d *debugExecution) ResolveCall(index int, name string, argCount int) error {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	_, err := d.resolveCall(index, name, argCount)
++
++	return err
++}
++
++// Invoke implements DebugInvoker.
++func (d *debugExecution) Invoke(ctx context.Context, index int, name string, args []runtime.Value) (out runtime.Value, err error) {
++	if err := validateOperationContext(ctx); err != nil {
++		return nil, err
++	}
++
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	call, err := d.resolveCall(index, name, len(args))
++	if err != nil {
++		return nil, err
++	}
++
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			out, err = nil, runtime.Errorf(runtime.ErrUnexpected, "debug call %s panicked: %v", name, recovered)
++		}
++	}()
++
++	switch {
++	case call.udf != nil:
++		return d.invokeUDF(ctx, call, args)
++	case call.builtin != "":
++		return callDebugBuiltin(ctx, call.builtin, args[0])
++	}
++
++	desc := callDescriptor{ArgCount: len(args)}
++	out, err = callCachedHostFunction(ctx, newExecutionCancellation(ctx), &desc, &call.host, args, &d.vm.state.scratch)
++
++	// As with a call the query makes, the run owns what the host function
++	// returns and closes it when the run ends.
++	if _, closer, ok := mem.ResourceKeyOf(out); ok {
++		d.vm.state.deferred.AddCloser(closer)
++	}
++
++	return normalizeValue(out), err
++}
++
++// resolveCall resolves name as call lowering would where the frame is paused:
++// through USE aliases to the innermost function in scope with that exact name,
++// then the LENGTH, TYPENAME and WAIT built-ins, then host functions.
++func (d *debugExecution) resolveCall(index int, name string, argCount int) (debugCall, error) {
++	if d.status != DebugExecutionPaused || d.terminalErr != nil {
++		return debugCall{}, runtime.Error(runtime.ErrInvalidOperation, "debug execution is not paused at a source location")
++	}
++
++	point, _, err := d.debugFrame(index)
++	if err != nil {
++		return debugCall{}, err
++	}
++
++	name = applyUseAlias(d.vm.program.Metadata.DebugAliases, name)
++
++	if !strings.Contains(name, runtime.NamespaceSeparator) {
++		if id, ok := d.functionInScope(point.FunctionID, name); ok {
++			return d.resolveUDF(index, point, id, argCount)
++		}
++
++		if builtin := strings.ToUpper(name); builtin == "LENGTH" || builtin == "TYPENAME" || builtin == "WAIT" {
++			if argCount != 1 {
++				return debugCall{}, runtime.Errorf(runtime.ErrInvalidArgumentNumber, "%s expects 1 argument, but got %d", builtin, argCount)
++			}
++
++			return debugCall{builtin: builtin}, nil
++		}
++	}
++
++	host, err := warmupBindHostCall(callDescriptor{DisplayName: name, ArgCount: argCount}, d.env.Functions)
++	if errors.Is(err, ErrUnresolvedFunction) {
++		return debugCall{}, fmt.Errorf("%w: %s", err, name)
++	}
++
++	host.Bound = true
++
++	return debugCall{host: host}, err
++}
++
++// applyUseAlias rewrites a call name through USE aliases as call lowering does.
++func applyUseAlias(aliases map[string]string, name string) string {
++	head, rest, qualified := strings.Cut(name, runtime.NamespaceSeparator)
++	target := aliases[head]
++
++	if target != "" && qualified {
++		return target + runtime.NamespaceSeparator + rest
++	}
++
++	if strings.Contains(target, runtime.NamespaceSeparator) {
++		return target
++	}
++
++	return name
++}
++
++// functionInScope finds the innermost function named name declared in scope or
++// in the functions around it, as call lowering does.
++func (d *debugExecution) functionInScope(scope bytecode.FunctionID, name string) (bytecode.FunctionID, bool) {
++	udfs := d.vm.program.Functions.UserDefined
++	functions := d.vm.program.Metadata.DebugFunctions
++
++	if len(functions) != len(udfs) {
++		return bytecode.NoFunction, false
++	}
++
++	for {
++		for id, fn := range functions {
++			if fn.Scope == scope && udfs[id].Name == name {
++				return bytecode.FunctionID(id), true
++			}
++		}
++
++		// Validation orders a function after the one declaring it, so this ends.
++		if !scope.InRange(len(udfs)) {
++			return bytecode.NoFunction, false
++		}
++
++		scope = functions[scope].Scope
++	}
++}
++
++func (d *debugExecution) resolveUDF(index int, point *bytecode.DebugPoint, id bytecode.FunctionID, argCount int) (debugCall, error) {
++	udf := &d.vm.program.Functions.UserDefined[id]
++	functions := d.vm.program.Metadata.DebugFunctions
++	captures := functions[id].Captures
++
++	if params := udf.Params - len(captures); argCount != params {
++		return debugCall{}, runtime.Errorf(runtime.ErrInvalidArgumentNumber, "UDF '%s' expects %d %s, but got %d", udf.Name, params, argumentWordForCount(params), argCount)
++	}
++
++	call := debugCall{udf: udf, id: id, site: point.PC, captures: make([]runtime.Value, len(captures))}
++
++	for i, capture := range captures {
++		// The paused function can pass another function's binding only if the
++		// binding is in scope where the paused function is declared.
++		if capture.Owner != point.FunctionID && (!point.FunctionID.InRange(len(functions)) || !slices.Contains(functions[point.FunctionID].Visible, capture.ID)) {
++			return debugCall{}, fmt.Errorf("%w: captured variable %q is not in scope at debug frame %d", ErrUnresolvedFunction, capture.Name, index)
++		}
++
++		value, err := d.captureValue(index, capture)
++		if err != nil {
++			return debugCall{}, err
++		}
++
++		call.captures[i] = value
++	}
++
++	return call, nil
++}
++
++// captureValue reads a captured binding from the nearest frame, starting at
++// index, that runs the function declaring it, as a call made there passes it.
++func (d *debugExecution) captureValue(index int, capture bytecode.DebugCapture) (runtime.Value, error) {
++	for ; ; index++ {
++		point, registers, err := d.debugFrame(index)
++		if err != nil {
++			return nil, fmt.Errorf("%w: captured variable %q is not in scope", ErrUnresolvedFunction, capture.Name)
++		}
++
++		if point.FunctionID != capture.Owner {
++			continue
++		}
++
++		// The register holds what call lowering passes: debug builds keep a
++		// captured VAR in a cell and pass the cell.
++		for _, binding := range point.Captured {
++			if binding.ID == capture.ID {
++				return d.debugBindingValue(registers, binding.Register)
++			}
++		}
++
++		return nil, fmt.Errorf("%w: captured variable %q is not declared yet at debug frame %d", ErrUnresolvedFunction, capture.Name, index)
++	}
++}
++
++// invokeUDF pushes the call above the paused state and runs the dispatch loop
++// until it returns.
++func (d *debugExecution) invokeUDF(ctx context.Context, call debugCall, args []runtime.Value) (runtime.Value, error) {
++	state := &d.vm.state
++	saved := *state
++
++	defer func() {
++		// Release what the call left on its stack and restore the paused state.
++		// Cells and deferred closers keep the call's changes.
++		d.control.invoking = false
++		state.unwindFrames()
++		state.frames, state.registers, state.cellHandles, state.owned, state.aliases = saved.frames, saved.registers, saved.cellHandles, saved.owned, saved.aliases
++		state.failure, state.caught, state.hasFail, state.hasCaught, state.pc, state.lastPC = saved.failure, saved.caught, saved.hasFail, saved.hasCaught, saved.pc, saved.lastPC
++	}()
++
++	// The call gets its own call stack, so failures cannot unwind into the
++	// paused frames. Register 0 receives the result, and returning lands past
++	// the last instruction, which ends the dispatch loop.
++	state.frames = frame.NewCallStack()
++	state.registers = append(append([]runtime.Value{runtime.None}, args...), call.captures...)
++	state.cellHandles, state.owned, state.aliases = nil, mem.OwnedResources{}, mem.AliasTracker{}
++	state.hasFail, state.hasCaught = false, false
++	state.pc = len(d.vm.plan.instructions)
++	d.control.invoking = true
++
++	desc := callDescriptor{DisplayName: call.udf.Name, ID: call.id, ArgStart: 1, ArgCount: len(state.registers) - 1, CallSitePC: call.site}
++	if err := callUdf(state, &desc, call.udf); err != nil {
++		return nil, err
++	}
++
++	out, _, err := d.vm.runCore(ctx, nil, true)
++	if err != nil && !isExecutionCancellation(err) {
++		err = state.wrapRuntimeError(err)
++	}
++
++	return out, err
++}
++
++// callDebugBuiltin runs a built-in that call lowering turns into an opcode.
++func callDebugBuiltin(ctx context.Context, name string, arg runtime.Value) (runtime.Value, error) {
++	switch name {
++	case "TYPENAME":
++		return runtime.NewString(runtime.TypeName(runtime.TypeOf(arg))), nil
++	case "WAIT":
++		dur, err := runtime.ToDuration(ctx, arg)
++		if err == nil && dur < 0 {
++			err = runtime.Error(runtime.ErrInvalidArgument, "wait duration must not be negative")
++		}
++
++		if err == nil {
++			err = data.Sleep(ctx, dur)
++		}
++
++		return arg, err
++	}
++
++	if measurable, ok := arg.(runtime.Measurable); ok {
++		return measurable.Length(ctx)
++	}
++
++	return nil, runtime.TypeErrorOf(arg, runtime.TypeString, runtime.TypeList, runtime.TypeMap, runtime.TypeBinary, runtime.TypeMeasurable)
++}
+diff --git a/pkg/vm/state.go b/pkg/vm/state.go
+index 2249a678..99b14f25 100644
+--- a/pkg/vm/state.go
++++ b/pkg/vm/state.go
+@@ -77,6 +77,15 @@ func (s *execState) endRun() {
+ }
+ 
+ func (s *execState) endRunWithError() error {
++	s.unwindFrames()
++	err := s.deferred.CloseAll()
++	s.resetRunStorage()
++
++	return err
++}
++
++// unwindFrames pops every call frame, releasing the cells and resources of each.
++func (s *execState) unwindFrames() {
+ 	for {
+ 		s.cleanupCurrentCells()
+ 		s.owned.DrainTo(&s.deferred)
+@@ -92,11 +101,6 @@ func (s *execState) endRunWithError() error {
+ 		s.owned = caller.OwnedResources
+ 		s.aliases = caller.Aliases
+ 	}
+-
+-	err := s.deferred.CloseAll()
+-	s.resetRunStorage()
+-
+-	return err
+ }
+ 
+ func (s *execState) finishRun(root runtime.Value) *Result {

@@ -1,0 +1,10 @@
+FROM public.ecr.aws/d3j8x8q7/olympus-base-typescript:latest
+
+WORKDIR /app
+COPY . .
+
+# lockfile-exact install (npm ci / pnpm install --frozen-lockfile / yarn --immutable as the repo uses)
+RUN npm ci && npm run build --if-present
+RUN chmod -R a+rwX /app
+
+CMD ["/bin/bash"]

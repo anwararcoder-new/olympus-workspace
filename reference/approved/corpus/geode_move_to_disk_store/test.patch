@@ -1,0 +1,1282 @@
+diff --git a/geode-core/build.gradle b/geode-core/build.gradle
+index 6063082..714816b 100755
+--- a/geode-core/build.gradle
++++ b/geode-core/build.gradle
+@@ -392,6 +392,7 @@ dependencies {
+   integrationTestImplementation('org.junit-pioneer:junit-pioneer')
+   integrationTestImplementation('jakarta.transaction:jakarta.transaction-api')  // XA classes (Jakarta EE 10)
+ 
++  integrationTestImplementation(project(':geode-lucene'))
+   integrationTestRuntimeOnly('org.apache.derby:derby')
+   integrationTestRuntimeOnly('xerces:xercesImpl')
+   integrationTestRuntimeOnly('com.fasterxml.jackson.datatype:jackson-datatype-jsr310')
+diff --git a/geode-core/src/integrationTest/java/org/apache/geode/internal/cache/RegionMoveToDiskStore3f8b1dIntegrationTest.java b/geode-core/src/integrationTest/java/org/apache/geode/internal/cache/RegionMoveToDiskStore3f8b1dIntegrationTest.java
+new file mode 100644
+index 0000000..1f64ab7
+--- /dev/null
++++ b/geode-core/src/integrationTest/java/org/apache/geode/internal/cache/RegionMoveToDiskStore3f8b1dIntegrationTest.java
+@@ -0,0 +1,1133 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more contributor license
++ * agreements. See the NOTICE file distributed with this work for additional information regarding
++ * copyright ownership. The ASF licenses this file to You under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the License. You may obtain a
++ * copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the License
++ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
++ * or implied. See the License for the specific language governing permissions and limitations under
++ * the License.
++ */
++package org.apache.geode.internal.cache;
++
++import static org.apache.geode.cache.Region.SEPARATOR;
++import static org.apache.geode.distributed.ConfigurationProperties.ENABLE_CLUSTER_CONFIGURATION;
++import static org.apache.geode.distributed.ConfigurationProperties.HTTP_SERVICE_PORT;
++import static org.apache.geode.distributed.ConfigurationProperties.JMX_MANAGER;
++import static org.apache.geode.distributed.ConfigurationProperties.LOCATORS;
++import static org.apache.geode.distributed.ConfigurationProperties.MCAST_PORT;
++import static org.apache.geode.distributed.ConfigurationProperties.START_LOCATOR;
++import static org.apache.geode.distributed.ConfigurationProperties.USE_CLUSTER_CONFIGURATION;
++import static org.apache.geode.test.awaitility.GeodeAwaitility.await;
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import java.io.File;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++
++import org.apache.commons.io.FileUtils;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import org.apache.geode.cache.Cache;
++import org.apache.geode.cache.CacheFactory;
++import org.apache.geode.cache.EntryEvent;
++import org.apache.geode.cache.EvictionAction;
++import org.apache.geode.cache.EvictionAttributes;
++import org.apache.geode.cache.ExpirationAction;
++import org.apache.geode.cache.ExpirationAttributes;
++import org.apache.geode.cache.PartitionAttributesFactory;
++import org.apache.geode.cache.Region;
++import org.apache.geode.cache.RegionDestroyedException;
++import org.apache.geode.cache.RegionFactory;
++import org.apache.geode.cache.RegionShortcut;
++import org.apache.geode.cache.lucene.LuceneService;
++import org.apache.geode.cache.lucene.LuceneServiceProvider;
++import org.apache.geode.cache.partition.PartitionRegionHelper;
++import org.apache.geode.cache.query.Index;
++import org.apache.geode.cache.query.QueryService;
++import org.apache.geode.cache.query.SelectResults;
++import org.apache.geode.cache.util.CacheListenerAdapter;
++import org.apache.geode.internal.AvailablePortHelper;
++
++/** Region.moveToDiskStore on one member; another member runs in a separate process. */
++public class RegionMoveToDiskStore3f8b1dIntegrationTest {
++
++  @Rule
++  public TemporaryFolder temporaryFolder = new TemporaryFolder();
++
++  private Cache cache;
++
++  private File firstDir;
++  private File secondDir;
++  private File thirdDir;
++
++  private final List<Process> otherProcesses = new ArrayList<>();
++
++  @Before
++  public void createCacheAndDiskStores() throws Exception {
++    firstDir = temporaryFolder.newFolder("first");
++    secondDir = temporaryFolder.newFolder("second");
++    thirdDir = temporaryFolder.newFolder("third");
++    cache = new CacheFactory().set(MCAST_PORT, "0").set(LOCATORS, "").create();
++    createDiskStores();
++  }
++
++  @After
++  public void closeCache() throws Exception {
++    for (Process process : otherProcesses) {
++      process.getOutputStream().close();
++      if (!process.waitFor(30, TimeUnit.SECONDS)) {
++        process.destroyForcibly().waitFor();
++      }
++    }
++    if (cache != null && !cache.isClosed()) {
++      cache.close();
++    }
++  }
++
++  @Test
++  public void theSameRegionObjectKeepsItsEntriesAndRaisesNoEvents() {
++    AtomicInteger events = new AtomicInteger();
++    Region<String, String> region = cache.<String, String>createRegionFactory(
++        RegionShortcut.REPLICATE_PERSISTENT).setDiskStoreName("first")
++        .addCacheListener(countingListener(events)).create("customers");
++    region.put("a", "1");
++    region.put("b", "2");
++    region.invalidate("b");
++    events.set(0);
++
++    region.moveToDiskStore("second");
++
++    assertThat(events.get()).isZero();
++    assertThat(cache.<String, String>getRegion("customers")).isSameAs(region);
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("second");
++    assertThat(region.get("a")).isEqualTo("1");
++    assertThat(region.containsKey("b")).isTrue();
++    assertThat(region.get("b")).isNull();
++    assertThat(region.size()).isEqualTo(2);
++    assertThat(region.getAttributes().getDataPolicy().withPersistence()).isTrue();
++    region.put("c", "3");
++    assertThat(region.get("c")).isEqualTo("3");
++    assertThat(events.get()).as("the region's listener still runs").isEqualTo(1);
++  }
++
++  @Test
++  public void theRegionRecoversFromTheNewDiskStoreWithoutTheOldDirectories() throws Exception {
++    Region<String, String> local = cache.<String, String>createRegionFactory(
++        RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName("first").create("local");
++    Region<String, String> async = cache.<String, String>createRegionFactory(
++        RegionShortcut.REPLICATE_PERSISTENT).setDiskStoreName("first")
++        .setDiskSynchronous(false).create("async");
++    for (Region<String, String> region : Arrays.asList(local, async)) {
++      region.put("kept", "1");
++      region.put("updated", "1");
++      region.put("updated", "2");
++      region.put("destroyed", "1");
++      region.destroy("destroyed");
++      region.put("invalid", "1");
++      region.invalidate("invalid");
++    }
++
++    local.moveToDiskStore("second");
++    async.moveToDiskStore("second");
++    for (Region<String, String> region : Arrays.asList(local, async)) {
++      region.put("after", "3");
++      region.put("kept2", "4");
++      region.destroy("kept2");
++    }
++
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    for (String name : new String[] {"local", "async"}) {
++      RegionShortcut shortcut =
++          name.equals("local") ? RegionShortcut.LOCAL_PERSISTENT
++              : RegionShortcut.REPLICATE_PERSISTENT;
++      Region<String, String> recovered = cache.<String, String>createRegionFactory(shortcut)
++          .setDiskStoreName("second").create(name);
++      assertThat(recovered.keySet()).as(name)
++          .containsExactlyInAnyOrder("kept", "updated", "invalid", "after");
++      assertThat(recovered.get("kept")).isEqualTo("1");
++      assertThat(recovered.get("updated")).isEqualTo("2");
++      assertThat(recovered.get("invalid")).isNull();
++      assertThat(recovered.get("after")).isEqualTo("3");
++      recovered.put("new", "5");
++      assertThat(recovered.get("new")).isEqualTo("5");
++    }
++  }
++
++  @Test
++  public void aRegionCreatedOnTheOldDiskStoreAfterARestartIsEmpty() throws Exception {
++    Region<String, String> moved = createReplicate("first", "moved");
++    Region<Integer, String> movedPartitioned = createPartitioned("first", "movedPartitioned", null);
++    Region<String, String> stays = createReplicate("first", "stays");
++    moved.put("a", "1");
++    for (int i = 0; i < 10; i++) {
++      movedPartitioned.put(i, "v" + i);
++    }
++    stays.put("b", "2");
++
++    moved.moveToDiskStore("second");
++    movedPartitioned.moveToDiskStore("second");
++    stays.put("c", "3");
++
++    restartCache();
++    createDiskStores();
++    Region<String, String> recreated = createReplicate("first", "moved");
++    assertThat(recreated.isEmpty()).isTrue();
++    Region<Integer, String> recreatedPartitioned =
++        createPartitioned("first", "movedPartitioned", null);
++    assertThat(recreatedPartitioned.isEmpty()).isTrue();
++    Region<String, String> other = createReplicate("first", "stays");
++    assertThat(other.keySet()).containsExactlyInAnyOrder("b", "c");
++  }
++
++  @Test
++  public void entryStatisticsAndExpirationAreKept() throws Exception {
++    Region<String, String> region = cache.<String, String>createRegionFactory(
++        RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName("first").setStatisticsEnabled(true)
++        .setEntryTimeToLive(new ExpirationAttributes(16, ExpirationAction.DESTROY))
++        .create("stats");
++    region.put("a", "1");
++    region.get("a");
++    region.get("missing");
++    long lastModified = region.getEntry("a").getStatistics().getLastModifiedTime();
++    long lastAccessed = region.getEntry("a").getStatistics().getLastAccessedTime();
++    long hits = region.getEntry("a").getStatistics().getHitCount();
++    Thread.sleep(8000);
++
++    assertThat(region.containsKey("a")).as("the entry expired before the move").isTrue();
++    region.moveToDiskStore("second");
++
++    assertThat(region.getEntry("a").getStatistics().getLastModifiedTime())
++        .isEqualTo(lastModified);
++    assertThat(region.getEntry("a").getStatistics().getLastAccessedTime())
++        .isEqualTo(lastAccessed);
++    assertThat(region.getEntry("a").getStatistics().getHitCount()).isEqualTo(hits);
++    // the entry still expires 16 s after it was written, not 16 s after the move
++    await().atMost(12, TimeUnit.SECONDS).until(() -> !region.containsKey("a"));
++  }
++
++  @Test
++  public void oqlIndexesKeepWorking() throws Exception {
++    for (RegionShortcut shortcut : new RegionShortcut[] {RegionShortcut.REPLICATE_PERSISTENT,
++        RegionShortcut.PARTITION_PERSISTENT}) {
++      String name = "idx" + shortcut.name();
++      Region<Integer, Integer> region = cache.<Integer, Integer>createRegionFactory(shortcut)
++          .setDiskStoreName("first").create(name);
++      for (int i = 0; i < 100; i++) {
++        region.put(i, i);
++      }
++      QueryService queryService = cache.getQueryService();
++      Index index = queryService.createIndex("valueIndex" + name, "v", SEPARATOR + name + " v");
++
++      region.moveToDiskStore("second");
++
++      assertThat(queryService.getIndex(region, "valueIndex" + name)).isSameAs(index);
++      long usesBefore = index.getStatistics().getTotalUses();
++      SelectResults<?> results = (SelectResults<?>) queryService
++          .newQuery("select * from " + SEPARATOR + name + " v where v < 10").execute();
++      assertThat(results.size()).isEqualTo(10);
++      assertThat(index.getStatistics().getTotalUses()).isGreaterThan(usesBefore);
++      region.put(1000, 5);
++      SelectResults<?> after = (SelectResults<?>) queryService
++          .newQuery("select * from " + SEPARATOR + name + " v where v = 5").execute();
++      assertThat(after.size()).isEqualTo(2);
++    }
++  }
++
++  @Test
++  public void valuesThatOverflowedToDiskMoveWithTheRegion() throws Exception {
++    Region<Integer, String> region = createOverflowRegion("first");
++    for (int i = 0; i < 40; i++) {
++      region.put(i, "v" + i);
++    }
++
++    region.moveToDiskStore("second");
++
++    Region<Integer, String> partitioned = createOverflowPartitioned("first");
++    for (int i = 0; i < 40; i++) {
++      partitioned.put(i, "p" + i);
++    }
++    partitioned.moveToDiskStore("second");
++    for (int i = 0; i < 40; i++) {
++      assertThat(region.get(i)).isEqualTo("v" + i);
++      assertThat(partitioned.get(i)).isEqualTo("p" + i);
++    }
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    Region<Integer, String> recovered = createOverflowRegion("second");
++    Region<Integer, String> recoveredPartitioned = createOverflowPartitioned("second");
++    assertThat(recovered.size()).isEqualTo(40);
++    assertThat(recoveredPartitioned.size()).isEqualTo(40);
++    for (int i = 0; i < 40; i++) {
++      assertThat(recovered.get(i)).isEqualTo("v" + i);
++      assertThat(recoveredPartitioned.get(i)).isEqualTo("p" + i);
++    }
++  }
++
++  @Test
++  public void everyBucketOfAPartitionedRegionMoves() throws Exception {
++    AtomicInteger events = new AtomicInteger();
++    Region<Integer, String> region = createPartitioned("first", "orders", null);
++    region.getAttributesMutator().addCacheListener(countingListener(events));
++    for (int i = 0; i < 4; i++) {
++      region.put(i, "v" + i);
++    }
++    events.set(0);
++
++    region.moveToDiskStore("second");
++
++    assertThat(events.get()).isZero();
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("second");
++    // buckets created after the move are kept in the new disk store too
++    for (int i = 4; i < 30; i++) {
++      region.put(i, "v" + i);
++    }
++    assertThat(PartitionRegionHelper.getLocalData(region).size()).isEqualTo(30);
++
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    Region<Integer, String> recovered = createPartitioned("second", "orders", null);
++    assertThat(recovered.size()).isEqualTo(30);
++    for (int i = 0; i < 30; i++) {
++      assertThat(recovered.get(i)).isEqualTo("v" + i);
++    }
++  }
++
++  @Test(timeout = 180_000)
++  public void putsMadeWhileTheRegionMovesAreKept() throws Exception {
++    Region<Integer, String> partitioned = createPartitioned("first", "orders", null);
++    Region<Integer, String> replicated =
++        cache.<Integer, String>createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT)
++            .setDiskStoreName("first").create("customers");
++    for (int i = 0; i < 2000; i++) {
++      partitioned.put(i, "v" + i);
++      replicated.put(i, "v" + i);
++    }
++    AtomicInteger written = new AtomicInteger();
++    AtomicBoolean stop = new AtomicBoolean();
++    AtomicReference<Throwable> failure = new AtomicReference<>();
++    Thread writer = new Thread(() -> {
++      try {
++        for (int i = 2000; !stop.get(); i++) {
++          putUntilAccepted(partitioned, i, "v" + i);
++          putUntilAccepted(replicated, i, "v" + i);
++          putUntilAccepted(partitioned, i % 2000, "w" + i);
++          written.set(i + 1);
++        }
++      } catch (Throwable t) {
++        failure.set(t);
++      }
++    });
++    writer.start();
++    await().until(() -> written.get() > 2100 || failure.get() != null);
++
++    partitioned.moveToDiskStore("second");
++    replicated.moveToDiskStore("second");
++    int afterMove = written.get();
++    await().until(() -> written.get() > afterMove + 100 || failure.get() != null);
++    stop.set(true);
++    writer.join(TimeUnit.SECONDS.toMillis(60));
++    assertThat(writer.isAlive()).as("the writer is still running").isFalse();
++    assertThat(failure.get()).as("the writer stopped").isNull();
++
++    int total = written.get();
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    Region<Integer, String> recoveredPartitioned = createPartitioned("second", "orders", null);
++    Region<Integer, String> recoveredReplicated =
++        cache.<Integer, String>createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT)
++            .setDiskStoreName("second").create("customers");
++    assertThat(recoveredPartitioned.size()).isEqualTo(total);
++    assertThat(recoveredReplicated.size()).isEqualTo(total);
++    for (int i = 2000; i < total; i++) {
++      assertThat(recoveredPartitioned.get(i)).isEqualTo("v" + i);
++      assertThat(recoveredReplicated.get(i)).isEqualTo("v" + i);
++    }
++    for (int key = 0; key < 2000; key++) {
++      int lastUpdate = key + 2000 * ((total - 1 - key) / 2000);
++      assertThat(recoveredPartitioned.get(key))
++          .isEqualTo(lastUpdate >= 2000 ? "w" + lastUpdate : "v" + key);
++    }
++  }
++
++  @Test
++  public void colocatedRegionsKeepTheirOwnDiskStores() throws Exception {
++    Region<Integer, String> parent = createPartitioned("first", "customers", null);
++    Region<Integer, String> sameStore = createPartitioned("first", "orders", "customers");
++    Region<Integer, String> otherStore = createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 10; i++) {
++      parent.put(i, "c" + i);
++      sameStore.put(i, "o" + i);
++      otherStore.put(i, "i" + i);
++    }
++
++    parent.moveToDiskStore("second");
++
++    assertThat(sameStore.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(otherStore.getAttributes().getDiskStoreName()).isEqualTo("third");
++    assertThat(PartitionRegionHelper.getColocatedRegions(parent)).containsValues(sameStore,
++        otherStore);
++    for (int i = 10; i < 20; i++) {
++      parent.put(i, "c" + i);
++      sameStore.put(i, "o" + i);
++      otherStore.put(i, "i" + i);
++    }
++
++    restartCache();
++    createDiskStores();
++    Region<Integer, String> recoveredParent = createPartitioned("second", "customers", null);
++    Region<Integer, String> recoveredSame = createPartitioned("first", "orders", "customers");
++    Region<Integer, String> recoveredOther = createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 20; i++) {
++      assertThat(recoveredParent.get(i)).isEqualTo("c" + i);
++      assertThat(recoveredSame.get(i)).isEqualTo("o" + i);
++      assertThat(recoveredOther.get(i)).isEqualTo("i" + i);
++    }
++  }
++
++  @Test(timeout = 180_000)
++  public void aMovedRegionRecoversAfterARegionColocatedWithItIsDestroyed() throws Exception {
++    Region<Integer, String> customers = createPartitioned("first", "customers", null);
++    Region<Integer, String> invoices = createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 10; i++) {
++      customers.put(i, "c" + i);
++      invoices.put(i, "i" + i);
++    }
++
++    customers.moveToDiskStore("second");
++    invoices.destroyRegion();
++
++    restartCache();
++    createDiskStores();
++    Region<Integer, String> recovered = createPartitioned("second", "customers", null);
++    for (int i = 0; i < 10; i++) {
++      assertThat(recovered.get(i)).isEqualTo("c" + i);
++    }
++  }
++
++  @Test(timeout = 300_000)
++  public void bucketsWaitingForAColocatedRegionKeepTheirData() throws Exception {
++    Region<Integer, String> customers = createPartitioned("first", "customers", null);
++    Region<Integer, String> invoices = createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 10; i++) {
++      customers.put(i, "c" + i);
++      invoices.put(i, "i" + i);
++    }
++    restartCache();
++    createDiskStores();
++    // invoices is not created again yet, so the buckets of customers wait to be recovered
++    Region<Integer, String> recovered = createPartitioned("first", "customers", null);
++    String store = "first";
++    try {
++      recovered.moveToDiskStore("second");
++      store = "second";
++    } catch (RuntimeException refused) {
++      // refusing the move is allowed; losing data is not
++    }
++    createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 10; i++) {
++      assertThat(recovered.get(i)).as("before the restart").isEqualTo("c" + i);
++    }
++
++    restartCache();
++    createDiskStores();
++    Region<Integer, String> again = createPartitioned(store, "customers", null);
++    createPartitioned("third", "invoices", "customers");
++    for (int i = 0; i < 10; i++) {
++      assertThat(again.get(i)).as("after the restart").isEqualTo("c" + i);
++    }
++  }
++
++  @Test
++  public void thePartitionConfigurationMovesWithTheRegion() throws Exception {
++    Region<Integer, String> region = createPartitioned("first", "orders", null);
++    for (int i = 0; i < 20; i++) {
++      region.put(i, "v" + i);
++    }
++
++    region.moveToDiskStore("second");
++
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    // the new disk store knows the region was created with 13 buckets
++    assertThatThrownBy(() -> cache.<Integer, String>createRegionFactory(
++        RegionShortcut.PARTITION_PERSISTENT).setDiskStoreName("second")
++        .setPartitionAttributes(new PartitionAttributesFactory<Integer, String>()
++            .setTotalNumBuckets(7).create())
++        .create("orders")).isInstanceOf(IllegalStateException.class);
++    Region<Integer, String> recovered = createPartitioned("second", "orders", null);
++    assertThat(recovered.size()).isEqualTo(20);
++  }
++
++  @Test
++  public void subregionsKeepTheirOwnDiskStores() throws Exception {
++    Region<String, String> parent = createReplicate("first", "top");
++    Region<String, String> child = cache.<String, String>createRegionFactory(
++        RegionShortcut.REPLICATE_PERSISTENT).setDiskStoreName("first")
++        .createSubregion(parent, "child");
++    parent.put("p", "1");
++    child.put("c", "2");
++
++    parent.moveToDiskStore("second");
++
++    assertThat(child.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(child.get("c")).isEqualTo("2");
++    restartCache();
++    createDiskStores();
++    Region<String, String> recoveredParent = createReplicate("second", "top");
++    Region<String, String> recoveredChild = cache.<String, String>createRegionFactory(
++        RegionShortcut.REPLICATE_PERSISTENT).setDiskStoreName("first")
++        .createSubregion(recoveredParent, "child");
++    assertThat(recoveredParent.get("p")).isEqualTo("1");
++    assertThat(recoveredChild.get("c")).isEqualTo("2");
++  }
++
++  @Test(timeout = 180_000)
++  public void luceneIndexesMoveWithTheRegion() throws Exception {
++    LuceneService lucene = createIndexedRegion("first", "notes");
++    Region<String, String> region = cache.getRegion("notes");
++    region.put("a", "apple pie");
++    region.put("b", "pear tart");
++    assertThat(lucene.waitUntilFlushed("textIndex", SEPARATOR + "notes", 30, TimeUnit.SECONDS))
++        .isTrue();
++
++    region.moveToDiskStore("second");
++    region.put("c", "apple tart");
++
++    assertThat(lucene.waitUntilFlushed("textIndex", SEPARATOR + "notes", 30, TimeUnit.SECONDS))
++        .isTrue();
++    assertThat(findKeys(lucene, "notes", "apple")).containsExactlyInAnyOrder("a", "c");
++
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    lucene = createIndexedRegion("second", "notes");
++    assertThat(lucene.waitUntilFlushed("textIndex", SEPARATOR + "notes", 30, TimeUnit.SECONDS))
++        .isTrue();
++    assertThat(findKeys(lucene, "notes", "apple")).containsExactlyInAnyOrder("a", "c");
++    assertThat(findKeys(lucene, "notes", "tart")).containsExactlyInAnyOrder("b", "c");
++  }
++
++  @Test
++  public void aRegionCanMoveBackToTheDiskStoreItLeft() throws Exception {
++    Region<String, String> replicated = createReplicate("first", "customers");
++    Region<Integer, String> partitioned = createPartitioned("first", "orders", null);
++    replicated.put("a", "1");
++    partitioned.put(1, "1");
++
++    replicated.moveToDiskStore("second");
++    partitioned.moveToDiskStore("second");
++    replicated.put("b", "2");
++    partitioned.put(2, "2");
++    replicated.moveToDiskStore("first");
++    partitioned.moveToDiskStore("first");
++    replicated.put("c", "3");
++    partitioned.put(3, "3");
++
++    restartCache();
++    FileUtils.deleteDirectory(secondDir);
++    createDiskStore("first", firstDir);
++    assertThat(createReplicate("first", "customers").keySet())
++        .containsExactlyInAnyOrder("a", "b", "c");
++    assertThat(createPartitioned("first", "orders", null).keySet())
++        .containsExactlyInAnyOrder(1, 2, 3);
++  }
++
++  @Test(timeout = 180_000)
++  public void theOldDiskStoreKeepsNothingOfAMovedLuceneIndex() throws Exception {
++    LuceneService lucene = createIndexedRegion("first", "notes");
++    Region<String, String> region = cache.getRegion("notes");
++    region.put("a", "apple pie");
++    region.put("b", "apple tart");
++    assertThat(lucene.waitUntilFlushed("textIndex", SEPARATOR + "notes", 30, TimeUnit.SECONDS))
++        .isTrue();
++
++    region.moveToDiskStore("second");
++
++    restartCache();
++    createDiskStores();
++    lucene = createIndexedRegion("first", "notes");
++    assertThat(cache.getRegion("notes").isEmpty()).isTrue();
++    assertThat(lucene.waitUntilFlushed("textIndex", SEPARATOR + "notes", 30, TimeUnit.SECONDS))
++        .isTrue();
++    assertThat(findKeys(lucene, "notes", "apple")).isEmpty();
++  }
++
++  @Test(timeout = 300_000)
++  public void twoMovesOfOneRegionAtOnceLeaveItsDataInTheStoreItNames() throws Exception {
++    Region<Integer, String> region = cache.<Integer, String>createRegionFactory(
++        RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName("first").create("r");
++    for (int i = 0; i < 20000; i++) {
++      region.put(i, "v" + i);
++    }
++    CountDownLatch start = new CountDownLatch(1);
++    Thread toSecond = new Thread(() -> {
++      try {
++        start.await();
++        region.moveToDiskStore("second");
++      } catch (Exception refused) {
++        // either move may be refused
++      }
++    });
++    Thread toThird = new Thread(() -> {
++      try {
++        start.await();
++        region.moveToDiskStore("third");
++      } catch (Exception refused) {
++        // either move may be refused
++      }
++    });
++    toSecond.start();
++    toThird.start();
++    start.countDown();
++    toSecond.join(TimeUnit.SECONDS.toMillis(120));
++    toThird.join(TimeUnit.SECONDS.toMillis(120));
++    assertThat(toSecond.isAlive() || toThird.isAlive()).isFalse();
++    String named = region.getAttributes().getDiskStoreName();
++
++    restartCache();
++    File dir = named.equals("first") ? firstDir : named.equals("second") ? secondDir : thirdDir;
++    createDiskStore(named, dir);
++    Region<Integer, String> recovered = cache.<Integer, String>createRegionFactory(
++        RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName(named).create("r");
++    assertThat(recovered.size()).as("entries in " + named).isEqualTo(20000);
++    assertThat(recovered.get(19999)).isEqualTo("v19999");
++  }
++
++  @Test
++  public void closedReplicatedDataTakesThePathForAPartitionedRegion() throws Exception {
++    Region<String, String> closed = createReplicate("second", "orders");
++    closed.put("old", "1");
++    closed.close();
++    Region<Integer, String> region = createPartitioned("first", "orders", null);
++    region.put(1, "new");
++
++    assertThatThrownBy(() -> region.moveToDiskStore("second"));
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("first");
++    restartCache();
++    createDiskStores();
++    assertThat(createPartitioned("first", "orders", null).get(1)).isEqualTo("new");
++  }
++
++  @Test
++  public void closedPartitionedDataTakesThePathForAReplicatedRegion() throws Exception {
++    Region<Integer, String> closed = createPartitioned("second", "orders", null);
++    closed.put(1, "old");
++    closed.close();
++    Region<String, String> region = createReplicate("first", "orders");
++    region.put("a", "new");
++
++    assertThatThrownBy(() -> region.moveToDiskStore("second"));
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("first");
++    restartCache();
++    createDiskStores();
++    assertThat(createReplicate("first", "orders").get("a")).isEqualTo("new");
++  }
++
++  @Test
++  public void aStoreWithOplogsOver2GbTakesTheRegion() throws Exception {
++    // the test does not reserve gigabytes of disk for the large oplogs
++    boolean previousIgnorePreallocate = DiskStoreImpl.SET_IGNORE_PREALLOCATE;
++    DiskStoreImpl.SET_IGNORE_PREALLOCATE = true;
++    try {
++      File bigDir = temporaryFolder.newFolder("big");
++      createLargeOplogStore(bigDir);
++      Region<String, String> replicated = createReplicate("first", "r");
++      Region<Integer, String> partitioned = createPartitioned("first", "p", null);
++      for (int i = 0; i < 100; i++) {
++        replicated.put("k" + i, "v" + i);
++        partitioned.put(i, "v" + i);
++      }
++
++      replicated.moveToDiskStore("big");
++      partitioned.moveToDiskStore("big");
++      replicated.put("after", "x");
++      partitioned.put(1000, "x");
++
++      restartCache();
++      FileUtils.deleteDirectory(firstDir);
++      createLargeOplogStore(bigDir);
++      Region<String, String> r2 = createReplicate("big", "r");
++      Region<Integer, String> p2 = createPartitioned("big", "p", null);
++      assertThat(r2.size()).isEqualTo(101);
++      assertThat(p2.size()).isEqualTo(101);
++      assertThat(r2.get("k99")).isEqualTo("v99");
++      assertThat(p2.get(99)).isEqualTo("v99");
++    } finally {
++      DiskStoreImpl.SET_IGNORE_PREALLOCATE = previousIgnorePreallocate;
++    }
++  }
++
++  @Test(timeout = 600_000)
++  public void valuesWrittenPast2GbOfALargeOplogReadBack() throws Exception {
++    // the test does not reserve gigabytes of disk for the large oplogs
++    boolean previousIgnorePreallocate = DiskStoreImpl.SET_IGNORE_PREALLOCATE;
++    DiskStoreImpl.SET_IGNORE_PREALLOCATE = true;
++    try {
++      File bigDir = temporaryFolder.newFolder("big");
++      createLargeOplogStore(bigDir);
++      Region<Integer, byte[]> region = createLargeValueRegion("first");
++      for (int i = 0; i < 2300; i++) {
++        region.put(i, new byte[] {(byte) i});
++      }
++      region.moveToDiskStore("big");
++      // the moved entries get values filling more than 2 GB of one oplog of the new store, most
++      // of them only on disk
++      for (int i = 0; i < 2300; i++) {
++        region.put(i, largeValue(i));
++      }
++      for (int i = 0; i < 2300; i++) {
++        assertThat(region.get(i)).as("value " + i).isEqualTo(largeValue(i));
++      }
++
++      restartCache();
++      FileUtils.deleteDirectory(firstDir);
++      createLargeOplogStore(bigDir);
++      Region<Integer, byte[]> recovered = createLargeValueRegion("big");
++      assertThat(recovered.size()).isEqualTo(2300);
++      for (int i = 0; i < 2300; i++) {
++        assertThat(recovered.get(i)).as("recovered value " + i).isEqualTo(largeValue(i));
++      }
++    } finally {
++      DiskStoreImpl.SET_IGNORE_PREALLOCATE = previousIgnorePreallocate;
++    }
++  }
++
++  /**
++   * A disk store whose oplogs can grow to 4 GB. Its disk usage checks are off: they would otherwise
++   * ask for more than 4 GB of free space on the test machine's disk.
++   */
++  private void createLargeOplogStore(File dir) {
++    cache.createDiskStoreFactory().setDiskDirs(new File[] {dir}).setMaxOplogSize(4096)
++        .setDiskUsageWarningPercentage(0).setDiskUsageCriticalPercentage(0).create("big");
++  }
++
++  private Region<Integer, byte[]> createLargeValueRegion(String diskStore) {
++    return cache.<Integer, byte[]>createRegionFactory(RegionShortcut.LOCAL_PERSISTENT)
++        .setDiskStoreName(diskStore)
++        .setEvictionAttributes(
++            EvictionAttributes.createLRUEntryAttributes(2, EvictionAction.OVERFLOW_TO_DISK))
++        .create("large");
++  }
++
++  private static byte[] largeValue(int i) {
++    byte[] value = new byte[1024 * 1024];
++    Arrays.fill(value, (byte) i);
++    value[0] = (byte) (i >> 8);
++    return value;
++  }
++
++  @Test
++  public void aRegionClearedAfterTheMoveRecoversAcrossRestarts() throws Exception {
++    Region<String, String> replicated = createReplicate("first", "r");
++    Region<String, String> local = cache.<String, String>createRegionFactory(
++        RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName("first").create("l");
++    for (int i = 0; i < 20; i++) {
++      replicated.put("old" + i, "1");
++      local.put("old" + i, "1");
++    }
++
++    replicated.moveToDiskStore("second");
++    local.moveToDiskStore("second");
++    replicated.clear();
++    local.clear();
++    for (int i = 0; i < 10; i++) {
++      replicated.put("new" + i, "2");
++      local.put("new" + i, "2");
++    }
++
++    for (int restart = 1; restart <= 3; restart++) {
++      restartCache();
++      createDiskStore("second", secondDir);
++      Region<String, String> r = createReplicate("second", "r");
++      Region<String, String> l = cache.<String, String>createRegionFactory(
++          RegionShortcut.LOCAL_PERSISTENT).setDiskStoreName("second").create("l");
++      assertThat(r.size()).as("replicated after restart " + restart).isEqualTo(9 + restart);
++      assertThat(l.size()).as("local after restart " + restart).isEqualTo(9 + restart);
++      assertThat(r.get("new9")).isEqualTo("2");
++      assertThat(r.containsKey("old0")).isFalse();
++      // the region keeps taking writes after each restart
++      r.put("after" + restart, "3");
++      l.put("after" + restart, "3");
++    }
++  }
++
++  @Test
++  public void theOldDiskStoreCanBeDestroyedOnceTheRegionsHaveMoved() throws Exception {
++    Region<String, String> replicated = createReplicate("first", "customers");
++    Region<Integer, String> partitioned = createPartitioned("first", "orders", null);
++    Region<Integer, String> overflow = createOverflowRegion("first");
++    for (int i = 0; i < 40; i++) {
++      replicated.put("k" + i, "v" + i);
++      partitioned.put(i, "v" + i);
++      overflow.put(i, "v" + i);
++    }
++
++    replicated.moveToDiskStore("second");
++    partitioned.moveToDiskStore("second");
++    overflow.moveToDiskStore("second");
++    // no region uses the old disk store any more
++    cache.findDiskStore("first").destroy();
++
++    for (int i = 0; i < 40; i++) {
++      assertThat(overflow.get(i)).isEqualTo("v" + i);
++    }
++    replicated.put("after", "1");
++    partitioned.put(100, "1");
++    overflow.put(100, "1");
++    replicated.destroy("k0");
++    partitioned.destroy(0);
++    assertThat(replicated.get("k1")).isEqualTo("v1");
++
++    restartCache();
++    FileUtils.deleteDirectory(firstDir);
++    createDiskStore("second", secondDir);
++    Region<String, String> recovered = createReplicate("second", "customers");
++    Region<Integer, String> recoveredPartitioned = createPartitioned("second", "orders", null);
++    Region<Integer, String> recoveredOverflow = createOverflowRegion("second");
++    assertThat(recovered.size()).isEqualTo(40);
++    assertThat(recovered.get("after")).isEqualTo("1");
++    assertThat(recovered.containsKey("k0")).isFalse();
++    assertThat(recoveredPartitioned.size()).isEqualTo(40);
++    assertThat(recoveredPartitioned.containsKey(0)).isFalse();
++    assertThat(recoveredOverflow.size()).isEqualTo(41);
++    for (int i = 0; i < 40; i++) {
++      assertThat(recoveredOverflow.get(i)).isEqualTo("v" + i);
++    }
++  }
++
++  @Test
++  public void anUnknownDiskStoreIsRejected() {
++    Region<String, String> region = createReplicate("first", "orders");
++    region.put("a", "1");
++
++    assertThatThrownBy(() -> region.moveToDiskStore("missing"));
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(region.get("a")).isEqualTo("1");
++  }
++
++  @Test
++  public void destroyedRegionsAreRefused() {
++    Region<String, String> replicate = createReplicate("first", "orders");
++    Region<Integer, String> partitioned = createPartitioned("first", "ordersPr", null);
++    replicate.put("a", "1");
++    partitioned.put(1, "v1");
++    replicate.destroyRegion();
++    partitioned.destroyRegion();
++
++    assertThatThrownBy(() -> replicate.moveToDiskStore("second"))
++        .isInstanceOf(RegionDestroyedException.class);
++    assertThatThrownBy(() -> partitioned.moveToDiskStore("second"))
++        .isInstanceOf(RegionDestroyedException.class);
++  }
++
++  @Test
++  public void nonPersistentRegionsAndRegionDiskDirectoriesAreRefused() throws Exception {
++    Region<String, String> replicate =
++        cache.<String, String>createRegionFactory(RegionShortcut.REPLICATE).create("plain");
++    Region<String, String> partitioned =
++        cache.<String, String>createRegionFactory(RegionShortcut.PARTITION).create("plainPr");
++    assertThatThrownBy(() -> replicate.moveToDiskStore("second"));
++    assertThatThrownBy(() -> partitioned.moveToDiskStore("second"));
++
++    File ownDir = temporaryFolder.newFolder("own");
++    RegionFactory<String, String> factory =
++        cache.createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT);
++    factory.setDiskDirs(new File[] {ownDir});
++    Region<String, String> owned = factory.create("owned");
++    owned.put("a", "1");
++    assertThatThrownBy(() -> owned.moveToDiskStore("second"));
++    assertThat(owned.get("a")).isEqualTo("1");
++
++    restartCache();
++    createDiskStore("second", secondDir);
++    RegionFactory<String, String> again =
++        cache.createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT);
++    again.setDiskDirs(new File[] {ownDir});
++    assertThat(again.create("owned").get("a")).isEqualTo("1");
++  }
++
++  @Test(timeout = 180_000)
++  public void regionsHostedByAnotherMemberAreRefused() throws Exception {
++    int locatorPort = restartCacheWithLocator();
++    Region<String, String> replicated = createReplicate("first", "shared");
++    Region<Integer, String> partitioned = createPartitioned("first", "sharedPartitioned", null);
++
++    startOtherMember(locatorPort, "persistent", temporaryFolder.newFolder("other"));
++    replicated.put("a", "1");
++    partitioned.put(1, "1");
++
++    assertThatThrownBy(() -> replicated.moveToDiskStore("second"));
++    assertThatThrownBy(() -> partitioned.moveToDiskStore("second"));
++    assertThat(replicated.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(partitioned.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(replicated.get("a")).isEqualTo("1");
++    assertThat(partitioned.get(1)).isEqualTo("1");
++  }
++
++  @Test(timeout = 180_000)
++  public void aRegionHostedWithoutPersistenceByAnotherMemberIsRefused() throws Exception {
++    int locatorPort = restartCacheWithLocator();
++    Region<String, String> replicated = createReplicate("first", "shared");
++
++    startOtherMember(locatorPort, "memory", null);
++    replicated.put("a", "1");
++
++    assertThatThrownBy(() -> replicated.moveToDiskStore("second"));
++    assertThat(replicated.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(replicated.get("a")).isEqualTo("1");
++  }
++
++  @Test
++  public void aDiskStoreWithPersistedDataForThePathIsRefused() throws Exception {
++    // the second disk store keeps the data of a closed region with the same path
++    Region<String, String> closed = createReplicate("second", "orders");
++    closed.put("old", "1");
++    closed.close();
++    Region<String, String> region = createReplicate("first", "orders");
++    region.put("a", "1");
++
++    assertThatThrownBy(() -> region.moveToDiskStore("second"));
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("first");
++    region.put("b", "2");
++
++    restartCache();
++    createDiskStores();
++    assertThat(createReplicate("first", "orders").keySet()).containsExactlyInAnyOrder("a", "b");
++    cache.getRegion("orders").close();
++    assertThat(createReplicate("second", "orders").keySet()).containsExactly("old");
++  }
++
++  @Test
++  public void aClosedPartitionedRegionInTheDiskStoreTakesItsPath() throws Exception {
++    Region<Integer, String> closed = createPartitioned("second", "orders", null);
++    closed.put(1, "old");
++    closed.close();
++    Region<Integer, String> region = createPartitioned("first", "orders", null);
++    region.put(2, "new");
++
++    assertThatThrownBy(() -> region.moveToDiskStore("second"));
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("first");
++    assertThat(region.get(2)).isEqualTo("new");
++
++    restartCache();
++    createDiskStores();
++    assertThat(createPartitioned("first", "orders", null).get(2)).isEqualTo("new");
++    cache.getRegion("orders").close();
++    assertThat(createPartitioned("second", "orders", null).get(1)).isEqualTo("old");
++  }
++
++  @Test
++  public void dataForOtherPathsOrInOtherDiskStoresDoesNotTakeThePath() throws Exception {
++    Region<String, String> otherPath = createReplicate("second", "invoices");
++    otherPath.put("x", "1");
++    otherPath.close();
++    Region<String, String> otherStore = createReplicate("third", "orders");
++    otherStore.put("y", "1");
++    otherStore.close();
++    Region<String, String> region = createReplicate("first", "orders");
++    region.put("a", "1");
++
++    region.moveToDiskStore("second");
++
++    assertThat(region.getAttributes().getDiskStoreName()).isEqualTo("second");
++    restartCache();
++    createDiskStores();
++    assertThat(createReplicate("second", "orders").keySet()).containsExactly("a");
++    assertThat(createReplicate("second", "invoices").keySet()).containsExactly("x");
++  }
++
++  /** A put that is refused while the region moves is made again; none may be lost. */
++  private static void putUntilAccepted(Region<Integer, String> region, int key, String value)
++      throws InterruptedException {
++    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
++    while (true) {
++      try {
++        region.put(key, value);
++        return;
++      } catch (RuntimeException refused) {
++        if (System.nanoTime() > deadline) {
++          throw refused;
++        }
++        Thread.sleep(10);
++      }
++    }
++  }
++
++  private void createDiskStores() {
++    createDiskStore("first", firstDir);
++    createDiskStore("second", secondDir);
++    createDiskStore("third", thirdDir);
++  }
++
++  private void createDiskStore(String name, File dir) {
++    cache.createDiskStoreFactory().setDiskDirs(new File[] {dir}).create(name);
++  }
++
++  private void restartCache() {
++    cache.close();
++    cache = new CacheFactory().set(MCAST_PORT, "0").set(LOCATORS, "").create();
++  }
++
++  private Region<String, String> createReplicate(String diskStore, String name) {
++    return cache.<String, String>createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT)
++        .setDiskStoreName(diskStore).create(name);
++  }
++
++  private Region<Integer, String> createPartitioned(String diskStore, String name,
++      String colocatedWith) {
++    PartitionAttributesFactory<Integer, String> attributes =
++        new PartitionAttributesFactory<Integer, String>().setTotalNumBuckets(13);
++    if (colocatedWith != null) {
++      attributes.setColocatedWith(colocatedWith);
++    }
++    return cache.<Integer, String>createRegionFactory(RegionShortcut.PARTITION_PERSISTENT)
++        .setDiskStoreName(diskStore).setPartitionAttributes(attributes.create()).create(name);
++  }
++
++  private Region<Integer, String> createOverflowRegion(String diskStore) {
++    return cache.<Integer, String>createRegionFactory(RegionShortcut.LOCAL_PERSISTENT)
++        .setDiskStoreName(diskStore)
++        .setEvictionAttributes(
++            EvictionAttributes.createLRUEntryAttributes(5, EvictionAction.OVERFLOW_TO_DISK))
++        .create("spill");
++  }
++
++  private Region<Integer, String> createOverflowPartitioned(String diskStore) {
++    return cache.<Integer, String>createRegionFactory(RegionShortcut.PARTITION_PERSISTENT)
++        .setDiskStoreName(diskStore)
++        .setPartitionAttributes(new PartitionAttributesFactory<Integer, String>()
++            .setTotalNumBuckets(5).create())
++        .setEvictionAttributes(
++            EvictionAttributes.createLRUEntryAttributes(5, EvictionAction.OVERFLOW_TO_DISK))
++        .create("spillPartitioned");
++  }
++
++  private LuceneService createIndexedRegion(String diskStore, String name) {
++    LuceneService lucene = LuceneServiceProvider.get(cache);
++    lucene.createIndexFactory().addField(LuceneService.REGION_VALUE_FIELD)
++        .create("textIndex", SEPARATOR + name);
++    cache.<String, String>createRegionFactory(RegionShortcut.PARTITION_PERSISTENT)
++        .setDiskStoreName(diskStore)
++        .setPartitionAttributes(new PartitionAttributesFactory<String, String>()
++            .setTotalNumBuckets(5).create())
++        .create(name);
++    return lucene;
++  }
++
++  private static Collection<Object> findKeys(LuceneService lucene, String regionName, String text)
++      throws Exception {
++    return lucene.createLuceneQueryFactory()
++        .create("textIndex", SEPARATOR + regionName, text, LuceneService.REGION_VALUE_FIELD)
++        .findKeys();
++  }
++
++  private static <K, V> CacheListenerAdapter<K, V> countingListener(AtomicInteger events) {
++    return new CacheListenerAdapter<K, V>() {
++      @Override
++      public void afterCreate(EntryEvent<K, V> event) {
++        events.incrementAndGet();
++      }
++
++      @Override
++      public void afterUpdate(EntryEvent<K, V> event) {
++        events.incrementAndGet();
++      }
++
++      @Override
++      public void afterInvalidate(EntryEvent<K, V> event) {
++        events.incrementAndGet();
++      }
++
++      @Override
++      public void afterDestroy(EntryEvent<K, V> event) {
++        events.incrementAndGet();
++      }
++    };
++  }
++
++  /** Restarts this member's cache with a locator other members can join; returns its port. */
++  private int restartCacheWithLocator() throws Exception {
++    cache.close();
++    int locatorPort = AvailablePortHelper.getRandomAvailableTCPPort();
++    String locator = "localhost[" + locatorPort + "]";
++    cache = new CacheFactory().set(MCAST_PORT, "0").set(START_LOCATOR, locator)
++        .set(LOCATORS, locator).set(ENABLE_CLUSTER_CONFIGURATION, "false")
++        .set(JMX_MANAGER, "false").set(HTTP_SERVICE_PORT, "0").create();
++    createDiskStores();
++    return locatorPort;
++  }
++
++  /**
++   * Starts another member that hosts the shared regions: "persistent" keeps them in a disk store
++   * in diskDir, "memory" keeps a replicated copy in memory only.
++   */
++  private void startOtherMember(int locatorPort, String mode, File diskDir) throws Exception {
++    File log = temporaryFolder.newFile();
++    List<String> command = new ArrayList<>(Arrays.asList(
++        System.getProperty("java.home") + File.separator + "bin" + File.separator + "java",
++        "-Xmx512m", "-cp", System.getProperty("java.class.path"), OtherMember.class.getName(),
++        String.valueOf(locatorPort), mode,
++        diskDir == null ? "" : diskDir.getAbsolutePath()));
++    Process process =
++        new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start();
++    otherProcesses.add(process);
++    await().until(() -> {
++      String output = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
++      if (!process.isAlive()) {
++        throw new AssertionError("the other member exited:\n" + output);
++      }
++      return output.contains("READY");
++    });
++  }
++
++  /** Another member hosting the shared regions, in its own JVM. */
++  public static class OtherMember {
++    public static void main(String[] args) throws Exception {
++      Cache peer = new CacheFactory().set(MCAST_PORT, "0")
++          .set(LOCATORS, "localhost[" + args[0] + "]").set(USE_CLUSTER_CONFIGURATION, "false")
++          .create();
++      if (args[1].equals("memory")) {
++        // a copy of the region that is kept in memory only
++        peer.createRegionFactory(RegionShortcut.REPLICATE).create("shared");
++      } else {
++        peer.createDiskStoreFactory().setDiskDirs(new File[] {new File(args[2])}).create("first");
++        peer.createRegionFactory(RegionShortcut.REPLICATE_PERSISTENT).setDiskStoreName("first")
++            .create("shared");
++        peer.createRegionFactory(RegionShortcut.PARTITION_PERSISTENT).setDiskStoreName("first")
++            .setPartitionAttributes(new PartitionAttributesFactory<Integer, String>()
++                .setTotalNumBuckets(13).create())
++            .create("sharedPartitioned");
++      }
++      System.out.println("READY");
++      // run until the test closes this process's input
++      while (System.in.read() >= 0) {
++      }
++      System.exit(0);
++    }
++  }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..b7471fa
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,125 @@
++#!/usr/bin/env bash
++# Runs the Region.moveToDiskStore tests (new) or the existing region, disk store and index tests (base) and
++# writes one JUnit XML report.
++set -uo pipefail
++
++NEW_TEST_FILE="geode-core/src/integrationTest/java/org/apache/geode/internal/cache/RegionMoveToDiskStore3f8b1dIntegrationTest.java"
++NEW_CLASS="org.apache.geode.internal.cache.RegionMoveToDiskStore3f8b1dIntegrationTest"
++P="org.apache.geode.internal.cache"
++BASE_SELECTION=(--tests "$P.DiskRegionAttributesIntegrationTest" --tests "$P.DiskStoreImplIntegrationTest"
++  --tests "$P.PartitionedRegionIntegrationTest" --tests "$P.PartitionedRegionQueryEvaluatorIntegrationTest"
++  --tests "$P.RegionSizeIntegrationTest" --tests "$P.DiskRegionCompactor*"
++  --tests "org.apache.geode.cache.query.internal.index.AbstractIndexMaintenanceIntegrationTest"
++  --tests "$P.persistence.*")
++MIN_BASE_CASES=30
++
++usage() {
++  echo "usage: test.sh --output_path <junit.xml> {base|new}" >&2
++  exit 2
++}
++
++OUTPUT_PATH=""
++MODE=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path | --output-path)
++      [ $# -ge 2 ] || usage
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    --output_path=* | --output-path=*)
++      OUTPUT_PATH="${1#*=}"
++      shift
++      ;;
++    base | new)
++      [ -z "$MODE" ] || usage
++      MODE="$1"
++      shift
++      ;;
++    *) usage ;;
++  esac
++done
++[ -n "$OUTPUT_PATH" ] && [ -n "$MODE" ] || usage
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
++export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
++
++# Geode needs the member's host name to resolve, which it may not in an offline sandbox.
++HOSTS_FILE="$(mktemp)"
++printf '127.0.0.1 localhost %s\n' "$(hostname)" >"$HOSTS_FILE"
++export JAVA_TOOL_OPTIONS="-Djdk.net.hosts.file=$HOSTS_FILE"
++
++LOG="$(mktemp)"
++restore() {
++  [ -f "$NEW_TEST_FILE.stashed" ] && mv "$NEW_TEST_FILE.stashed" "$NEW_TEST_FILE"
++  rm -f "$HOSTS_FILE"
++}
++trap restore EXIT
++
++RESULTS=geode-core/build/integrationTest-results
++rm -rf "$RESULTS"
++# the image keeps the wrapper distribution and the build plugins in this Gradle home
++[ -d /opt/gradle-home ] && export GRADLE_USER_HOME=/opt/gradle-home
++GRADLE=(./gradlew --no-daemon --offline --continue -q -x javadoc)
++
++if [ "$MODE" = new ]; then
++  "${GRADLE[@]}" :geode-core:integrationTest --tests "$NEW_CLASS" >"$LOG" 2>&1 </dev/null
++else
++  # The new tests call an API the base code lacks, and the whole source set compiles first.
++  [ -f "$NEW_TEST_FILE" ] && mv "$NEW_TEST_FILE" "$NEW_TEST_FILE.stashed"
++  "${GRADLE[@]}" :geode-core:integrationTest "${BASE_SELECTION[@]}" >"$LOG" 2>&1 </dev/null
++fi
++STATUS=$?
++cat "$LOG"
++
++python3 - "$MODE" "$RESULTS" "$OUTPUT_PATH" "$LOG" "$NEW_TEST_FILE" "$NEW_CLASS" "$MIN_BASE_CASES" <<'PY'
++import glob, os, re, sys
++import xml.etree.ElementTree as ET
++
++mode, results, output, log, new_file, new_class, min_base = sys.argv[1:8]
++suites = ET.Element("testsuites")
++cases = 0
++for path in sorted(glob.glob(os.path.join(results, "TEST-*.xml"))):
++    suite = ET.parse(path).getroot()
++    suites.append(suite)
++    cases += len(suite.findall("testcase"))
++
++tail = open(log, errors="replace").read()[-3000:]
++if mode == "new" and cases == 0:
++    # Nothing ran: the build or test compilation failed. Report every new test as failed.
++    names = re.findall(r"@Test(?:\([^)]*\))?\s+public void (\w+)\(", open(new_file).read()) if os.path.exists(new_file) else []
++    suite = ET.SubElement(suites, "testsuite", name=new_class, tests=str(max(len(names), 1)),
++                          failures=str(max(len(names), 1)), errors="0")
++    for name in names or ["build"]:
++        case = ET.SubElement(suite, "testcase", classname=new_class, name=name)
++        ET.SubElement(case, "failure", message="the tests did not run").text = tail
++elif mode == "new":
++    # a new test that did not run (a crash part way, a skipped test) counts as failed
++    names = re.findall(r"@Test(?:\([^)]*\))?\s+public void (\w+)\(", open(new_file).read())
++    ran = {c.get("name") for s in suites for c in s.findall("testcase") if c.find("skipped") is None}
++    missing = [n for n in names if n not in ran]
++    if missing:
++        suite = ET.SubElement(suites, "testsuite", name=new_class + ".missing",
++                              tests=str(len(missing)), failures=str(len(missing)), errors="0")
++        for name in missing:
++            case = ET.SubElement(suite, "testcase", classname=new_class, name=name)
++            ET.SubElement(case, "failure", message="the test did not run").text = tail
++elif mode == "base" and cases < int(min_base):
++    suite = ET.SubElement(suites, "testsuite", name="base", tests="1", failures="1", errors="0")
++    case = ET.SubElement(suite, "testcase", classname="base", name="baseline_ran")
++    ET.SubElement(case, "failure", message=f"only {cases} baseline tests ran").text = tail
++ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
++PY
++
++python3 - "$OUTPUT_PATH" <<'PY'
++import sys
++import xml.etree.ElementTree as ET
++root = ET.parse(sys.argv[1]).getroot()
++bad = [c for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None]
++sys.exit(1 if bad else 0)
++PY

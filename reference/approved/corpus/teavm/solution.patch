@@ -1,0 +1,3759 @@
+diff --git a/core/src/main/java/org/teavm/backend/wasm/WasmFunctionTypes.java b/core/src/main/java/org/teavm/backend/wasm/WasmFunctionTypes.java
+index 02a1e5dc0..deb19aa63 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/WasmFunctionTypes.java
++++ b/core/src/main/java/org/teavm/backend/wasm/WasmFunctionTypes.java
+@@ -40,6 +40,15 @@ public class WasmFunctionTypes {
+         });
+     }
+ 
++    /**
++     * Tells whether the type was produced by this registry, which means that requesting the same signature
++     * again, in this or a later build, yields an equivalent type.
++     */
++    public boolean isInterned(WasmFunctionType type) {
++        var signature = new WasmSignature(type.getReturnTypes(), type.getParameterTypes());
++        return types.get(signature) == type;
++    }
++
+     public WasmFunctionType of(WasmType returnType, WasmType... parameterTypes) {
+         return get(new WasmSignature(returnType != null ? List.of(returnType) : List.of(), List.of(parameterTypes)));
+     }
+diff --git a/core/src/main/java/org/teavm/backend/wasm/WasmGCTarget.java b/core/src/main/java/org/teavm/backend/wasm/WasmGCTarget.java
+index 526ce38f5..5adb00285 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/WasmGCTarget.java
++++ b/core/src/main/java/org/teavm/backend/wasm/WasmGCTarget.java
+@@ -29,6 +29,7 @@ import java.util.ServiceLoader;
+ import java.util.Set;
+ import java.util.function.Supplier;
+ import org.teavm.backend.c.analyze.InteropDependencyListener;
++import org.teavm.backend.wasm.cache.WasmGCFunctionCache;
+ import org.teavm.backend.wasm.debug.CompositeDebugLines;
+ import org.teavm.backend.wasm.debug.DebugLines;
+ import org.teavm.backend.wasm.debug.ExternalDebugFile;
+@@ -115,6 +116,7 @@ public class WasmGCTarget implements TeaVMTarget, TeaVMWasmGCHost {
+     private boolean obfuscated;
+     private boolean debugInfo;
+     private boolean compactMode;
++    private WasmGCFunctionCache functionCache;
+     private SourceMapBuilder sourceMapBuilder;
+     private String sourceMapLocation;
+     private WasmDebugInfoLocation debugLocation = WasmDebugInfoLocation.EXTERNAL;
+@@ -170,6 +172,15 @@ public class WasmGCTarget implements TeaVMTarget, TeaVMWasmGCHost {
+         this.sharedBuffer = sharedBuffer;
+     }
+ 
++    /**
++     * Sets the cache of generated function bodies used by incremental builds. With a cache, the target reuses
++     * the body an earlier build produced for a method whenever generating it again would produce the same code,
++     * and stores every body it does generate.
++     */
++    public void setFunctionCache(WasmGCFunctionCache functionCache) {
++        this.functionCache = functionCache;
++    }
++
+     public void setCompactMode(boolean compactMode) {
+         this.compactMode = compactMode;
+     }
+@@ -244,6 +255,11 @@ public class WasmGCTarget implements TeaVMTarget, TeaVMWasmGCHost {
+         return List.of(this);
+     }
+ 
++    @Override
++    public String getProgramOptionsFingerprint() {
++        return "strict=" + strict;
++    }
++
+     @Override
+     public void beforeInlining(Program program, MethodReader method) {
+         if (strict) {
+@@ -325,6 +341,11 @@ public class WasmGCTarget implements TeaVMTarget, TeaVMWasmGCHost {
+         declarationsGenerator.setAsyncMethodFinder(asyncMethodFinder);
+         declarationsGenerator.setFriendlyToDebugger(controller.isFriendlyToDebugger());
+         declarationsGenerator.setCompactMode(compactMode);
++        if (functionCache != null) {
++            declarationsGenerator.setFunctionCache(functionCache, controller.getCacheStatus(),
++                    getProgramOptionsFingerprint() + ";compact=" + compactMode + ";debugger="
++                    + controller.isFriendlyToDebugger() + ";level=" + controller.getOptimizationLevel());
++        }
+         var moduleGenerator = new WasmGCModuleGenerator(declarationsGenerator);
+         var codeGenContext = createCodeGenContext(classes, declarationsGenerator,
+                 asyncMethodFinder.getAsyncFamilyMethods());
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/DiskWasmGCFunctionCache.java b/core/src/main/java/org/teavm/backend/wasm/cache/DiskWasmGCFunctionCache.java
+new file mode 100644
+index 000000000..b575e8bce
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/DiskWasmGCFunctionCache.java
+@@ -0,0 +1,154 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.io.BufferedOutputStream;
++import java.io.ByteArrayInputStream;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.function.Supplier;
++import org.teavm.cache.CacheStatus;
++import org.teavm.cache.FileNameEncoder;
++import org.teavm.cache.VarDataInput;
++import org.teavm.cache.VarDataOutput;
++import org.teavm.model.MethodReference;
++
++/**
++ * Keeps generated function bodies in a directory, one file per method, so that a later build in a different
++ * process can reuse them.
++ */
++public class DiskWasmGCFunctionCache implements WasmGCFunctionCache {
++    private static final String EXTENSION = ".teavm-wasm-gc";
++    private static final int FORMAT_VERSION = 2;
++    private final File directory;
++    private final Map<MethodReference, Item> cache = new HashMap<>();
++    private final Map<MethodReference, Item> newItems = new LinkedHashMap<>();
++
++    public DiskWasmGCFunctionCache(File directory) {
++        this.directory = directory;
++    }
++
++    @Override
++    public WasmGCCachedFunction get(MethodReference method, CacheStatus cacheStatus) {
++        var item = cache.get(method);
++        if (item == null) {
++            item = read(method);
++            cache.put(method, item);
++        }
++        if (item.function == null) {
++            return null;
++        }
++        for (var dependency : item.dependencies) {
++            if (cacheStatus.isStaleClass(dependency)) {
++                return null;
++            }
++        }
++        return item.function;
++    }
++
++    private Item read(MethodReference method) {
++        var file = getMethodFile(method);
++        if (!file.isFile()) {
++            return MISSING;
++        }
++        // A damaged or partially written entry is a cache miss; the body will be generated and stored again
++        try {
++            var bytes = Files.readAllBytes(file.toPath());
++            var stream = new ByteArrayInputStream(bytes);
++            var input = new VarDataInput(stream);
++            if (input.readUnsigned() != FORMAT_VERSION || !method.toString().equals(input.read())) {
++                return MISSING;
++            }
++            var count = input.readUnsigned();
++            if (count < 0 || count > stream.available()) {
++                return MISSING;
++            }
++            var dependencies = new String[count];
++            for (var i = 0; i < count; ++i) {
++                dependencies[i] = input.read();
++                if (dependencies[i] == null) {
++                    return MISSING;
++                }
++            }
++            var length = input.readUnsigned();
++            if (length < 0 || length != stream.available()) {
++                return MISSING;
++            }
++            return new Item(new WasmGCCachedFunction(stream.readAllBytes()), dependencies);
++        } catch (IOException | RuntimeException e) {
++            return MISSING;
++        }
++    }
++
++    @Override
++    public void store(MethodReference method, WasmGCCachedFunction function, Supplier<String[]> dependencies) {
++        var item = new Item(function, dependencies.get().clone());
++        cache.put(method, item);
++        newItems.put(method, item);
++    }
++
++    public void flush() throws IOException {
++        for (var entry : newItems.entrySet()) {
++            var file = getMethodFile(entry.getKey());
++            file.getParentFile().mkdirs();
++            var item = entry.getValue();
++            // Write next to the entry and move it into place, so an interrupted flush never leaves half an entry
++            var temporary = Files.createTempFile(file.getParentFile().toPath(), file.getName(), ".tmp").toFile();
++            var moved = false;
++            try {
++                try (var output = new VarDataOutput(new BufferedOutputStream(new FileOutputStream(temporary)))) {
++                    output.writeUnsigned(FORMAT_VERSION);
++                    output.write(entry.getKey().toString());
++                    output.writeUnsigned(item.dependencies.length);
++                    for (var dependency : item.dependencies) {
++                        output.write(dependency);
++                    }
++                    output.writeBytes(item.function.rawData());
++                }
++                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
++                moved = true;
++            } finally {
++                if (!moved) {
++                    Files.deleteIfExists(temporary.toPath());
++                }
++            }
++        }
++        newItems.clear();
++    }
++
++    private File getMethodFile(MethodReference method) {
++        var dir = new File(directory, method.getClassName().replace('.', '/'));
++        return new File(dir, FileNameEncoder.encodeFileName(method.getDescriptor().toString()) + EXTENSION);
++    }
++
++    private static final Item MISSING = new Item(null, new String[0]);
++
++    private static class Item {
++        final WasmGCCachedFunction function;
++        final String[] dependencies;
++
++        Item(WasmGCCachedFunction function, String[] dependencies) {
++            this.function = function;
++            this.dependencies = dependencies;
++        }
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCachedFunction.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCachedFunction.java
+new file mode 100644
+index 000000000..b87befa00
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCachedFunction.java
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.util.Arrays;
++
++/**
++ * An encoded Wasm GC function body. The content is produced and interpreted by
++ * {@link WasmGCFunctionCodec}; caches treat it as an opaque byte sequence.
++ */
++public final class WasmGCCachedFunction {
++    private final byte[] data;
++
++    public WasmGCCachedFunction(byte[] data) {
++        this.data = data.clone();
++    }
++
++    public byte[] getData() {
++        return data.clone();
++    }
++
++    byte[] rawData() {
++        return data;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        return o instanceof WasmGCCachedFunction && Arrays.equals(data, ((WasmGCCachedFunction) o).data);
++    }
++
++    @Override
++    public int hashCode() {
++        return Arrays.hashCode(data);
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCodegenFacts.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCodegenFacts.java
+new file mode 100644
+index 000000000..c95e1e680
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCCodegenFacts.java
+@@ -0,0 +1,101 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.util.Collection;
++import java.util.LinkedHashSet;
++import java.util.Objects;
++import java.util.Set;
++
++/**
++ * Whole-program answers the code generator relied on while producing a function body. A cached body is only
++ * valid while every one of these answers is still the same, even if the method itself did not change.
++ */
++public final class WasmGCCodegenFacts {
++    /** {@code a} resolves to {@code b} through the class hierarchy ({@code b} is empty when it did not). */
++    public static final int RESOLUTION = 0;
++    /**
++     * Class {@code a} and all of its ancestors are declared as summarized by {@code b}. Type inference, casts and
++     * type tests of the body were derived from this.
++     */
++    public static final int HIERARCHY = 1;
++    /**
++     * The virtual table of class {@code a} has an entry for the descriptor at the start of {@code b}, held by the
++     * table and cast to the ancestor named after it, or lacks it ({@code -}).
++     */
++    public static final int VIRTUAL_ENTRY = 2;
++    /** The structure of class {@code a} is (or is not) a supertype of the structure of type {@code b}. */
++    public static final int SUPERTYPE = 3;
++    /**
++     * Class {@code a} has (or has not) a dynamic initializer, which class info keeps as well when {@code b} is not
++     * empty.
++     */
++    public static final int DYNAMIC_INITIALIZER = 4;
++    /** Method {@code a} is (or is not) suspending. */
++    public static final int SUSPENDING = 5;
++    /** The body was generated under the build options summarized by {@code a}. */
++    public static final int OPTIONS = 6;
++    /**
++     * The body was generated from a program whose fingerprint is {@code b}. Whole-program optimizations (inlining,
++     * devirtualization, class initialization elimination) and build options such as assertion removal can change
++     * a method's program without its class changing.
++     */
++    public static final int PROGRAM = 7;
++    /** The inline intrinsic {@code a} generated its code from the whole-program state described by {@code b}. */
++    public static final int INTRINSIC_STATE = 8;
++
++    private final Set<Fact> facts = new LinkedHashSet<>();
++
++    public void add(int kind, String a, String b, boolean value) {
++        facts.add(new Fact(kind, a, b != null ? b : "", value));
++    }
++
++    public Collection<Fact> getFacts() {
++        return facts;
++    }
++
++    public static final class Fact {
++        public final int kind;
++        public final String a;
++        public final String b;
++        public final boolean value;
++
++        public Fact(int kind, String a, String b, boolean value) {
++            this.kind = kind;
++            this.a = a;
++            this.b = b;
++            this.value = value;
++        }
++
++        @Override
++        public boolean equals(Object o) {
++            if (!(o instanceof Fact)) {
++                return false;
++            }
++            var that = (Fact) o;
++            return kind == that.kind && value == that.value && a.equals(that.a) && b.equals(that.b);
++        }
++
++        @Override
++        public int hashCode() {
++            return Objects.hash(kind, a, b, value);
++        }
++    }
++
++    public interface Validator {
++        boolean holds(Fact fact);
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeySource.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeySource.java
+new file mode 100644
+index 000000000..70399d6e1
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeySource.java
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.util.function.BiConsumer;
++import org.teavm.backend.wasm.model.WasmFunction;
++
++/**
++ * Implemented by generators that create module entities on demand, to report which build-independent key
++ * re-creates each entity they made so far.
++ */
++public interface WasmGCEntityKeySource {
++    void collectEntityKeys(BiConsumer<Object, String> sink);
++
++    /**
++     * Returns the function this source reported under the key, creating it in the current build if needed, or
++     * {@code null} when the source does not create functions by itself.
++     */
++    default WasmFunction resolveFunction(String key) {
++        return null;
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeys.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeys.java
+new file mode 100644
+index 000000000..e325624a2
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityKeys.java
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import org.teavm.backend.wasm.model.WasmNumType;
++import org.teavm.backend.wasm.model.WasmPackedType;
++import org.teavm.backend.wasm.model.WasmStorageType;
++import org.teavm.backend.wasm.model.WasmType;
++import org.teavm.model.FieldReference;
++import org.teavm.model.MethodDescriptor;
++import org.teavm.model.MethodReference;
++import org.teavm.model.ValueType;
++
++/**
++ * Spellings of the build-independent keys shared by the entity sources and the resolver.
++ */
++public final class WasmGCEntityKeys {
++    public static final String STATIC_METHOD = "s:";
++    public static final String INSTANCE_METHOD = "i:";
++    public static final String CLASS_STRUCTURE = "cs:";
++    public static final String CLASS_ARRAY = "ca:";
++    public static final String VIRTUAL_TABLE = "cv:";
++    public static final String CLASS_POINTER = "cp:";
++    public static final String VIRTUAL_TABLE_POINTER = "cvp:";
++    public static final String INITIALIZER_POINTER = "ci:";
++    public static final String ARRAY_CONSTRUCTOR = "na:";
++    public static final String SUPERTYPE_FUNCTION = "st:";
++    public static final String ARRAY_SUPERTYPE_FUNCTION = "sta";
++    public static final String STATIC_FIELD = "sf:";
++    public static final String STRING = "str:";
++    public static final String OBJECT_ARRAY = "ao";
++    public static final String PRIMITIVE_ARRAY = "ap:";
++    public static final String EXCEPTION_TAG = "tag";
++    public static final String DUMMY_INITIALIZER = "dummy";
++    public static final String GET_ARRAY_CLASS = "arrcls";
++    public static final String INTRINSIC_HELPER = "ih:";
++    public static final String REFLECTION_CLASS_INFO = "rci";
++    public static final String CLASS_OBJECT_FUNCTION = "rcof";
++    public static final String ENUM_CONSTANTS_ARRAY = "rec";
++    public static final String INTERFACES_ARRAY = "rif";
++    public static final String MULTI_ARRAY_CONSTRUCTOR = "nma:";
++
++    public static final String RAW_FIELD = "#";
++    public static final String NAMED_FIELD = "n:";
++    public static final String JAVA_FIELD = "f:";
++    public static final String VIRTUAL_METHOD = "v:";
++
++    private WasmGCEntityKeys() {
++    }
++
++    public static String method(MethodReference method, boolean isStatic) {
++        return (isStatic ? STATIC_METHOD : INSTANCE_METHOD) + method;
++    }
++
++    public static String type(String prefix, ValueType type) {
++        return prefix + type;
++    }
++
++    public static String staticField(FieldReference field) {
++        return STATIC_FIELD + field.getClassName() + "#" + field.getFieldName();
++    }
++
++    public static FieldReference parseField(String text) {
++        var index = text.lastIndexOf('#');
++        return index < 0 ? null : new FieldReference(text.substring(0, index), text.substring(index + 1));
++    }
++
++    public static String javaField(FieldReference field) {
++        return JAVA_FIELD + field.getClassName() + "#" + field.getFieldName();
++    }
++
++    public static String virtualMethod(MethodDescriptor descriptor) {
++        return VIRTUAL_METHOD + descriptor;
++    }
++
++    public static String primitiveArray(WasmStorageType storage) {
++        if (storage instanceof WasmStorageType.Packed) {
++            return PRIMITIVE_ARRAY + "p" + ((WasmStorageType.Packed) storage).type.name();
++        }
++        var type = ((WasmStorageType.Regular) storage).type;
++        if (type instanceof WasmType.Number) {
++            return PRIMITIVE_ARRAY + "n" + ((WasmType.Number) type).number.name();
++        }
++        return null;
++    }
++
++    public static WasmStorageType parsePrimitiveArray(String payload) {
++        if (payload.startsWith("p")) {
++            return WasmStorageType.packed(WasmPackedType.valueOf(payload.substring(1)));
++        }
++        if (payload.startsWith("n")) {
++            return WasmType.num(WasmNumType.valueOf(payload.substring(1))).asStorage();
++        }
++        return null;
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityResolver.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityResolver.java
+new file mode 100644
+index 000000000..2852424d0
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCEntityResolver.java
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.util.List;
++import org.teavm.backend.wasm.model.WasmCompositeType;
++import org.teavm.backend.wasm.model.WasmFunction;
++import org.teavm.backend.wasm.model.WasmFunctionType;
++import org.teavm.backend.wasm.model.WasmGlobal;
++import org.teavm.backend.wasm.model.WasmStructure;
++import org.teavm.backend.wasm.model.WasmTag;
++import org.teavm.backend.wasm.model.WasmType;
++
++/**
++ * Translates module entities referenced by a function body into build-independent keys and back.
++ *
++ * <p>Every {@code keyOf} method returns {@code null} for an entity that has no stable identity across builds.
++ * A body referencing such an entity can not be cached. Every resolving method returns {@code null} when the key
++ * can not be satisfied by the current build, which makes the cached body unusable.</p>
++ */
++public interface WasmGCEntityResolver {
++    /** Marker key for function types that are identified by their signature alone. */
++    String SIGNATURE_KEY = "sig";
++
++    String keyOf(WasmCompositeType type);
++
++    String keyOf(WasmFunction function);
++
++    String keyOf(WasmGlobal global);
++
++    String keyOf(WasmTag tag);
++
++    WasmCompositeType compositeType(String key);
++
++    WasmFunctionType functionType(List<? extends WasmType> returnTypes, List<? extends WasmType> parameterTypes);
++
++    WasmFunction function(String key);
++
++    WasmGlobal global(String key);
++
++    WasmTag tag(String key);
++
++    /**
++     * Describes a field of a structure in a build-independent way, or returns {@code null} when the field
++     * position has no stable meaning.
++     */
++    String fieldKey(WasmStructure structure, int index);
++
++    /** Returns the position of the field described by the key, or {@code -1}. */
++    int fieldIndex(WasmStructure structure, String key);
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCache.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCache.java
+new file mode 100644
+index 000000000..9e549a72e
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCache.java
+@@ -0,0 +1,43 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.util.function.Supplier;
++import org.teavm.cache.CacheStatus;
++import org.teavm.model.MethodReference;
++
++/**
++ * Stores generated Wasm GC function bodies between incremental builds.
++ *
++ * <p>An entry is an opaque, self-describing encoding of a function body together with the facts its
++ * generation relied on. The cache only decides whether an entry survived the classes it depends on;
++ * whether the body is still valid for the current program is decided by the backend when it reads the
++ * entry back.</p>
++ */
++public interface WasmGCFunctionCache {
++    /**
++     * Returns the entry stored for the method, or {@code null} when there is none or when one of the
++     * classes the entry depends on is stale.
++     */
++    WasmGCCachedFunction get(MethodReference method, CacheStatus cacheStatus);
++
++    /**
++     * Stores an entry for the method, replacing any earlier one. {@code dependencies} names the classes whose
++     * change makes the entry unusable. An entry with no data is stored when the method was generated again but
++     * its new body could not be cached; it only prevents the earlier entry from being reused.
++     */
++    void store(MethodReference method, WasmGCCachedFunction function, Supplier<String[]> dependencies);
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCodec.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCodec.java
+new file mode 100644
+index 000000000..9586e0b83
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCFunctionCodec.java
+@@ -0,0 +1,1114 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import org.teavm.backend.wasm.debug.info.VariableType;
++import org.teavm.backend.wasm.model.WasmArray;
++import org.teavm.backend.wasm.model.WasmBlockType;
++import org.teavm.backend.wasm.model.WasmCompositeType;
++import org.teavm.backend.wasm.model.WasmFunction;
++import org.teavm.backend.wasm.model.WasmFunctionType;
++import org.teavm.backend.wasm.model.WasmGlobal;
++import org.teavm.backend.wasm.model.WasmLocal;
++import org.teavm.backend.wasm.model.WasmNumType;
++import org.teavm.backend.wasm.model.WasmStructure;
++import org.teavm.backend.wasm.model.WasmTag;
++import org.teavm.backend.wasm.model.WasmType;
++import org.teavm.backend.wasm.model.instruction.WasmArrayCopy;
++import org.teavm.backend.wasm.model.instruction.WasmArrayGet;
++import org.teavm.backend.wasm.model.instruction.WasmArrayLength;
++import org.teavm.backend.wasm.model.instruction.WasmArrayNewDefault;
++import org.teavm.backend.wasm.model.instruction.WasmArrayNewFixed;
++import org.teavm.backend.wasm.model.instruction.WasmArraySet;
++import org.teavm.backend.wasm.model.instruction.WasmBlock;
++import org.teavm.backend.wasm.model.instruction.WasmBranch;
++import org.teavm.backend.wasm.model.instruction.WasmBreak;
++import org.teavm.backend.wasm.model.instruction.WasmCall;
++import org.teavm.backend.wasm.model.instruction.WasmCallReference;
++import org.teavm.backend.wasm.model.instruction.WasmCast;
++import org.teavm.backend.wasm.model.instruction.WasmCastBranch;
++import org.teavm.backend.wasm.model.instruction.WasmCastCondition;
++import org.teavm.backend.wasm.model.instruction.WasmCatchClause;
++import org.teavm.backend.wasm.model.instruction.WasmConditional;
++import org.teavm.backend.wasm.model.instruction.WasmConversion;
++import org.teavm.backend.wasm.model.instruction.WasmCopy;
++import org.teavm.backend.wasm.model.instruction.WasmDrop;
++import org.teavm.backend.wasm.model.instruction.WasmExternConversion;
++import org.teavm.backend.wasm.model.instruction.WasmExternConversionType;
++import org.teavm.backend.wasm.model.instruction.WasmFill;
++import org.teavm.backend.wasm.model.instruction.WasmFloat32Constant;
++import org.teavm.backend.wasm.model.instruction.WasmFloat64Constant;
++import org.teavm.backend.wasm.model.instruction.WasmFloatBinary;
++import org.teavm.backend.wasm.model.instruction.WasmFloatBinaryOperation;
++import org.teavm.backend.wasm.model.instruction.WasmFloatType;
++import org.teavm.backend.wasm.model.instruction.WasmFloatUnary;
++import org.teavm.backend.wasm.model.instruction.WasmFloatUnaryOperation;
++import org.teavm.backend.wasm.model.instruction.WasmFunctionReference;
++import org.teavm.backend.wasm.model.instruction.WasmGetGlobal;
++import org.teavm.backend.wasm.model.instruction.WasmGetLocal;
++import org.teavm.backend.wasm.model.instruction.WasmIndirectCall;
++import org.teavm.backend.wasm.model.instruction.WasmInstruction;
++import org.teavm.backend.wasm.model.instruction.WasmInstructionList;
++import org.teavm.backend.wasm.model.instruction.WasmInt31Get;
++import org.teavm.backend.wasm.model.instruction.WasmInt31Reference;
++import org.teavm.backend.wasm.model.instruction.WasmInt32Constant;
++import org.teavm.backend.wasm.model.instruction.WasmInt32Subtype;
++import org.teavm.backend.wasm.model.instruction.WasmInt64Constant;
++import org.teavm.backend.wasm.model.instruction.WasmInt64Subtype;
++import org.teavm.backend.wasm.model.instruction.WasmIntBinary;
++import org.teavm.backend.wasm.model.instruction.WasmIntBinaryOperation;
++import org.teavm.backend.wasm.model.instruction.WasmIntType;
++import org.teavm.backend.wasm.model.instruction.WasmIntUnary;
++import org.teavm.backend.wasm.model.instruction.WasmIntUnaryOperation;
++import org.teavm.backend.wasm.model.instruction.WasmIsNull;
++import org.teavm.backend.wasm.model.instruction.WasmLoadFloat32;
++import org.teavm.backend.wasm.model.instruction.WasmLoadFloat64;
++import org.teavm.backend.wasm.model.instruction.WasmLoadInt32;
++import org.teavm.backend.wasm.model.instruction.WasmLoadInt64;
++import org.teavm.backend.wasm.model.instruction.WasmMemoryGrow;
++import org.teavm.backend.wasm.model.instruction.WasmNullBranch;
++import org.teavm.backend.wasm.model.instruction.WasmNullCondition;
++import org.teavm.backend.wasm.model.instruction.WasmNullConstant;
++import org.teavm.backend.wasm.model.instruction.WasmReferencesEqual;
++import org.teavm.backend.wasm.model.instruction.WasmReturn;
++import org.teavm.backend.wasm.model.instruction.WasmSetGlobal;
++import org.teavm.backend.wasm.model.instruction.WasmSetLocal;
++import org.teavm.backend.wasm.model.instruction.WasmSignedType;
++import org.teavm.backend.wasm.model.instruction.WasmStoreFloat32;
++import org.teavm.backend.wasm.model.instruction.WasmStoreFloat64;
++import org.teavm.backend.wasm.model.instruction.WasmStoreInt32;
++import org.teavm.backend.wasm.model.instruction.WasmStoreInt64;
++import org.teavm.backend.wasm.model.instruction.WasmStructGet;
++import org.teavm.backend.wasm.model.instruction.WasmStructNew;
++import org.teavm.backend.wasm.model.instruction.WasmStructNewDefault;
++import org.teavm.backend.wasm.model.instruction.WasmStructSet;
++import org.teavm.backend.wasm.model.instruction.WasmSwitch;
++import org.teavm.backend.wasm.model.instruction.WasmTeeLocal;
++import org.teavm.backend.wasm.model.instruction.WasmTest;
++import org.teavm.backend.wasm.model.instruction.WasmThrow;
++import org.teavm.backend.wasm.model.instruction.WasmTry;
++import org.teavm.backend.wasm.model.instruction.WasmUnreachable;
++import org.teavm.cache.VarDataInput;
++import org.teavm.cache.VarDataOutput;
++import org.teavm.model.InliningInfo;
++import org.teavm.model.MethodReference;
++import org.teavm.model.TextLocation;
++
++/**
++ * Encodes a generated function body, with the facts its generation relied on, into a form that refers to module
++ * entities only through {@link WasmGCEntityResolver} keys, and decodes it back into a function of a later build.
++ */
++public final class WasmGCFunctionCodec {
++    private static final int VERSION = 7;
++    // Written for a catch-all clause or a rethrow, which carry no tag
++    private static final String NO_TAG = "";
++
++    private static final int TYPE_NONE = 0;
++    private static final int TYPE_NUM = 1;
++    private static final int TYPE_SPECIAL = 2;
++    private static final int TYPE_COMPOSITE = 3;
++
++    private final WasmGCEntityResolver resolver;
++
++    public WasmGCFunctionCodec(WasmGCEntityResolver resolver) {
++        this.resolver = resolver;
++    }
++
++    /**
++     * Encodes the body of the function, or returns {@code null} when it references something that has no
++     * build-independent identity.
++     */
++    public byte[] encode(WasmFunction function, WasmGCCodegenFacts facts) {
++        try {
++            var bytes = new ByteArrayOutputStream();
++            var output = new VarDataOutput(bytes);
++            new Writer(output, function).write(facts);
++            return bytes.toByteArray();
++        } catch (NotCacheableException e) {
++            return null;
++        } catch (IOException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /**
++     * Restores the body into the given function, which must have no locals and an empty body. Returns
++     * {@code false} and leaves the function untouched when any recorded fact no longer holds or any referenced
++     * entity can not be resolved.
++     */
++    public boolean decode(byte[] data, WasmFunction function, WasmGCCodegenFacts.Validator validator) {
++        try {
++            var input = new VarDataInput(new ByteArrayInputStream(data));
++            return new Reader(input).read(function, validator);
++        } catch (IOException | RuntimeException e) {
++            return false;
++        }
++    }
++
++    static final class NotCacheableException extends RuntimeException {
++        NotCacheableException() {
++            super(null, null, false, false);
++        }
++    }
++
++    private interface Op {
++        int ARRAY_COPY = 1;
++        int ARRAY_GET = 2;
++        int ARRAY_LENGTH = 3;
++        int ARRAY_NEW_DEFAULT = 4;
++        int ARRAY_NEW_FIXED = 5;
++        int ARRAY_SET = 6;
++        int BLOCK = 7;
++        int BRANCH = 8;
++        int BREAK = 9;
++        int CALL = 10;
++        int CALL_REFERENCE = 11;
++        int CAST = 12;
++        int CAST_BRANCH = 13;
++        int CONDITIONAL = 14;
++        int CONVERSION = 15;
++        int COPY = 16;
++        int DROP = 17;
++        int EXTERN_CONVERSION = 18;
++        int FILL = 19;
++        int FLOAT32_CONSTANT = 20;
++        int FLOAT64_CONSTANT = 21;
++        int FLOAT_BINARY = 22;
++        int FLOAT_UNARY = 23;
++        int FUNCTION_REFERENCE = 24;
++        int GET_GLOBAL = 25;
++        int GET_LOCAL = 26;
++        int INDIRECT_CALL = 27;
++        int INT31_GET = 28;
++        int INT31_REFERENCE = 29;
++        int INT32_CONSTANT = 30;
++        int INT64_CONSTANT = 31;
++        int INT_BINARY = 32;
++        int INT_UNARY = 33;
++        int IS_NULL = 34;
++        int LOAD_FLOAT32 = 35;
++        int LOAD_FLOAT64 = 36;
++        int LOAD_INT32 = 37;
++        int LOAD_INT64 = 38;
++        int MEMORY_GROW = 39;
++        int NULL_BRANCH = 40;
++        int NULL_CONSTANT = 41;
++        int REFERENCES_EQUAL = 42;
++        int RETURN = 43;
++        int SET_GLOBAL = 44;
++        int SET_LOCAL = 45;
++        int STORE_FLOAT32 = 46;
++        int STORE_FLOAT64 = 47;
++        int STORE_INT32 = 48;
++        int STORE_INT64 = 49;
++        int STRUCT_GET = 50;
++        int STRUCT_NEW = 51;
++        int STRUCT_NEW_DEFAULT = 52;
++        int STRUCT_SET = 53;
++        int SWITCH = 54;
++        int TEE_LOCAL = 55;
++        int TEST = 56;
++        int THROW = 57;
++        int TRY = 58;
++        int UNREACHABLE = 59;
++    }
++
++    private final class Writer {
++        private final VarDataOutput output;
++        private final WasmFunction function;
++        private final Map<WasmInstructionList, Integer> listIds = new IdentityHashMap<>();
++        private final Map<WasmLocal, Integer> localIds = new IdentityHashMap<>();
++
++        Writer(VarDataOutput output, WasmFunction function) {
++            this.output = output;
++            this.function = function;
++        }
++
++        void write(WasmGCCodegenFacts facts) throws IOException {
++            output.writeUnsigned(VERSION);
++            output.writeUnsigned(facts.getFacts().size());
++            for (var fact : facts.getFacts()) {
++                output.writeUnsigned(fact.kind);
++                output.write(fact.a);
++                output.write(fact.b);
++                output.writeUnsigned(fact.value ? 1 : 0);
++            }
++
++            var locals = function.getLocalVariables();
++            output.writeUnsigned(locals.size());
++            for (var i = 0; i < locals.size(); ++i) {
++                var local = locals.get(i);
++                localIds.put(local, i);
++                writeType(local.getType());
++                output.write(local.getName());
++                output.writeUnsigned(local.getJavaType() != null ? local.getJavaType().ordinal() + 1 : 0);
++            }
++            writeList(function.getBody());
++        }
++
++        private void writeList(WasmInstructionList list) throws IOException {
++            listIds.put(list, listIds.size());
++            var count = 0;
++            for (var ignored : list) {
++                ++count;
++            }
++            output.writeUnsigned(count);
++            for (var insn : list) {
++                writeInstruction(insn);
++                writeLocation(insn.getLocation());
++            }
++        }
++
++        private void writeTarget(WasmInstructionList list) throws IOException {
++            var id = listIds.get(list);
++            if (id == null) {
++                throw new NotCacheableException();
++            }
++            output.writeUnsigned(id);
++        }
++
++        private void writeLocal(WasmLocal local) throws IOException {
++            var id = localIds.get(local);
++            if (id == null) {
++                throw new NotCacheableException();
++            }
++            output.writeUnsigned(id);
++        }
++
++        private void writeInstruction(WasmInstruction insn) throws IOException {
++            if (insn instanceof WasmArrayCopy) {
++                var copy = (WasmArrayCopy) insn;
++                op(Op.ARRAY_COPY);
++                writeComposite(copy.getTargetArrayType());
++                writeComposite(copy.getSourceArrayType());
++            } else if (insn instanceof WasmArrayGet) {
++                var get = (WasmArrayGet) insn;
++                op(Op.ARRAY_GET);
++                writeComposite(get.getType());
++                writeEnum(get.getSignedType());
++            } else if (insn instanceof WasmArrayLength) {
++                op(Op.ARRAY_LENGTH);
++            } else if (insn instanceof WasmArrayNewDefault) {
++                op(Op.ARRAY_NEW_DEFAULT);
++                writeComposite(((WasmArrayNewDefault) insn).getType());
++            } else if (insn instanceof WasmArrayNewFixed) {
++                var newFixed = (WasmArrayNewFixed) insn;
++                op(Op.ARRAY_NEW_FIXED);
++                writeComposite(newFixed.getType());
++                output.writeUnsigned(newFixed.getSize());
++            } else if (insn instanceof WasmArraySet) {
++                op(Op.ARRAY_SET);
++                writeComposite(((WasmArraySet) insn).getType());
++            } else if (insn instanceof WasmBlock) {
++                var block = (WasmBlock) insn;
++                op(Op.BLOCK);
++                output.writeUnsigned(block.isLoop() ? 1 : 0);
++                writeBlockType(block.getType());
++                writeList(block.getBody());
++            } else if (insn instanceof WasmBranch) {
++                op(Op.BRANCH);
++                writeTarget(((WasmBranch) insn).getTarget());
++            } else if (insn instanceof WasmBreak) {
++                op(Op.BREAK);
++                writeTarget(((WasmBreak) insn).getTarget());
++            } else if (insn instanceof WasmCall) {
++                var call = (WasmCall) insn;
++                op(Op.CALL);
++                writeFunction(call.getFunction());
++                output.writeUnsigned(call.isSuspend() ? 1 : 0);
++            } else if (insn instanceof WasmCallReference) {
++                var call = (WasmCallReference) insn;
++                op(Op.CALL_REFERENCE);
++                writeComposite(call.getType());
++                output.writeUnsigned(call.isSuspend() ? 1 : 0);
++            } else if (insn instanceof WasmCast) {
++                op(Op.CAST);
++                writeType(((WasmCast) insn).getTargetType());
++            } else if (insn instanceof WasmCastBranch) {
++                var branch = (WasmCastBranch) insn;
++                op(Op.CAST_BRANCH);
++                writeEnum(branch.getCondition());
++                writeType(branch.getSourceType());
++                writeType(branch.getTargetType());
++                writeTarget(branch.getTarget());
++            } else if (insn instanceof WasmConditional) {
++                var conditional = (WasmConditional) insn;
++                op(Op.CONDITIONAL);
++                writeBlockType(conditional.getType());
++                writeList(conditional.getThenBlock());
++                writeList(conditional.getElseBlock());
++            } else if (insn instanceof WasmConversion) {
++                var conversion = (WasmConversion) insn;
++                op(Op.CONVERSION);
++                writeEnum(conversion.getSourceType());
++                writeEnum(conversion.getTargetType());
++                output.writeUnsigned((conversion.isSigned() ? 1 : 0) | (conversion.isReinterpret() ? 2 : 0)
++                        | (conversion.isNonTrapping() ? 4 : 0));
++            } else if (insn instanceof WasmCopy) {
++                op(Op.COPY);
++            } else if (insn instanceof WasmDrop) {
++                op(Op.DROP);
++            } else if (insn instanceof WasmExternConversion) {
++                op(Op.EXTERN_CONVERSION);
++                writeEnum(((WasmExternConversion) insn).getType());
++            } else if (insn instanceof WasmFill) {
++                op(Op.FILL);
++            } else if (insn instanceof WasmFloat32Constant) {
++                op(Op.FLOAT32_CONSTANT);
++                output.writeSigned(Float.floatToRawIntBits(((WasmFloat32Constant) insn).getValue()));
++            } else if (insn instanceof WasmFloat64Constant) {
++                op(Op.FLOAT64_CONSTANT);
++                output.writeSigned(Double.doubleToRawLongBits(((WasmFloat64Constant) insn).getValue()));
++            } else if (insn instanceof WasmFloatBinary) {
++                var binary = (WasmFloatBinary) insn;
++                op(Op.FLOAT_BINARY);
++                writeEnum(binary.getType());
++                writeEnum(binary.getOperation());
++            } else if (insn instanceof WasmFloatUnary) {
++                var unary = (WasmFloatUnary) insn;
++                op(Op.FLOAT_UNARY);
++                writeEnum(unary.getType());
++                writeEnum(unary.getOperation());
++            } else if (insn instanceof WasmFunctionReference) {
++                op(Op.FUNCTION_REFERENCE);
++                writeFunction(((WasmFunctionReference) insn).getFunction());
++            } else if (insn instanceof WasmGetGlobal) {
++                op(Op.GET_GLOBAL);
++                writeGlobal(((WasmGetGlobal) insn).getGlobal());
++            } else if (insn instanceof WasmGetLocal) {
++                op(Op.GET_LOCAL);
++                writeLocal(((WasmGetLocal) insn).getLocal());
++            } else if (insn instanceof WasmIndirectCall) {
++                var call = (WasmIndirectCall) insn;
++                op(Op.INDIRECT_CALL);
++                writeComposite(call.getType());
++                output.writeUnsigned(call.isSuspend() ? 1 : 0);
++            } else if (insn instanceof WasmInt31Get) {
++                op(Op.INT31_GET);
++                writeEnum(((WasmInt31Get) insn).getSignedType());
++            } else if (insn instanceof WasmInt31Reference) {
++                op(Op.INT31_REFERENCE);
++            } else if (insn instanceof WasmInt32Constant) {
++                op(Op.INT32_CONSTANT);
++                output.writeSigned(((WasmInt32Constant) insn).getValue());
++            } else if (insn instanceof WasmInt64Constant) {
++                op(Op.INT64_CONSTANT);
++                output.writeSigned(((WasmInt64Constant) insn).getValue());
++            } else if (insn instanceof WasmIntBinary) {
++                var binary = (WasmIntBinary) insn;
++                op(Op.INT_BINARY);
++                writeEnum(binary.getType());
++                writeEnum(binary.getOperation());
++            } else if (insn instanceof WasmIntUnary) {
++                var unary = (WasmIntUnary) insn;
++                op(Op.INT_UNARY);
++                writeEnum(unary.getType());
++                writeEnum(unary.getOperation());
++            } else if (insn instanceof WasmIsNull) {
++                op(Op.IS_NULL);
++            } else if (insn instanceof WasmLoadFloat32) {
++                var load = (WasmLoadFloat32) insn;
++                op(Op.LOAD_FLOAT32);
++                memory(load.getAlignment(), load.getOffset());
++            } else if (insn instanceof WasmLoadFloat64) {
++                var load = (WasmLoadFloat64) insn;
++                op(Op.LOAD_FLOAT64);
++                memory(load.getAlignment(), load.getOffset());
++            } else if (insn instanceof WasmLoadInt32) {
++                var load = (WasmLoadInt32) insn;
++                op(Op.LOAD_INT32);
++                memory(load.getAlignment(), load.getOffset());
++                writeEnum(load.getConvertFrom());
++            } else if (insn instanceof WasmLoadInt64) {
++                var load = (WasmLoadInt64) insn;
++                op(Op.LOAD_INT64);
++                memory(load.getAlignment(), load.getOffset());
++                writeEnum(load.getConvertFrom());
++            } else if (insn instanceof WasmMemoryGrow) {
++                op(Op.MEMORY_GROW);
++            } else if (insn instanceof WasmNullBranch) {
++                var branch = (WasmNullBranch) insn;
++                op(Op.NULL_BRANCH);
++                writeEnum(branch.getCondition());
++                writeTarget(branch.getTarget());
++            } else if (insn instanceof WasmNullConstant) {
++                op(Op.NULL_CONSTANT);
++                writeType(((WasmNullConstant) insn).getType());
++            } else if (insn instanceof WasmReferencesEqual) {
++                op(Op.REFERENCES_EQUAL);
++            } else if (insn instanceof WasmReturn) {
++                op(Op.RETURN);
++            } else if (insn instanceof WasmSetGlobal) {
++                op(Op.SET_GLOBAL);
++                writeGlobal(((WasmSetGlobal) insn).getGlobal());
++            } else if (insn instanceof WasmSetLocal) {
++                op(Op.SET_LOCAL);
++                writeLocal(((WasmSetLocal) insn).getLocal());
++            } else if (insn instanceof WasmStoreFloat32) {
++                var store = (WasmStoreFloat32) insn;
++                op(Op.STORE_FLOAT32);
++                memory(store.getAlignment(), store.getOffset());
++            } else if (insn instanceof WasmStoreFloat64) {
++                var store = (WasmStoreFloat64) insn;
++                op(Op.STORE_FLOAT64);
++                memory(store.getAlignment(), store.getOffset());
++            } else if (insn instanceof WasmStoreInt32) {
++                var store = (WasmStoreInt32) insn;
++                op(Op.STORE_INT32);
++                memory(store.getAlignment(), store.getOffset());
++                writeEnum(store.getConvertTo());
++            } else if (insn instanceof WasmStoreInt64) {
++                var store = (WasmStoreInt64) insn;
++                op(Op.STORE_INT64);
++                memory(store.getAlignment(), store.getOffset());
++                writeEnum(store.getConvertTo());
++            } else if (insn instanceof WasmStructGet) {
++                var get = (WasmStructGet) insn;
++                op(Op.STRUCT_GET);
++                writeComposite(get.getType());
++                writeField(get.getType(), get.getFieldIndex());
++                writeEnum(get.getSignedType());
++            } else if (insn instanceof WasmStructNew) {
++                op(Op.STRUCT_NEW);
++                writeComposite(((WasmStructNew) insn).getType());
++            } else if (insn instanceof WasmStructNewDefault) {
++                op(Op.STRUCT_NEW_DEFAULT);
++                writeComposite(((WasmStructNewDefault) insn).getType());
++            } else if (insn instanceof WasmStructSet) {
++                var set = (WasmStructSet) insn;
++                op(Op.STRUCT_SET);
++                writeComposite(set.getType());
++                writeField(set.getType(), set.getFieldIndex());
++            } else if (insn instanceof WasmSwitch) {
++                var sw = (WasmSwitch) insn;
++                op(Op.SWITCH);
++                output.writeUnsigned(sw.getTargets().size());
++                for (var target : sw.getTargets()) {
++                    writeTarget(target);
++                }
++                writeTarget(sw.getDefaultTarget());
++            } else if (insn instanceof WasmTeeLocal) {
++                op(Op.TEE_LOCAL);
++                writeLocal(((WasmTeeLocal) insn).getLocal());
++            } else if (insn instanceof WasmTest) {
++                op(Op.TEST);
++                writeType(((WasmTest) insn).getTestType());
++            } else if (insn instanceof WasmThrow) {
++                op(Op.THROW);
++                writeTag(((WasmThrow) insn).getTag());
++            } else if (insn instanceof WasmTry) {
++                var tryInsn = (WasmTry) insn;
++                op(Op.TRY);
++                writeType(tryInsn.getType());
++                writeList(tryInsn.getBody());
++                output.writeUnsigned(tryInsn.getCatches().size());
++                for (var clause : tryInsn.getCatches()) {
++                    if (clause.getTag() != null) {
++                        output.writeUnsigned(1);
++                        writeTag(clause.getTag());
++                    } else {
++                        output.writeUnsigned(0);
++                    }
++                    output.writeUnsigned(clause.isRef() ? 1 : 0);
++                    writeTarget(clause.getTarget());
++                }
++            } else if (insn instanceof WasmUnreachable) {
++                op(Op.UNREACHABLE);
++            } else {
++                throw new NotCacheableException();
++            }
++        }
++
++        private void op(int code) throws IOException {
++            output.writeUnsigned(code);
++        }
++
++        private void memory(int alignment, int offset) throws IOException {
++            output.writeUnsigned(alignment);
++            output.writeUnsigned(offset);
++        }
++
++        private void writeEnum(Enum<?> value) throws IOException {
++            output.writeUnsigned(value != null ? value.ordinal() + 1 : 0);
++        }
++
++        private void writeField(WasmStructure structure, int index) throws IOException {
++            var key = resolver.fieldKey(structure, index);
++            if (key == null) {
++                throw new NotCacheableException();
++            }
++            output.write(key);
++        }
++
++        private void writeFunction(WasmFunction function) throws IOException {
++            var key = resolver.keyOf(function);
++            if (key == null) {
++                throw new NotCacheableException();
++            }
++            output.write(key);
++        }
++
++        private void writeGlobal(WasmGlobal global) throws IOException {
++            var key = resolver.keyOf(global);
++            if (key == null) {
++                throw new NotCacheableException();
++            }
++            output.write(key);
++        }
++
++        private void writeTag(WasmTag tag) throws IOException {
++            if (tag == null) {
++                output.write(NO_TAG);
++                return;
++            }
++            var key = resolver.keyOf(tag);
++            if (key == null) {
++                throw new NotCacheableException();
++            }
++            output.write(key);
++        }
++
++        private void writeComposite(WasmCompositeType type) throws IOException {
++            var key = resolver.keyOf(type);
++            if (key == null) {
++                throw new NotCacheableException();
++            }
++            output.write(key);
++            if (key.equals(WasmGCEntityResolver.SIGNATURE_KEY)) {
++                var functionType = (WasmFunctionType) type;
++                writeTypes(functionType.getReturnTypes());
++                writeTypes(functionType.getParameterTypes());
++            }
++        }
++
++        private void writeTypes(List<? extends WasmType> types) throws IOException {
++            output.writeUnsigned(types.size());
++            for (var type : types) {
++                writeType(type);
++            }
++        }
++
++        private void writeType(WasmType type) throws IOException {
++            if (type == null) {
++                output.writeUnsigned(TYPE_NONE);
++            } else if (type instanceof WasmType.Number) {
++                output.writeUnsigned(TYPE_NUM);
++                writeEnum(((WasmType.Number) type).number);
++            } else if (type instanceof WasmType.SpecialReference) {
++                var special = (WasmType.SpecialReference) type;
++                output.writeUnsigned(TYPE_SPECIAL);
++                writeEnum(special.kind);
++                output.writeUnsigned(special.isNullable() ? 1 : 0);
++            } else if (type instanceof WasmType.CompositeReference) {
++                var composite = (WasmType.CompositeReference) type;
++                output.writeUnsigned(TYPE_COMPOSITE);
++                writeComposite(composite.composite);
++                output.writeUnsigned(composite.isNullable() ? 1 : 0);
++            } else {
++                throw new NotCacheableException();
++            }
++        }
++
++        private void writeBlockType(WasmBlockType type) throws IOException {
++            if (type == null) {
++                output.writeUnsigned(0);
++            } else if (type instanceof WasmBlockType.Value) {
++                output.writeUnsigned(1);
++                writeType(((WasmBlockType.Value) type).type);
++            } else {
++                output.writeUnsigned(2);
++                writeComposite(((WasmBlockType.Function) type).ref);
++            }
++        }
++
++        private void writeLocation(TextLocation location) throws IOException {
++            if (location == null) {
++                output.writeUnsigned(0);
++                return;
++            }
++            output.writeUnsigned(1);
++            output.write(location.getFileName());
++            output.writeSigned(location.getLine());
++            var chain = new ArrayList<InliningInfo>();
++            for (var inlining = location.getInlining(); inlining != null; inlining = inlining.getParent()) {
++                chain.add(inlining);
++            }
++            output.writeUnsigned(chain.size());
++            for (var i = chain.size() - 1; i >= 0; --i) {
++                var inlining = chain.get(i);
++                output.write(inlining.getMethod().toString());
++                output.write(inlining.getFileName());
++                output.writeSigned(inlining.getLine());
++            }
++        }
++    }
++
++    private final class Reader {
++        private final VarDataInput input;
++        private final List<WasmInstructionList> lists = new ArrayList<>();
++        private final List<WasmLocal> locals = new ArrayList<>();
++        private final Map<String, Object> resolved = new HashMap<>();
++
++        Reader(VarDataInput input) {
++            this.input = input;
++        }
++
++        boolean read(WasmFunction function, WasmGCCodegenFacts.Validator validator) throws IOException {
++            if (input.readUnsigned() != VERSION) {
++                return false;
++            }
++            var factCount = input.readUnsigned();
++            for (var i = 0; i < factCount; ++i) {
++                var kind = input.readUnsigned();
++                var a = input.read();
++                var b = input.read();
++                var value = input.readUnsigned() != 0;
++                if (!validator.holds(new WasmGCCodegenFacts.Fact(kind, a, b, value))) {
++                    return false;
++                }
++            }
++
++            var localCount = input.readUnsigned();
++            for (var i = 0; i < localCount; ++i) {
++                var type = readType();
++                var name = input.read();
++                var local = new WasmLocal(type, name);
++                var javaType = input.readUnsigned();
++                if (javaType > 0) {
++                    local.setJavaType(VariableType.values()[javaType - 1]);
++                }
++                locals.add(local);
++            }
++            var body = new WasmInstructionList();
++            readList(body);
++
++            for (var local : locals) {
++                function.add(local);
++            }
++            function.getBody().transferFrom(body);
++            return true;
++        }
++
++        private void readList(WasmInstructionList list) throws IOException {
++            lists.add(list);
++            var count = input.readUnsigned();
++            for (var i = 0; i < count; ++i) {
++                var insn = readInstruction();
++                insn.setLocation(readLocation());
++                list.add(insn);
++            }
++        }
++
++        private WasmInstructionList readTarget() throws IOException {
++            var id = input.readUnsigned();
++            if (id >= lists.size()) {
++                throw new NotCacheableException();
++            }
++            return lists.get(id);
++        }
++
++        private WasmLocal readLocal() throws IOException {
++            var id = input.readUnsigned();
++            if (id >= locals.size()) {
++                throw new NotCacheableException();
++            }
++            return locals.get(id);
++        }
++
++        private WasmInstruction readInstruction() throws IOException {
++            var code = input.readUnsigned();
++            switch (code) {
++                case Op.ARRAY_COPY:
++                    return new WasmArrayCopy(readArray(), readArray());
++                case Op.ARRAY_GET: {
++                    var get = new WasmArrayGet(readArray());
++                    get.setSignedType(readEnum(WasmSignedType.values()));
++                    return get;
++                }
++                case Op.ARRAY_LENGTH:
++                    return new WasmArrayLength();
++                case Op.ARRAY_NEW_DEFAULT:
++                    return new WasmArrayNewDefault(readArray());
++                case Op.ARRAY_NEW_FIXED: {
++                    var array = readArray();
++                    return new WasmArrayNewFixed(array, input.readUnsigned());
++                }
++                case Op.ARRAY_SET:
++                    return new WasmArraySet(readArray());
++                case Op.BLOCK: {
++                    var block = new WasmBlock(input.readUnsigned() != 0);
++                    block.setType(readBlockType());
++                    readList(block.getBody());
++                    return block;
++                }
++                case Op.BRANCH:
++                    return new WasmBranch(readTarget());
++                case Op.BREAK:
++                    return new WasmBreak(readTarget());
++                case Op.CALL: {
++                    var call = new WasmCall(readFunction());
++                    call.setSuspend(input.readUnsigned() != 0);
++                    return call;
++                }
++                case Op.CALL_REFERENCE: {
++                    var call = new WasmCallReference(readFunctionType());
++                    call.setSuspend(input.readUnsigned() != 0);
++                    return call;
++                }
++                case Op.CAST:
++                    return new WasmCast(readReferenceType());
++                case Op.CAST_BRANCH: {
++                    var condition = readEnum(WasmCastCondition.values());
++                    var source = readReferenceType();
++                    var target = readReferenceType();
++                    return new WasmCastBranch(condition, source, target, readTarget());
++                }
++                case Op.CONDITIONAL: {
++                    var conditional = new WasmConditional();
++                    conditional.setType(readBlockType());
++                    readList(conditional.getThenBlock());
++                    readList(conditional.getElseBlock());
++                    return conditional;
++                }
++                case Op.CONVERSION: {
++                    var source = readEnum(WasmNumType.values());
++                    var target = readEnum(WasmNumType.values());
++                    var flags = input.readUnsigned();
++                    var conversion = new WasmConversion(source, target, (flags & 1) != 0);
++                    conversion.setReinterpret((flags & 2) != 0);
++                    conversion.setNonTrapping((flags & 4) != 0);
++                    return conversion;
++                }
++                case Op.COPY:
++                    return new WasmCopy();
++                case Op.DROP:
++                    return new WasmDrop();
++                case Op.EXTERN_CONVERSION:
++                    return new WasmExternConversion(readEnum(WasmExternConversionType.values()));
++                case Op.FILL:
++                    return new WasmFill();
++                case Op.FLOAT32_CONSTANT:
++                    return new WasmFloat32Constant(Float.intBitsToFloat(input.readSigned()));
++                case Op.FLOAT64_CONSTANT:
++                    return new WasmFloat64Constant(Double.longBitsToDouble(input.readSignedLong()));
++                case Op.FLOAT_BINARY: {
++                    var type = readEnum(WasmFloatType.values());
++                    return new WasmFloatBinary(type, readEnum(WasmFloatBinaryOperation.values()));
++                }
++                case Op.FLOAT_UNARY: {
++                    var type = readEnum(WasmFloatType.values());
++                    return new WasmFloatUnary(type, readEnum(WasmFloatUnaryOperation.values()));
++                }
++                case Op.FUNCTION_REFERENCE:
++                    return new WasmFunctionReference(readFunction());
++                case Op.GET_GLOBAL:
++                    return new WasmGetGlobal(readGlobal());
++                case Op.GET_LOCAL:
++                    return new WasmGetLocal(readLocal());
++                case Op.INDIRECT_CALL: {
++                    var call = new WasmIndirectCall(readFunctionType());
++                    call.setSuspend(input.readUnsigned() != 0);
++                    return call;
++                }
++                case Op.INT31_GET:
++                    return new WasmInt31Get(readEnum(WasmSignedType.values()));
++                case Op.INT31_REFERENCE:
++                    return new WasmInt31Reference();
++                case Op.INT32_CONSTANT:
++                    return new WasmInt32Constant(input.readSigned());
++                case Op.INT64_CONSTANT:
++                    return new WasmInt64Constant(input.readSignedLong());
++                case Op.INT_BINARY: {
++                    var type = readEnum(WasmIntType.values());
++                    return new WasmIntBinary(type, readEnum(WasmIntBinaryOperation.values()));
++                }
++                case Op.INT_UNARY: {
++                    var type = readEnum(WasmIntType.values());
++                    return new WasmIntUnary(type, readEnum(WasmIntUnaryOperation.values()));
++                }
++                case Op.IS_NULL:
++                    return new WasmIsNull();
++                case Op.LOAD_FLOAT32: {
++                    var load = new WasmLoadFloat32(input.readUnsigned());
++                    load.setOffset(input.readUnsigned());
++                    return load;
++                }
++                case Op.LOAD_FLOAT64: {
++                    var load = new WasmLoadFloat64(input.readUnsigned());
++                    load.setOffset(input.readUnsigned());
++                    return load;
++                }
++                case Op.LOAD_INT32: {
++                    var alignment = input.readUnsigned();
++                    var offset = input.readUnsigned();
++                    var load = new WasmLoadInt32(alignment, readEnum(WasmInt32Subtype.values()));
++                    load.setOffset(offset);
++                    return load;
++                }
++                case Op.LOAD_INT64: {
++                    var alignment = input.readUnsigned();
++                    var offset = input.readUnsigned();
++                    var load = new WasmLoadInt64(alignment, readEnum(WasmInt64Subtype.values()));
++                    load.setOffset(offset);
++                    return load;
++                }
++                case Op.MEMORY_GROW:
++                    return new WasmMemoryGrow();
++                case Op.NULL_BRANCH: {
++                    var condition = readEnum(WasmNullCondition.values());
++                    return new WasmNullBranch(condition, readTarget());
++                }
++                case Op.NULL_CONSTANT:
++                    return new WasmNullConstant(readReferenceType());
++                case Op.REFERENCES_EQUAL:
++                    return new WasmReferencesEqual();
++                case Op.RETURN:
++                    return new WasmReturn();
++                case Op.SET_GLOBAL:
++                    return new WasmSetGlobal(readGlobal());
++                case Op.SET_LOCAL:
++                    return new WasmSetLocal(readLocal());
++                case Op.STORE_FLOAT32: {
++                    var store = new WasmStoreFloat32(input.readUnsigned());
++                    store.setOffset(input.readUnsigned());
++                    return store;
++                }
++                case Op.STORE_FLOAT64: {
++                    var store = new WasmStoreFloat64(input.readUnsigned());
++                    store.setOffset(input.readUnsigned());
++                    return store;
++                }
++                case Op.STORE_INT32: {
++                    var alignment = input.readUnsigned();
++                    var offset = input.readUnsigned();
++                    var store = new WasmStoreInt32(alignment, readEnum(WasmInt32Subtype.values()));
++                    store.setOffset(offset);
++                    return store;
++                }
++                case Op.STORE_INT64: {
++                    var alignment = input.readUnsigned();
++                    var offset = input.readUnsigned();
++                    var store = new WasmStoreInt64(alignment, readEnum(WasmInt64Subtype.values()));
++                    store.setOffset(offset);
++                    return store;
++                }
++                case Op.STRUCT_GET: {
++                    var structure = readStructure();
++                    var get = new WasmStructGet(structure, readField(structure));
++                    get.setSignedType(readEnum(WasmSignedType.values()));
++                    return get;
++                }
++                case Op.STRUCT_NEW:
++                    return new WasmStructNew(readStructure());
++                case Op.STRUCT_NEW_DEFAULT:
++                    return new WasmStructNewDefault(readStructure());
++                case Op.STRUCT_SET: {
++                    var structure = readStructure();
++                    return new WasmStructSet(structure, readField(structure));
++                }
++                case Op.SWITCH: {
++                    var count = input.readUnsigned();
++                    var targets = new ArrayList<WasmInstructionList>();
++                    for (var i = 0; i < count; ++i) {
++                        targets.add(readTarget());
++                    }
++                    var sw = new WasmSwitch(readTarget());
++                    sw.getTargets().addAll(targets);
++                    return sw;
++                }
++                case Op.TEE_LOCAL:
++                    return new WasmTeeLocal(readLocal());
++                case Op.TEST:
++                    return new WasmTest(readReferenceType());
++                case Op.THROW:
++                    return new WasmThrow(readTag());
++                case Op.TRY: {
++                    var tryInsn = new WasmTry();
++                    tryInsn.setType(readType());
++                    readList(tryInsn.getBody());
++                    var count = input.readUnsigned();
++                    for (var i = 0; i < count; ++i) {
++                        var tag = input.readUnsigned() != 0 ? readTag() : null;
++                        var ref = input.readUnsigned() != 0;
++                        tryInsn.getCatches().add(new WasmCatchClause(tag, ref, readTarget()));
++                    }
++                    return tryInsn;
++                }
++                case Op.UNREACHABLE:
++                    return new WasmUnreachable();
++                default:
++                    throw new NotCacheableException();
++            }
++        }
++
++        private <T extends Enum<T>> T readEnum(T[] values) throws IOException {
++            var index = input.readUnsigned();
++            return index > 0 ? values[index - 1] : null;
++        }
++
++        private int readField(WasmStructure structure) throws IOException {
++            var index = resolver.fieldIndex(structure, input.read());
++            if (index < 0) {
++                throw new NotCacheableException();
++            }
++            return index;
++        }
++
++        private WasmFunction readFunction() throws IOException {
++            var key = input.read();
++            var function = (WasmFunction) resolved.computeIfAbsent("f:" + key, k -> resolver.function(key));
++            if (function == null) {
++                throw new NotCacheableException();
++            }
++            return function;
++        }
++
++        private WasmGlobal readGlobal() throws IOException {
++            var key = input.read();
++            var global = resolver.global(key);
++            if (global == null) {
++                throw new NotCacheableException();
++            }
++            return global;
++        }
++
++        private WasmTag readTag() throws IOException {
++            var key = input.read();
++            if (key.equals(NO_TAG)) {
++                return null;
++            }
++            var tag = resolver.tag(key);
++            if (tag == null) {
++                throw new NotCacheableException();
++            }
++            return tag;
++        }
++
++        private WasmCompositeType readComposite() throws IOException {
++            var key = input.read();
++            WasmCompositeType type;
++            if (key.equals(WasmGCEntityResolver.SIGNATURE_KEY)) {
++                var returnTypes = readTypes();
++                var parameterTypes = readTypes();
++                type = resolver.functionType(returnTypes, parameterTypes);
++            } else {
++                type = resolver.compositeType(key);
++            }
++            if (type == null) {
++                throw new NotCacheableException();
++            }
++            return type;
++        }
++
++        private WasmArray readArray() throws IOException {
++            var type = readComposite();
++            if (!(type instanceof WasmArray)) {
++                throw new NotCacheableException();
++            }
++            return (WasmArray) type;
++        }
++
++        private WasmStructure readStructure() throws IOException {
++            var type = readComposite();
++            if (!(type instanceof WasmStructure)) {
++                throw new NotCacheableException();
++            }
++            return (WasmStructure) type;
++        }
++
++        private WasmFunctionType readFunctionType() throws IOException {
++            var type = readComposite();
++            if (!(type instanceof WasmFunctionType)) {
++                throw new NotCacheableException();
++            }
++            return (WasmFunctionType) type;
++        }
++
++        private List<WasmType> readTypes() throws IOException {
++            var count = input.readUnsigned();
++            var result = new ArrayList<WasmType>(count);
++            for (var i = 0; i < count; ++i) {
++                result.add(readType());
++            }
++            return result;
++        }
++
++        private WasmType readType() throws IOException {
++            switch (input.readUnsigned()) {
++                case TYPE_NONE:
++                    return null;
++                case TYPE_NUM:
++                    return WasmType.num(readEnum(WasmNumType.values()));
++                case TYPE_SPECIAL: {
++                    var kind = readEnum(WasmType.SpecialReferenceKind.values());
++                    return input.readUnsigned() != 0 ? kind.asType() : kind.asNonNullType();
++                }
++                case TYPE_COMPOSITE: {
++                    var composite = readComposite();
++                    return input.readUnsigned() != 0 ? composite.getReference() : composite.getNonNullReference();
++                }
++                default:
++                    throw new NotCacheableException();
++            }
++        }
++
++        private WasmType.Reference readReferenceType() throws IOException {
++            var type = readType();
++            if (!(type instanceof WasmType.Reference)) {
++                throw new NotCacheableException();
++            }
++            return (WasmType.Reference) type;
++        }
++
++        private WasmBlockType readBlockType() throws IOException {
++            switch (input.readUnsigned()) {
++                case 0:
++                    return null;
++                case 1:
++                    return readType().asBlock();
++                case 2:
++                    return readFunctionType().asBlock();
++                default:
++                    throw new NotCacheableException();
++            }
++        }
++
++        private TextLocation readLocation() throws IOException {
++            if (input.readUnsigned() == 0) {
++                return null;
++            }
++            var fileName = input.read();
++            var line = input.readSigned();
++            var depth = input.readUnsigned();
++            InliningInfo inlining = null;
++            for (var i = 0; i < depth; ++i) {
++                var method = MethodReference.parse(input.read());
++                var inliningFile = input.read();
++                var inliningLine = input.readSigned();
++                inlining = new InliningInfo(method, inliningFile, inliningLine, inlining);
++            }
++            return new TextLocation(fileName, line, inlining);
++        }
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCIntrinsicState.java b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCIntrinsicState.java
+new file mode 100644
+index 000000000..0624049cd
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/cache/WasmGCIntrinsicState.java
+@@ -0,0 +1,26 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.cache;
++
++import org.teavm.model.MethodReference;
++
++/**
++ * Implemented by inline intrinsics whose generated code depends on whole-program state beyond the entities it
++ * references, so that a body calling them is only reused while that state is the same.
++ */
++public interface WasmGCIntrinsicState {
++    String describeState(MethodReference method);
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/WasmGCDeclarationsGenerator.java b/core/src/main/java/org/teavm/backend/wasm/generate/WasmGCDeclarationsGenerator.java
+index aead9677f..1afa36fa6 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/WasmGCDeclarationsGenerator.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/WasmGCDeclarationsGenerator.java
+@@ -23,6 +23,7 @@ import java.util.function.Consumer;
+ import java.util.function.Predicate;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCFunctionCache;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassGenerator;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCCustomTypeMapperFactory;
+@@ -38,6 +39,7 @@ import org.teavm.backend.wasm.model.WasmModule;
+ import org.teavm.backend.wasm.model.WasmStructure;
+ import org.teavm.backend.wasm.model.WasmTag;
+ import org.teavm.backend.wasm.vtable.WasmGCVirtualTableProvider;
++import org.teavm.cache.CacheStatus;
+ import org.teavm.dependency.DependencyInfo;
+ import org.teavm.diagnostics.Diagnostics;
+ import org.teavm.model.ClassHierarchy;
+@@ -127,6 +129,11 @@ public class WasmGCDeclarationsGenerator {
+         methodGenerator.setTypeMapper(classGenerator.typeMapper);
+     }
+ 
++    public void setFunctionCache(WasmGCFunctionCache functionCache, CacheStatus cacheStatus,
++            String optionsFingerprint) {
++        methodGenerator.setFunctionCache(functionCache, cacheStatus, optionsFingerprint);
++    }
++
+     public void setCompactMode(boolean compactMode) {
+         methodGenerator.setCompactMode(compactMode);
+         classGenerator.setCompactMode(compactMode);
+@@ -185,7 +192,8 @@ public class WasmGCDeclarationsGenerator {
+     }
+ 
+     public void contributeToInitializer(WasmFunction function) {
+-        var contributors = new ArrayList<>(List.of(classGenerator, classGenerator.strings));
++        var contributors = new ArrayList<WasmGCInitializerContributor>(List.of(classGenerator,
++                classGenerator.strings));
+         contributors.addAll(initializerContributors);
+         for (var contributor : contributors) {
+             contributor.contributeToInitializerDefinitions(function);
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassGenerator.java b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassGenerator.java
+index 87776c4ee..57c86c8db 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassGenerator.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassGenerator.java
+@@ -22,15 +22,19 @@ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.IdentityHashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Queue;
+ import java.util.Set;
++import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+ import java.util.stream.Collectors;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeys;
+ import org.teavm.backend.wasm.generate.WasmGCInitializerContributor;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.generate.WasmGeneratorUtil;
+@@ -79,7 +83,8 @@ import org.teavm.model.util.ReflectionUtil;
+ import org.teavm.runtime.reflect.ClassInfo;
+ import org.teavm.runtime.reflect.ModifiersInfo;
+ 
+-public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInitializerContributor {
++public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInitializerContributor,
++        WasmGCEntityKeySource {
+     private static final MethodDescriptor CLINIT_METHOD_DESC = new MethodDescriptor("<clinit>", ValueType.VOID);
+     private static final MethodDescriptor CLONE_METHOD_DESC = new MethodDescriptor("clone",
+             ValueType.object("java.lang.Object"));
+@@ -129,6 +134,7 @@ public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInit
+     private WasmFunction arrayLengthObjectFunction;
+     private WasmFunction arrayCopyObjectFunction;
+     private List<WasmFunction> multiArrayFunctions = new ArrayList<>();
++    private Map<WasmFunction, Integer> multiArrayDepths = new IdentityHashMap<>();
+     private List<WasmStructure> nonInitializedStructures = new ArrayList<>();
+     private WasmArray objectArrayType;
+     private WasmGCSystemFunctionGenerator systemFunctions;
+@@ -440,6 +446,7 @@ public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInit
+         }
+         var result = newArrayGenerator.generateNewMultiArrayFunction(depth);
+         multiArrayFunctions.set(depth, result);
++        multiArrayDepths.put(result, depth);
+         return result;
+     }
+ 
+@@ -1201,6 +1208,7 @@ public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInit
+             addVirtualTableFields(fields, virtualTable);
+         });
+         classInfo.virtualTableStructure = structure;
++        classInfo.ownsVirtualTableStructure = true;
+         nonInitializedStructures.add(structure);
+         var usedParent = virtualTable.getUsedParent();
+         var supertype = usedParent != null
+@@ -1597,6 +1605,69 @@ public class WasmGCClassGenerator implements WasmGCClassInfoProvider, WasmGCInit
+         return array;
+     }
+ 
++    @Override
++    public void collectEntityKeys(BiConsumer<Object, String> sink) {
++        // A class whose virtual table is not used borrows the structure of an ancestor, and which ancestor that is
++        // depends on the rest of the program, so a shared structure is keyed by the class it was created for
++        // (or by java.lang.Object, whose structure interfaces and classes without a used ancestor share)
++        for (var entry : new ArrayList<>(classInfoMap.entrySet())) {
++            if (entry.getValue().ownsVirtualTableStructure || entry.getKey().equals(OBJECT_TYPE)) {
++                report(sink, entry.getValue().virtualTableStructure, WasmGCEntityKeys.VIRTUAL_TABLE,
++                        entry.getKey());
++            }
++        }
++        for (var entry : new ArrayList<>(classInfoMap.entrySet())) {
++            var type = entry.getKey();
++            var info = entry.getValue();
++            report(sink, info.structure, WasmGCEntityKeys.CLASS_STRUCTURE, type);
++            if (info.structure != null && type instanceof ValueType.Array) {
++                report(sink, info.getArray(), WasmGCEntityKeys.CLASS_ARRAY, type);
++            }
++            report(sink, info.virtualTableStructure, WasmGCEntityKeys.VIRTUAL_TABLE, type);
++            report(sink, info.pointer, WasmGCEntityKeys.CLASS_POINTER, type);
++            report(sink, info.virtualTablePointer, WasmGCEntityKeys.VIRTUAL_TABLE_POINTER, type);
++            report(sink, info.initializerPointer, WasmGCEntityKeys.INITIALIZER_POINTER, type);
++            report(sink, info.newArrayFunction, WasmGCEntityKeys.ARRAY_CONSTRUCTOR, type);
++        }
++        for (var entry : new ArrayList<>(staticFieldLocations.entrySet())) {
++            sink.accept(entry.getValue(), WasmGCEntityKeys.staticField(entry.getKey()));
++        }
++        for (var entry : new ArrayList<>(arrayTypes.entrySet())) {
++            var key = WasmGCEntityKeys.primitiveArray(entry.getKey());
++            if (key != null) {
++                sink.accept(entry.getValue(), key);
++            }
++        }
++        if (objectArrayType != null) {
++            sink.accept(objectArrayType, WasmGCEntityKeys.OBJECT_ARRAY);
++        }
++        if (getArrayClassFunction != null) {
++            sink.accept(getArrayClassFunction, WasmGCEntityKeys.GET_ARRAY_CLASS);
++        }
++        for (var entry : new ArrayList<>(multiArrayDepths.entrySet())) {
++            sink.accept(entry.getKey(), WasmGCEntityKeys.MULTI_ARRAY_CONSTRUCTOR + entry.getValue());
++        }
++        var classInfoStruct = reflectionTypes.peekClassInfo();
++        if (classInfoStruct != null) {
++            sink.accept(classInfoStruct.structure(), WasmGCEntityKeys.REFLECTION_CLASS_INFO);
++            if (classInfoStruct.peekEnumConstantsType() != null) {
++                sink.accept(classInfoStruct.peekEnumConstantsType(), WasmGCEntityKeys.ENUM_CONSTANTS_ARRAY);
++            }
++            if (classInfoStruct.peekInterfacesType() != null) {
++                sink.accept(classInfoStruct.peekInterfacesType(), WasmGCEntityKeys.INTERFACES_ARRAY);
++            }
++            if (classInfoStruct.peekClassObjectFunction() != null) {
++                sink.accept(classInfoStruct.peekClassObjectFunction(), WasmGCEntityKeys.CLASS_OBJECT_FUNCTION);
++            }
++        }
++    }
++
++    private static void report(BiConsumer<Object, String> sink, Object entity, String prefix, ValueType type) {
++        if (entity != null) {
++            sink.accept(entity, WasmGCEntityKeys.type(prefix, type));
++        }
++    }
++
+     @Override
+     public WasmArray getObjectArrayType() {
+         var wasmArray = objectArrayType;
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassInfo.java b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassInfo.java
+index aed9a69c8..c405e29a5 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassInfo.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCClassInfo.java
+@@ -30,6 +30,7 @@ public class WasmGCClassInfo {
+     boolean heapStructure;
+     WasmStructure structure;
+     WasmStructure virtualTableStructure;
++    boolean ownsVirtualTableStructure;
+     WasmGlobal pointer;
+     WasmGlobal virtualTablePointer;
+     WasmGlobal initializerPointer;
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCSupertypeFunctionGenerator.java b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCSupertypeFunctionGenerator.java
+index 607497864..081681fc5 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCSupertypeFunctionGenerator.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/classes/WasmGCSupertypeFunctionGenerator.java
+@@ -15,11 +15,15 @@
+  */
+ package org.teavm.backend.wasm.generate.classes;
+ 
++import java.util.ArrayList;
+ import java.util.Comparator;
+ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Queue;
++import java.util.function.BiConsumer;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeys;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.model.WasmFunction;
+ import org.teavm.backend.wasm.model.WasmFunctionType;
+@@ -32,7 +36,7 @@ import org.teavm.backend.wasm.model.instruction.WasmIntType;
+ import org.teavm.model.ValueType;
+ import org.teavm.model.classes.TagRegistry;
+ 
+-public class WasmGCSupertypeFunctionGenerator implements WasmGCSupertypeFunctionProvider {
++public class WasmGCSupertypeFunctionGenerator implements WasmGCSupertypeFunctionProvider, WasmGCEntityKeySource {
+     private Map<ValueType, WasmFunction> functions = new HashMap<>();
+     private WasmModule module;
+     private WasmGCClassGenerator classGenerator;
+@@ -139,6 +143,17 @@ public class WasmGCSupertypeFunctionGenerator implements WasmGCSupertypeFunction
+         body.i32Const(1);
+     }
+ 
++    @Override
++    public void collectEntityKeys(BiConsumer<Object, String> sink) {
++        for (var entry : new ArrayList<>(functions.entrySet())) {
++            var key = WasmGCEntityKeys.type(WasmGCEntityKeys.SUPERTYPE_FUNCTION, entry.getKey());
++            sink.accept(entry.getValue(), key);
++        }
++        if (isArrayFunction != null) {
++            sink.accept(isArrayFunction, WasmGCEntityKeys.ARRAY_SUPERTYPE_FUNCTION);
++        }
++    }
++
+     WasmFunction getIsArraySupertypeFunction() {
+         if (isArrayFunction != null) {
+             return isArrayFunction;
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmCodeGenerator.java b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmCodeGenerator.java
+index 62f3f12f0..4c8233ea9 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmCodeGenerator.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmCodeGenerator.java
+@@ -25,6 +25,9 @@ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Set;
+ import org.teavm.backend.wasm.WasmRuntime;
++import org.teavm.backend.wasm.cache.WasmGCCodegenFacts;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
++import org.teavm.backend.wasm.cache.WasmGCIntrinsicState;
+ import org.teavm.backend.wasm.generate.WasmGeneratorUtil;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfo;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+@@ -52,6 +55,8 @@ import org.teavm.backend.wasm.model.instruction.WasmIntUnaryOperation;
+ import org.teavm.backend.wasm.model.instruction.WasmNullCondition;
+ import org.teavm.backend.wasm.model.instruction.WasmSignedType;
+ import org.teavm.backend.wasm.types.PreciseTypeInference;
++import org.teavm.backend.wasm.vtable.WasmGCVirtualTable;
++import org.teavm.backend.wasm.vtable.WasmGCVirtualTableEntry;
+ import org.teavm.common.GraphBuilder;
+ import org.teavm.flow.FlowReconstruction;
+ import org.teavm.flow.FlowTreeNode;
+@@ -183,6 +188,14 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+         typeInference.setPhisSkipped(false);
+         typeInference.setBackPropagation(true);
+         typeInference.ensure();
++        if (context.codegenFacts() != null) {
++            for (var i = 0; i < program.variableCount(); ++i) {
++                var varType = typeInference.typeOf(i);
++                if (varType != null) {
++                    recordHierarchy(varType.valueType);
++                }
++            }
++        }
+         currentFirstVariable = firstVariable;
+         for (var i = firstVariable; i < program.variableCount(); ++i) {
+             var varType = typeInference.typeOf(i);
+@@ -762,7 +775,22 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+         builder.setLocal(mapToLocal(insn.getReceiver()));
+     }
+ 
++    private void recordHierarchy(ValueType type) {
++        var facts = context.codegenFacts();
++        if (facts == null) {
++            return;
++        }
++        while (type instanceof ValueType.Array) {
++            type = ((ValueType.Array) type).getItemType();
++        }
++        if (type instanceof ValueType.Object) {
++            var className = ((ValueType.Object) type).getClassName();
++            facts.add(WasmGCCodegenFacts.HIERARCHY, className, context.hierarchySummary(className), true);
++        }
++    }
++
+     private void generateCast(CastInstruction insn) {
++        recordHierarchy(insn.getTargetType());
+         if (insn.getTargetType() instanceof ValueType.Object objTarget) {
+             var className = objTarget.getClassName();
+             if (context.classInfoProvider().getClassInfo(className).isHeapStructure()) {
+@@ -1529,10 +1557,22 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+     public void visit(InvokeInstruction insn) {
+         var csIntrinsic = context.callSiteIntrinsics().getIntrinsic(insn.getMethod());
+         if (csIntrinsic != null) {
++            if (csIntrinsic instanceof WasmGCEntityKeySource && context.codegenFacts() != null) {
++                context.addIntrinsicKeySource(insn.getMethod(), (WasmGCEntityKeySource) csIntrinsic);
++            }
++            if (csIntrinsic instanceof WasmGCIntrinsicState && context.codegenFacts() != null) {
++                context.codegenFacts().add(WasmGCCodegenFacts.INTRINSIC_STATE, insn.getMethod().toString(),
++                        ((WasmGCIntrinsicState) csIntrinsic).describeState(insn.getMethod()), true);
++            }
+             csIntrinsic.apply(insn, intrinsicContext, builder);
+         } else if (insn.getType() == InvocationType.SPECIAL || insn.getInstance() == null) {
+             var method = context.hierarchy().resolve(insn.getMethod());
+             var reference = method != null ? method.getReference() : insn.getMethod();
++            var facts = context.codegenFacts();
++            if (facts != null) {
++                facts.add(WasmGCCodegenFacts.RESOLUTION, insn.getMethod().toString(),
++                        method != null ? method.getReference().toString() : "", true);
++            }
+             var function = insn.getInstance() == null
+                     ? context.functions().forStaticMethod(reference)
+                     : context.functions().forInstanceMethod(reference);
+@@ -1557,13 +1597,13 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+ 
+     private void virtualCall(MethodReference methodRef, Variable instance, List<? extends Variable> args) {
+         var vtable = context.virtualTables().lookup(methodRef.getClassName());
+-        if (vtable == null) {
+-            builder.unreachable();
+-            return;
++        var entry = vtable != null ? vtable.entry(methodRef.getDescriptor()) : null;
++        var nonInterfaceAncestor = vtable != null ? vtable.closestNonInterfaceAncestor() : null;
++        var facts = context.codegenFacts();
++        if (facts != null) {
++            facts.add(WasmGCCodegenFacts.VIRTUAL_ENTRY, methodRef.getClassName(),
++                    methodRef.getDescriptor() + virtualEntryShape(vtable, entry, nonInterfaceAncestor), true);
+         }
+-
+-        var entry = vtable.entry(methodRef.getDescriptor());
+-        var nonInterfaceAncestor = vtable.closestNonInterfaceAncestor();
+         if (entry == null || nonInterfaceAncestor == null) {
+             builder.unreachable();
+             return;
+@@ -1581,7 +1621,12 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+         var instanceStruct = (WasmStructure) instanceType.composite;
+ 
+         emitLocal(builder, instance);
+-        if (!expectedInstanceClassStruct.isSupertypeOf(instanceStruct)) {
++        var castElided = expectedInstanceClassStruct.isSupertypeOf(instanceStruct);
++        if (facts != null) {
++            facts.add(WasmGCCodegenFacts.SUPERTYPE, nonInterfaceAncestor.getClassName(), methodRef.getClassName(),
++                    castElided);
++        }
++        if (!castElided) {
+             builder.cast(expectedInstanceClassStruct.getNonNullReference());
+         }
+         for (var arg : args) {
+@@ -1598,6 +1643,15 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+         builder.callReference((WasmFunctionType) functionTypeRef.composite, isAsyncSplit(methodRef));
+     }
+ 
++    static String virtualEntryShape(WasmGCVirtualTable vtable, WasmGCVirtualTableEntry entry,
++            WasmGCVirtualTable ancestor) {
++        if (entry == null || ancestor == null) {
++            return " -";
++        }
++        // The entry's origin decides the receiver of the function type stored in the virtual table
++        return " " + vtable.getClassName() + " " + ancestor.getClassName() + " " + entry.getOrigin().getClassName();
++    }
++
+     private void forceType(Variable variable, ValueType expectedValueType) {
+         var actualValueType = typeInference.typeOf(variable).valueType;
+         if (expectedValueType.equals(actualValueType)) {
+@@ -1631,6 +1685,7 @@ public class WasmCodeGenerator implements InstructionVisitor, FlowTreeNodeVisito
+     @Override
+     public void visit(IsInstanceInstruction insn) {
+         var type = insn.getType();
++        recordHierarchy(type);
+         if (canCastNatively(type)) {
+             var wasmType = context.classInfoProvider().getClassInfo(type).getStructure().getNonNullReference();
+             emitLocal(builder, insn.getValue());
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCEntityKeyRegistry.java b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCEntityKeyRegistry.java
+new file mode 100644
+index 000000000..bf3bcc9ac
+--- /dev/null
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCEntityKeyRegistry.java
+@@ -0,0 +1,412 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.backend.wasm.generate.methods;
++
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeys;
++import org.teavm.backend.wasm.cache.WasmGCEntityResolver;
++import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
++import org.teavm.backend.wasm.generate.classes.WasmGCSupertypeFunctionProvider;
++import org.teavm.backend.wasm.generate.strings.WasmGCStringProvider;
++import org.teavm.backend.wasm.model.WasmCompositeType;
++import org.teavm.backend.wasm.model.WasmFunction;
++import org.teavm.backend.wasm.model.WasmFunctionType;
++import org.teavm.backend.wasm.model.WasmGlobal;
++import org.teavm.backend.wasm.model.WasmModule;
++import org.teavm.backend.wasm.model.WasmStructure;
++import org.teavm.backend.wasm.model.WasmTag;
++import org.teavm.backend.wasm.model.WasmType;
++import org.teavm.backend.wasm.render.WasmSignature;
++import org.teavm.backend.wasm.vtable.WasmGCVirtualTableProvider;
++import org.teavm.model.ClassReaderSource;
++import org.teavm.model.ElementModifier;
++import org.teavm.model.FieldReference;
++import org.teavm.model.MethodDescriptor;
++import org.teavm.model.MethodReference;
++import org.teavm.model.ValueType;
++
++/**
++ * Gives module entities of the current build keys that a later build can turn back into equivalent entities,
++ * requesting them from the same generators that created them in the first place.
++ */
++class WasmGCEntityKeyRegistry implements WasmGCEntityResolver {
++    private final WasmModule module;
++    private final WasmGCMethodGenerator methods;
++    private final ClassReaderSource classes;
++    private final WasmGCClassInfoProvider classInfoProvider;
++    private final WasmGCSupertypeFunctionProvider supertypeFunctions;
++    private final WasmGCStringProvider strings;
++    private final WasmFunctionTypes functionTypes;
++    private final WasmGCVirtualTableProvider virtualTables;
++    private final Map<Object, String> keys = new IdentityHashMap<>();
++    private int indexedSize = -1;
++
++    WasmGCEntityKeyRegistry(WasmModule module, WasmGCMethodGenerator methods, ClassReaderSource classes,
++            WasmGCClassInfoProvider classInfoProvider, WasmGCSupertypeFunctionProvider supertypeFunctions,
++            WasmGCStringProvider strings, WasmFunctionTypes functionTypes,
++            WasmGCVirtualTableProvider virtualTables) {
++        this.module = module;
++        this.methods = methods;
++        this.classes = classes;
++        this.classInfoProvider = classInfoProvider;
++        this.supertypeFunctions = supertypeFunctions;
++        this.strings = strings;
++        this.functionTypes = functionTypes;
++        this.virtualTables = virtualTables;
++    }
++
++    private String lookup(Object entity) {
++        var key = keys.get(entity);
++        if (key == null) {
++            var size = module.functions.size() + module.globals.size() + module.types.size() + module.tags.size();
++            if (size != indexedSize) {
++                indexedSize = size;
++                reindex();
++                key = keys.get(entity);
++            }
++        }
++        return key;
++    }
++
++    private void reindex() {
++        keys.clear();
++        methods.collectMethodFunctions((function, isStatic) -> keys.putIfAbsent(function,
++                WasmGCEntityKeys.method(function.getJavaMethod(), isStatic)));
++        var dummy = methods.peekDummyInitializer();
++        if (dummy != null) {
++            keys.putIfAbsent(dummy, WasmGCEntityKeys.DUMMY_INITIALIZER);
++        }
++        var tag = methods.getGenerationContext().peekExceptionTag();
++        if (tag != null) {
++            keys.putIfAbsent(tag, WasmGCEntityKeys.EXCEPTION_TAG);
++        }
++        for (var source : List.of(classInfoProvider, supertypeFunctions, strings)) {
++            if (source instanceof WasmGCEntityKeySource) {
++                ((WasmGCEntityKeySource) source).collectEntityKeys(keys::putIfAbsent);
++            }
++        }
++        methods.getGenerationContext().forEachIntrinsicKeySource((method, source) -> source.collectEntityKeys(
++                (entity, key) -> keys.putIfAbsent(entity, WasmGCEntityKeys.INTRINSIC_HELPER + method + "#" + key)));
++    }
++
++    @Override
++    public String keyOf(WasmCompositeType type) {
++        if (type instanceof WasmFunctionType && functionTypes.isInterned((WasmFunctionType) type)) {
++            return SIGNATURE_KEY;
++        }
++        return lookup(type);
++    }
++
++    @Override
++    public String keyOf(WasmFunction function) {
++        return lookup(function);
++    }
++
++    @Override
++    public String keyOf(WasmGlobal global) {
++        return lookup(global);
++    }
++
++    @Override
++    public String keyOf(WasmTag tag) {
++        return lookup(tag);
++    }
++
++    @Override
++    public WasmFunctionType functionType(List<? extends WasmType> returnTypes,
++            List<? extends WasmType> parameterTypes) {
++        return functionTypes.get(new WasmSignature(returnTypes, parameterTypes));
++    }
++
++    @Override
++    public WasmCompositeType compositeType(String key) {
++        if (key.equals(WasmGCEntityKeys.OBJECT_ARRAY)) {
++            return classInfoProvider.getObjectArrayType();
++        }
++        if (key.equals(WasmGCEntityKeys.REFLECTION_CLASS_INFO)) {
++            return classInfoProvider.reflectionTypes().classInfo().structure();
++        }
++        if (key.equals(WasmGCEntityKeys.ENUM_CONSTANTS_ARRAY)) {
++            return classInfoProvider.reflectionTypes().classInfo().enumConstantsType();
++        }
++        if (key.equals(WasmGCEntityKeys.INTERFACES_ARRAY)) {
++            return classInfoProvider.reflectionTypes().classInfo().interfacesType();
++        }
++        if (key.startsWith(WasmGCEntityKeys.PRIMITIVE_ARRAY)) {
++            var storage = WasmGCEntityKeys.parsePrimitiveArray(
++                    key.substring(WasmGCEntityKeys.PRIMITIVE_ARRAY.length()));
++            return storage != null ? classInfoProvider.getPrimitiveArrayType(storage) : null;
++        }
++        var type = typeOf(key, WasmGCEntityKeys.CLASS_STRUCTURE);
++        if (type != null) {
++            var info = classInfoProvider.getClassInfo(type);
++            return info.isHeapStructure() ? null : info.getStructure();
++        }
++        type = typeOf(key, WasmGCEntityKeys.CLASS_ARRAY);
++        if (type != null) {
++            return classInfoProvider.getClassInfo(type).getArray();
++        }
++        type = typeOf(key, WasmGCEntityKeys.VIRTUAL_TABLE);
++        if (type != null) {
++            return classInfoProvider.getClassInfo(type).getVirtualTableStructure();
++        }
++        return null;
++    }
++
++    @Override
++    public WasmFunction function(String key) {
++        if (key.startsWith(WasmGCEntityKeys.STATIC_METHOD)) {
++            var method = MethodReference.parseIfPossible(key.substring(WasmGCEntityKeys.STATIC_METHOD.length()));
++            return method != null && methodExists(method, true) ? methods.forStaticMethod(method) : null;
++        }
++        if (key.startsWith(WasmGCEntityKeys.INSTANCE_METHOD)) {
++            var method = MethodReference.parseIfPossible(key.substring(WasmGCEntityKeys.INSTANCE_METHOD.length()));
++            return method != null && methodExists(method, false) ? methods.forInstanceMethod(method) : null;
++        }
++        if (key.equals(WasmGCEntityKeys.DUMMY_INITIALIZER)) {
++            return methods.getDummyInitializer();
++        }
++        if (key.equals(WasmGCEntityKeys.CLASS_OBJECT_FUNCTION)) {
++            return classInfoProvider.reflectionTypes().classInfo().classObjectFunction();
++        }
++        if (key.equals(WasmGCEntityKeys.GET_ARRAY_CLASS)) {
++            return classInfoProvider.getGetArrayClassFunction();
++        }
++        if (key.equals(WasmGCEntityKeys.ARRAY_SUPERTYPE_FUNCTION)) {
++            return supertypeFunctions.getIsSupertypeFunction(ValueType.arrayOf(ValueType.object(
++                    "java.lang.Object")));
++        }
++        var type = typeOf(key, WasmGCEntityKeys.SUPERTYPE_FUNCTION);
++        if (type != null) {
++            return supertypeFunctions.getIsSupertypeFunction(type);
++        }
++        type = typeOf(key, WasmGCEntityKeys.ARRAY_CONSTRUCTOR);
++        if (type != null) {
++            return classInfoProvider.getArrayConstructor(type);
++        }
++        if (key.startsWith(WasmGCEntityKeys.MULTI_ARRAY_CONSTRUCTOR)) {
++            var depth = parseDepth(key.substring(WasmGCEntityKeys.MULTI_ARRAY_CONSTRUCTOR.length()));
++            return depth > 0 ? classInfoProvider.getMultiArrayConstructor(depth) : null;
++        }
++        if (key.startsWith(WasmGCEntityKeys.INTRINSIC_HELPER)) {
++            return intrinsicHelper(key.substring(WasmGCEntityKeys.INTRINSIC_HELPER.length()));
++        }
++        return null;
++    }
++
++    private static int parseDepth(String text) {
++        try {
++            return Integer.parseInt(text);
++        } catch (NumberFormatException e) {
++            return -1;
++        }
++    }
++
++    private WasmFunction intrinsicHelper(String key) {
++        var separator = key.indexOf('#');
++        var method = separator > 0 ? MethodReference.parseIfPossible(key.substring(0, separator)) : null;
++        if (method == null) {
++            return null;
++        }
++        var context = methods.getGenerationContext();
++        var intrinsic = context.callSiteIntrinsics().getIntrinsic(method);
++        if (!(intrinsic instanceof WasmGCEntityKeySource)) {
++            return null;
++        }
++        var source = (WasmGCEntityKeySource) intrinsic;
++        context.addIntrinsicKeySource(method, source);
++        return source.resolveFunction(key.substring(separator + 1));
++    }
++
++    private boolean methodExists(MethodReference method, boolean isStatic) {
++        var cls = classes.get(method.getClassName());
++        if (cls == null) {
++            return false;
++        }
++        var methodReader = cls.getMethod(method.getDescriptor());
++        return methodReader != null && methodReader.hasModifier(ElementModifier.STATIC) == isStatic;
++    }
++
++    @Override
++    public WasmGlobal global(String key) {
++        if (key.startsWith(WasmGCEntityKeys.STRING)) {
++            return strings.getStringConstant(key.substring(WasmGCEntityKeys.STRING.length())).global;
++        }
++        if (key.startsWith(WasmGCEntityKeys.STATIC_FIELD)) {
++            var field = WasmGCEntityKeys.parseField(key.substring(WasmGCEntityKeys.STATIC_FIELD.length()));
++            if (field == null || !fieldExists(field, true)) {
++                return null;
++            }
++            return classInfoProvider.getStaticFieldLocation(field);
++        }
++        var type = typeOf(key, WasmGCEntityKeys.CLASS_POINTER);
++        if (type != null) {
++            return classInfoProvider.getClassInfo(type).getPointer();
++        }
++        type = typeOf(key, WasmGCEntityKeys.VIRTUAL_TABLE_POINTER);
++        if (type != null) {
++            return classInfoProvider.getClassInfo(type).getVirtualTablePointer();
++        }
++        type = typeOf(key, WasmGCEntityKeys.INITIALIZER_POINTER);
++        if (type != null) {
++            return classInfoProvider.getClassInfo(type).getInitializerPointer();
++        }
++        return null;
++    }
++
++    private boolean fieldExists(FieldReference field, boolean isStatic) {
++        var cls = classes.get(field.getClassName());
++        if (cls == null) {
++            return false;
++        }
++        var fieldReader = cls.getField(field.getFieldName());
++        return fieldReader != null && fieldReader.hasModifier(ElementModifier.STATIC) == isStatic;
++    }
++
++    @Override
++    public WasmTag tag(String key) {
++        return key.equals(WasmGCEntityKeys.EXCEPTION_TAG) ? methods.getGenerationContext().getExceptionTag() : null;
++    }
++
++    @Override
++    public String fieldKey(WasmStructure structure, int index) {
++        var key = keyOf(structure);
++        if (key == null) {
++            return null;
++        }
++        var type = typeOf(key, WasmGCEntityKeys.CLASS_STRUCTURE);
++        if (type instanceof ValueType.Object) {
++            var field = findField(((ValueType.Object) type).getClassName(), index);
++            if (field != null) {
++                return WasmGCEntityKeys.javaField(field);
++            }
++            return WasmGCEntityKeys.RAW_FIELD + index;
++        }
++        type = typeOf(key, WasmGCEntityKeys.VIRTUAL_TABLE);
++        if (type instanceof ValueType.Object && index >= WasmGCClassInfoProvider.VIRTUAL_METHOD_OFFSET) {
++            var vtable = virtualTables.lookup(((ValueType.Object) type).getClassName());
++            if (vtable == null) {
++                return null;
++            }
++            var entryIndex = index - WasmGCClassInfoProvider.VIRTUAL_METHOD_OFFSET;
++            for (var entry : vtable.getEntries()) {
++                if (entry.getIndex() == entryIndex) {
++                    return WasmGCEntityKeys.virtualMethod(entry.getMethod());
++                }
++            }
++            return null;
++        }
++        return namedField(structure, index);
++    }
++
++    // Structures other than class and vtable layouts can change shape with program-wide settings (which
++    // metadata a class carries, for example), so their fields are keyed by name wherever the name is unique.
++    private static String namedField(WasmStructure structure, int index) {
++        var name = structure.getFields().get(index).getName();
++        if (name != null && uniqueFieldIndex(structure, name) == index) {
++            return WasmGCEntityKeys.NAMED_FIELD + name;
++        }
++        return WasmGCEntityKeys.RAW_FIELD + index;
++    }
++
++    private static int uniqueFieldIndex(WasmStructure structure, String name) {
++        var result = -1;
++        var fields = structure.getFields();
++        for (var i = 0; i < fields.size(); ++i) {
++            if (name.equals(fields.get(i).getName())) {
++                if (result >= 0) {
++                    return -1;
++                }
++                result = i;
++            }
++        }
++        return result;
++    }
++
++    private FieldReference findField(String className, int index) {
++        while (className != null) {
++            var cls = classes.get(className);
++            if (cls == null) {
++                return null;
++            }
++            for (var field : cls.getFields()) {
++                if (field.hasModifier(ElementModifier.STATIC)) {
++                    continue;
++                }
++                int fieldIndex;
++                try {
++                    fieldIndex = classInfoProvider.getFieldIndex(field.getReference());
++                } catch (IllegalArgumentException e) {
++                    return null;
++                }
++                if (fieldIndex == index) {
++                    return field.getReference();
++                }
++            }
++            className = cls.getParent();
++        }
++        return null;
++    }
++
++    @Override
++    public int fieldIndex(WasmStructure structure, String key) {
++        if (key.startsWith(WasmGCEntityKeys.NAMED_FIELD)) {
++            return uniqueFieldIndex(structure, key.substring(WasmGCEntityKeys.NAMED_FIELD.length()));
++        }
++        if (key.startsWith(WasmGCEntityKeys.RAW_FIELD)) {
++            int index;
++            try {
++                index = Integer.parseInt(key.substring(WasmGCEntityKeys.RAW_FIELD.length()));
++            } catch (NumberFormatException e) {
++                return -1;
++            }
++            return index < structure.getFields().size() ? index : -1;
++        }
++        if (key.startsWith(WasmGCEntityKeys.JAVA_FIELD)) {
++            var field = WasmGCEntityKeys.parseField(key.substring(WasmGCEntityKeys.JAVA_FIELD.length()));
++            if (field == null || !fieldExists(field, false)) {
++                return -1;
++            }
++            return classInfoProvider.getFieldIndex(field);
++        }
++        if (key.startsWith(WasmGCEntityKeys.VIRTUAL_METHOD)) {
++            var structureKey = keyOf(structure);
++            var type = structureKey != null ? typeOf(structureKey, WasmGCEntityKeys.VIRTUAL_TABLE) : null;
++            if (!(type instanceof ValueType.Object)) {
++                return -1;
++            }
++            var vtable = virtualTables.lookup(((ValueType.Object) type).getClassName());
++            var descriptor = MethodDescriptor.parseIfPossible(key.substring(WasmGCEntityKeys.VIRTUAL_METHOD.length()));
++            if (vtable == null || descriptor == null) {
++                return -1;
++            }
++            var entry = vtable.entry(descriptor);
++            return entry != null ? WasmGCClassInfoProvider.VIRTUAL_METHOD_OFFSET + entry.getIndex() : -1;
++        }
++        return -1;
++    }
++
++    private static ValueType typeOf(String key, String prefix) {
++        if (!key.startsWith(prefix)) {
++            return null;
++        }
++        return ValueType.parseIfPossible(key.substring(prefix.length()));
++    }
++}
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCGenerationContext.java b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCGenerationContext.java
+index b9c8b5df2..c2ba50643 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCGenerationContext.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCGenerationContext.java
+@@ -17,13 +17,19 @@ package org.teavm.backend.wasm.generate.methods;
+ 
+ import java.util.Collection;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.TreeMap;
++import java.util.TreeSet;
++import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCCodegenFacts;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
+ import org.teavm.backend.wasm.generate.WasmGCInitializerContributor;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+@@ -75,6 +81,9 @@ public class WasmGCGenerationContext implements BaseWasmGenerationContext {
+     private Diagnostics diagnostics;
+     private ClassInitializerInfo classInitInfo;
+     private DependencyInfo dependency;
++    private WasmGCCodegenFacts codegenFacts;
++    private final Map<String, String> hierarchySummaries = new HashMap<>();
++    private final Map<WasmGCEntityKeySource, MethodReference> intrinsicKeySources = new LinkedHashMap<>();
+ 
+     public WasmGCGenerationContext(WasmModule module, WasmGCVirtualTableProvider virtualTables,
+             WasmGCTypeMapper typeMapper, WasmFunctionTypes functionTypes, ListableClassReaderSource classes,
+@@ -150,6 +159,70 @@ public class WasmGCGenerationContext implements BaseWasmGenerationContext {
+         return functionTypes;
+     }
+ 
++    /**
++     * Facts that the body currently being generated relies on, or {@code null} when nobody records them.
++     */
++    public WasmGCCodegenFacts codegenFacts() {
++        return codegenFacts;
++    }
++
++    public void setCodegenFacts(WasmGCCodegenFacts codegenFacts) {
++        this.codegenFacts = codegenFacts;
++    }
++
++    /**
++     * Describes how the class and every one of its ancestors are declared. Two builds produce the same text exactly
++     * when the hierarchy above the class is the same.
++     */
++    public String hierarchySummary(String className) {
++        var summary = hierarchySummaries.get(className);
++        if (summary == null) {
++            var ancestors = new TreeMap<String, String>();
++            collectAncestors(className, ancestors);
++            summary = String.join(";", ancestors.values());
++            hierarchySummaries.put(className, summary);
++        }
++        return summary;
++    }
++
++    private void collectAncestors(String className, Map<String, String> ancestors) {
++        if (ancestors.containsKey(className)) {
++            return;
++        }
++        var cls = classes.get(className);
++        if (cls == null) {
++            ancestors.put(className, className + "?");
++            return;
++        }
++        var interfaces = new TreeSet<>(cls.getInterfaces());
++        ancestors.put(className, className + (cls.hasModifier(ElementModifier.INTERFACE) ? "!" : "")
++                + "<" + (cls.getParent() != null ? cls.getParent() : "") + ">" + String.join(",", interfaces));
++        if (cls.getParent() != null) {
++            collectAncestors(cls.getParent(), ancestors);
++        }
++        for (var itf : interfaces) {
++            collectAncestors(itf, ancestors);
++        }
++    }
++
++    /**
++     * Remembers an inline intrinsic that creates helper functions of its own, under a method it was applied to,
++     * so that bodies calling those helpers can be cached.
++     */
++    public void addIntrinsicKeySource(MethodReference method, WasmGCEntityKeySource intrinsic) {
++        intrinsicKeySources.putIfAbsent(intrinsic, method);
++    }
++
++    void forEachIntrinsicKeySource(BiConsumer<MethodReference, WasmGCEntityKeySource> consumer) {
++        for (var entry : intrinsicKeySources.entrySet()) {
++            consumer.accept(entry.getValue(), entry.getKey());
++        }
++    }
++
++    WasmTag peekExceptionTag() {
++        return exceptionTag;
++    }
++
+     @Override
+     public WasmTag getExceptionTag() {
+         if (exceptionTag == null) {
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCMethodGenerator.java b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCMethodGenerator.java
+index 925192fcc..68a1cf94d 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCMethodGenerator.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/methods/WasmGCMethodGenerator.java
+@@ -18,15 +18,24 @@ package org.teavm.backend.wasm.generate.methods;
+ import java.io.PrintWriter;
+ import java.io.StringWriter;
+ import java.util.ArrayDeque;
++import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Queue;
+ import java.util.Set;
++import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+ import java.util.function.Function;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCCachedFunction;
++import org.teavm.backend.wasm.cache.WasmGCCodegenFacts;
++import org.teavm.backend.wasm.cache.WasmGCFunctionCache;
++import org.teavm.backend.wasm.cache.WasmGCFunctionCodec;
++import org.teavm.backend.wasm.cache.WasmGCIntrinsicState;
+ import org.teavm.backend.wasm.generate.WasmGCInitializerContributor;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+@@ -38,6 +47,7 @@ import org.teavm.backend.wasm.intrinsics.WasmGCBodyIntrinsic;
+ import org.teavm.backend.wasm.intrinsics.WasmGCInlineIntrinsic;
+ import org.teavm.backend.wasm.model.WasmFunction;
+ import org.teavm.backend.wasm.model.WasmModule;
++import org.teavm.backend.wasm.model.WasmStructure;
+ import org.teavm.backend.wasm.model.WasmType;
+ import org.teavm.backend.wasm.model.instruction.WasmBreak;
+ import org.teavm.backend.wasm.model.instruction.WasmCatchClause;
+@@ -52,6 +62,10 @@ import org.teavm.backend.wasm.optimization.WasmInstructionsOptimizer;
+ import org.teavm.backend.wasm.optimization.WasmLocalsOptimizer;
+ import org.teavm.backend.wasm.transformation.CoroutineTransformation;
+ import org.teavm.backend.wasm.vtable.WasmGCVirtualTableProvider;
++import org.teavm.cache.AlwaysFreshCacheStatus;
++import org.teavm.cache.CacheStatus;
++import org.teavm.cache.ProgramDependencyExtractor;
++import org.teavm.cache.ProgramFingerprint;
+ import org.teavm.dependency.DependencyInfo;
+ import org.teavm.diagnostics.Diagnostics;
+ import org.teavm.interop.Async;
+@@ -62,6 +76,7 @@ import org.teavm.model.ClassHierarchy;
+ import org.teavm.model.ElementModifier;
+ import org.teavm.model.Instruction;
+ import org.teavm.model.ListableClassHolderSource;
++import org.teavm.model.MethodDescriptor;
+ import org.teavm.model.MethodHolder;
+ import org.teavm.model.MethodReader;
+ import org.teavm.model.MethodReference;
+@@ -72,6 +87,7 @@ import org.teavm.model.Variable;
+ import org.teavm.model.analysis.ClassInitializerInfo;
+ import org.teavm.model.instructions.NullConstantInstruction;
+ import org.teavm.model.util.InstructionVariableMapper;
++import org.teavm.model.util.ProgramUtils;
+ import org.teavm.model.util.UsageExtractor;
+ import org.teavm.parsing.resource.ResourceProvider;
+ import org.teavm.vm.intrinsic.IntrinsicProvider;
+@@ -92,6 +108,7 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+     private IntrinsicProvider<WasmGCBodyIntrinsic> bodyIntrinsics;
+     private IntrinsicProvider<WasmGCInlineIntrinsic> inlineIntrinsics;
+     private Queue<Runnable> queue = new ArrayDeque<>();
++    private List<Runnable> pendingStores = new ArrayList<>();
+     private Map<MethodReference, WasmFunction> staticMethods = new HashMap<>();
+     private Map<MethodReference, WasmFunction> instanceMethods = new HashMap<>();
+     private boolean friendlyToDebugger;
+@@ -108,6 +125,11 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+     private Set<MethodReference> asyncMethods = Set.of();
+     private Set<MethodReference> asyncSplitMethods = Set.of();
+     private CoroutineTransformation coroutineTransformation;
++    private WasmGCFunctionCache functionCache;
++    private CacheStatus cacheStatus;
++    private String optionsFingerprint = "";
++    private WasmGCFunctionCodec functionCodec;
++    private final ProgramDependencyExtractor dependencyExtractor = new ProgramDependencyExtractor();
+ 
+     public WasmGCMethodGenerator(
+             WasmModule module,
+@@ -157,6 +179,38 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+         this.compactMode = compactMode;
+     }
+ 
++    /**
++     * Makes the generator reuse function bodies stored by an earlier build, and store the bodies it generates.
++     * {@code optionsFingerprint} summarizes every build option that affects generated bodies.
++     */
++    public void setFunctionCache(WasmGCFunctionCache functionCache, CacheStatus cacheStatus,
++            String optionsFingerprint) {
++        this.functionCache = functionCache;
++        this.cacheStatus = cacheStatus;
++        this.optionsFingerprint = optionsFingerprint;
++    }
++
++    void collectMethodFunctions(BiConsumer<WasmFunction, Boolean> consumer) {
++        for (var function : new ArrayList<>(staticMethods.values())) {
++            consumer.accept(function, true);
++        }
++        for (var function : new ArrayList<>(instanceMethods.values())) {
++            consumer.accept(function, false);
++        }
++    }
++
++    WasmFunction peekDummyInitializer() {
++        return dummyInitializer;
++    }
++
++    private WasmGCFunctionCodec functionCodec() {
++        if (functionCodec == null) {
++            functionCodec = new WasmGCFunctionCodec(new WasmGCEntityKeyRegistry(module, this, classes,
++                    classInfoProvider, supertypeFunctions, strings, functionTypes, virtualTables));
++        }
++        return functionCodec;
++    }
++
+     public void setTypeMapper(WasmGCTypeMapper typeMapper) {
+         this.typeMapper = typeMapper;
+     }
+@@ -188,6 +242,12 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+         while (!queue.isEmpty()) {
+             queue.remove().run();
+         }
++        // Bodies are encoded in one batch, so that keys of the entities they reference are collected once per
++        // batch rather than once per body.
++        for (var store : pendingStores) {
++            store.run();
++        }
++        pendingStores.clear();
+         return true;
+     }
+ 
+@@ -296,10 +356,18 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+             var bodyIntrinsic = bodyIntrinsics.getIntrinsic(method.getReference());
+             if (bodyIntrinsic != null) {
+                 generateCustomMethodBody(bodyIntrinsic, method.getReference(), function);
++                if (functionCache != null) {
++                    discardStoredBody(method);
++                }
+             } else if (!method.hasModifier(ElementModifier.NATIVE)) {
+-                generateRegularMethodBody(method, function);
++                if (!reuseCachedBody(method, function)) {
++                    generateRegularMethodBody(method, function);
++                }
+             } else {
+                 generateNativeMethodBody(method, function);
++                if (functionCache != null) {
++                    discardStoredBody(method);
++                }
+             }
+         } catch (Throwable e) {
+             var buffer = new StringWriter();
+@@ -307,6 +375,9 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+             e.printStackTrace(printWriter);
+             diagnostics.error(new CallLocation(method.getReference()),
+                     "Failed generating method body due to internal exception: " + buffer);
++            if (functionCache != null) {
++                discardStoredBody(method);
++            }
+             function.getBody().clear();
+             function.getBody().add(new WasmUnreachable());
+         }
+@@ -325,18 +396,189 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+     }
+ 
+ 
++    private boolean reuseCachedBody(MethodHolder method, WasmFunction function) {
++        if (functionCache == null) {
++            return false;
++        }
++        if (cacheStatus.isStaleMethod(method.getReference())) {
++            return false;
++        }
++        var cached = functionCache.get(method.getReference(), cacheStatus);
++        if (cached == null) {
++            return false;
++        }
++        // The program is fingerprinted before code generation adjusts it, the same way it is when stored
++        String[] programFingerprint = new String[1];
++        return functionCodec().decode(cached.getData(), function, fact -> {
++            if (fact.kind != WasmGCCodegenFacts.PROGRAM) {
++                return factHolds(fact);
++            }
++            if (programFingerprint[0] == null) {
++                programFingerprint[0] = ProgramFingerprint.of(method.getProgram());
++            }
++            return programFingerprint[0].equals(fact.b);
++        });
++    }
++
++    private boolean factHolds(WasmGCCodegenFacts.Fact fact) {
++        switch (fact.kind) {
++            case WasmGCCodegenFacts.OPTIONS:
++                return fact.a.equals(optionsFingerprint);
++            case WasmGCCodegenFacts.SUSPENDING: {
++                var method = MethodReference.parseIfPossible(fact.a);
++                return method != null && asyncMethods.contains(method) == fact.value;
++            }
++            case WasmGCCodegenFacts.RESOLUTION: {
++                var method = MethodReference.parseIfPossible(fact.a);
++                if (method == null) {
++                    return false;
++                }
++                var resolved = hierarchy.resolve(method);
++                var actual = resolved != null ? resolved.getReference().toString() : "";
++                return actual.equals(fact.b);
++            }
++            case WasmGCCodegenFacts.VIRTUAL_ENTRY: {
++                var separator = fact.b.indexOf(' ');
++                var descriptor = separator > 0 ? MethodDescriptor.parseIfPossible(fact.b.substring(0, separator))
++                        : null;
++                if (descriptor == null) {
++                    return false;
++                }
++                var vtable = virtualTables.lookup(fact.a);
++                var entry = vtable != null ? vtable.entry(descriptor) : null;
++                var ancestor = vtable != null ? vtable.closestNonInterfaceAncestor() : null;
++                return fact.b.substring(separator).equals(WasmCodeGenerator.virtualEntryShape(vtable, entry,
++                        ancestor));
++            }
++            case WasmGCCodegenFacts.SUPERTYPE: {
++                var expected = classInfoProvider.getClassInfo(fact.a).getStructure();
++                var instanceType = typeMapper.mapType(ValueType.object(fact.b));
++                if (!(instanceType instanceof WasmType.CompositeReference)) {
++                    return false;
++                }
++                var composite = ((WasmType.CompositeReference) instanceType).composite;
++                return composite instanceof WasmStructure
++                        && expected.isSupertypeOf((WasmStructure) composite) == fact.value;
++            }
++            case WasmGCCodegenFacts.DYNAMIC_INITIALIZER:
++                return classInitInfo.isDynamicInitializer(fact.a) == fact.value
++                        && initializerFieldState().equals(fact.b);
++            case WasmGCCodegenFacts.HIERARCHY:
++                return getGenerationContext().hierarchySummary(fact.a).equals(fact.b);
++            case WasmGCCodegenFacts.INTRINSIC_STATE: {
++                var method = MethodReference.parseIfPossible(fact.a);
++                var intrinsic = method != null ? inlineIntrinsics.getIntrinsic(method) : null;
++                return intrinsic instanceof WasmGCIntrinsicState
++                        && ((WasmGCIntrinsicState) intrinsic).describeState(method).equals(fact.b);
++            }
++            default:
++                return false;
++        }
++    }
++
++    private void storeGeneratedBody(MethodHolder method, WasmFunction function, WasmGCCodegenFacts facts,
++            boolean isSuspend) {
++        if (functionCache == null) {
++            return;
++        }
++        byte[] data = null;
++        if (!isSuspend) {
++            facts.add(WasmGCCodegenFacts.OPTIONS, optionsFingerprint, "", true);
++            facts.add(WasmGCCodegenFacts.SUSPENDING, method.getReference().toString(), "", false);
++            data = functionCodec().encode(function, facts);
++        }
++        if (data == null) {
++            discardStoredBody(method);
++            return;
++        }
++        var dependencies = new LinkedHashSet<String>();
++        dependencies.add(method.getOwnerName());
++        dependencies.addAll(List.of(dependencyExtractor.extractDependencies(method.getProgram())));
++        for (var fact : facts.getFacts()) {
++            addFactDependencies(fact, dependencies);
++        }
++        var dependencyArray = dependencies.toArray(new String[0]);
++        functionCache.store(method.getReference(), new WasmGCCachedFunction(data), () -> dependencyArray);
++    }
++
++    private void addFactDependencies(WasmGCCodegenFacts.Fact fact, Set<String> dependencies) {
++        switch (fact.kind) {
++            case WasmGCCodegenFacts.HIERARCHY:
++                for (var entry : fact.b.split(";")) {
++                    var end = 0;
++                    while (end < entry.length() && "!<?".indexOf(entry.charAt(end)) < 0) {
++                        ++end;
++                    }
++                    dependencies.add(entry.substring(0, end));
++                }
++                break;
++            case WasmGCCodegenFacts.RESOLUTION: {
++                var resolved = MethodReference.parseIfPossible(fact.b);
++                if (resolved != null) {
++                    dependencies.add(resolved.getClassName());
++                }
++                break;
++            }
++            case WasmGCCodegenFacts.VIRTUAL_ENTRY: {
++                dependencies.add(fact.a);
++                var parts = fact.b.split(" ");
++                for (var i = 1; i < parts.length; ++i) {
++                    if (!parts[i].equals("-")) {
++                        dependencies.add(parts[i]);
++                    }
++                }
++                break;
++            }
++            case WasmGCCodegenFacts.DYNAMIC_INITIALIZER:
++                dependencies.add(fact.a);
++                break;
++            case WasmGCCodegenFacts.SUPERTYPE:
++                dependencies.add(fact.a);
++                dependencies.add(fact.b);
++                break;
++            default:
++                break;
++        }
++    }
++
++    // A body that could not be stored this time must not let a later build fall back to an entry stored by an
++    // earlier one, so such an entry is replaced by one that never decodes.
++    private void discardStoredBody(MethodHolder method) {
++        var existing = functionCache.get(method.getReference(), AlwaysFreshCacheStatus.INSTANCE);
++        if (existing != null && existing.getData().length > 0) {
++            var owner = new String[] { method.getOwnerName() };
++            functionCache.store(method.getReference(), new WasmGCCachedFunction(new byte[0]), () -> owner);
++        }
++    }
++
+     private void generateRegularMethodBody(MethodHolder method, WasmFunction function) {
+-        Objects.requireNonNull(method.getProgram());
++        var program = Objects.requireNonNull(method.getProgram());
++        String programFingerprint = null;
++        if (functionCache != null) {
++            programFingerprint = ProgramFingerprint.of(program);
++            // a program cache may hold this very program, so code generation adjusts a copy of it
++            method.setProgram(ProgramUtils.copy(program));
++        }
+         eliminateMultipleNullConstantUsages(method.getProgram());
+ 
+         var firstVar = method.hasModifier(ElementModifier.STATIC) ? 1 : 0;
+         var isSuspend = asyncMethods.contains(method.getReference())
+                 && method.getAnnotations().get(Async.class.getName()) == null;
+ 
+-        addInitializerErase(method, function);
+-        
++        var facts = functionCache != null ? new WasmGCCodegenFacts() : null;
++        if (programFingerprint != null) {
++            facts.add(WasmGCCodegenFacts.PROGRAM, "", programFingerprint, true);
++        }
++        getGenerationContext().setCodegenFacts(facts);
++        addInitializerErase(method, function, facts);
++
+         var codeGen = new WasmCodeGenerator(context, asyncSplitMethods);
+-        wrapSynchronizedMethod(method, codeGen, function, firstVar, isSuspend);
++        try {
++            wrapSynchronizedMethod(method, codeGen, function, firstVar, isSuspend);
++        } finally {
++            context.setCodegenFacts(null);
++            method.setProgram(program);
++        }
+         new WasmDeadCodeEliminator().optimize(function);
+         if (function.getBody().getLast() instanceof WasmReturn) {
+             function.getBody().getLast().delete();
+@@ -354,6 +596,9 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+             }
+             coroutineTransformation.transform(function);
+         }
++        if (facts != null) {
++            pendingStores.add(() -> storeGeneratedBody(method, function, facts, isSuspend));
++        }
+     }
+ 
+     private void wrapSynchronizedMethod(MethodHolder method, WasmCodeGenerator codeGen,
+@@ -500,9 +745,14 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+         function.setImportModule(moduleName != null ? moduleName.getString() : "teavm");
+     }
+ 
+-    private void addInitializerErase(MethodReader method, WasmFunction function) {
+-        if (method.hasModifier(ElementModifier.STATIC) && method.getName().equals("<clinit>")
+-                && method.parameterCount() == 0 && classInitInfo.isDynamicInitializer(method.getOwnerName())) {
++    private void addInitializerErase(MethodReader method, WasmFunction function, WasmGCCodegenFacts facts) {
++        var isClinit = method.hasModifier(ElementModifier.STATIC) && method.getName().equals("<clinit>")
++                && method.parameterCount() == 0;
++        if (isClinit && facts != null) {
++            facts.add(WasmGCCodegenFacts.DYNAMIC_INITIALIZER, method.getOwnerName(), initializerFieldState(),
++                    classInitInfo.isDynamicInitializer(method.getOwnerName()));
++        }
++        if (isClinit && classInitInfo.isDynamicInitializer(method.getOwnerName())) {
+             var classInfoStruct = classInfoProvider.reflectionTypes().classInfo();
+             var classInfo = classInfoProvider.getClassInfo(method.getOwnerName());
+             var body = function.getBody().builder();
+@@ -518,6 +768,12 @@ public class WasmGCMethodGenerator implements BaseWasmFunctionRepository {
+         }
+     }
+ 
++    // the erase also clears the initializer kept in class info, which exists only when the program initializes
++    // classes reflectively
++    private String initializerFieldState() {
++        return classInfoProvider.reflectionTypes().classInfo().initializerIndex() >= 0 ? "classInfo" : "";
++    }
++
+     public WasmGCGenerationContext getGenerationContext() {
+         if (context == null) {
+             context = new WasmGCGenerationContext(
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ClassInfoStruct.java b/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ClassInfoStruct.java
+index c32805ec1..7a2179bd7 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ClassInfoStruct.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ClassInfoStruct.java
+@@ -460,6 +460,14 @@ public class ClassInfoStruct {
+         return copyArrayFunctionType;
+     }
+ 
++    public WasmArray peekEnumConstantsType() {
++        return enumConstantsType;
++    }
++
++    public WasmArray peekInterfacesType() {
++        return interfaceListType;
++    }
++
+     public WasmArray enumConstantsType() {
+         init();
+         return enumConstantsType;
+@@ -492,6 +500,10 @@ public class ClassInfoStruct {
+         structure.init();
+     }
+ 
++    public WasmFunction peekClassObjectFunction() {
++        return classFunction;
++    }
++
+     public WasmFunction classObjectFunction() {
+         if (classFunction == null) {
+             var classType = classInfoProvider.getClassInfo("java.lang.Class").getType();
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ReflectionTypes.java b/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ReflectionTypes.java
+index 6c5b7b871..812621ddd 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ReflectionTypes.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/reflection/ReflectionTypes.java
+@@ -72,6 +72,10 @@ public class ReflectionTypes {
+         this.metadataRequirements = metadataRequirements;
+     }
+ 
++    public ClassInfoStruct peekClassInfo() {
++        return classInfoStruct;
++    }
++
+     public ClassInfoStruct classInfo() {
+         if (classInfoStruct == null) {
+             classInfoStruct = new ClassInfoStruct(names, module, functionTypes, classInfoProvider,
+diff --git a/core/src/main/java/org/teavm/backend/wasm/generate/strings/WasmGCStringPool.java b/core/src/main/java/org/teavm/backend/wasm/generate/strings/WasmGCStringPool.java
+index b59dae5de..1a9ac96d3 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/generate/strings/WasmGCStringPool.java
++++ b/core/src/main/java/org/teavm/backend/wasm/generate/strings/WasmGCStringPool.java
+@@ -15,10 +15,14 @@
+  */
+ package org.teavm.backend.wasm.generate.strings;
+ 
++import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+ import java.util.Map;
++import java.util.function.BiConsumer;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeys;
+ import org.teavm.backend.wasm.generate.WasmGCInitializerContributor;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+@@ -39,7 +43,8 @@ import org.teavm.backend.wasm.runtime.WasmGCSupport;
+ import org.teavm.dependency.DependencyInfo;
+ import org.teavm.model.MethodReference;
+ 
+-public class WasmGCStringPool implements WasmGCStringProvider, WasmGCInitializerContributor {
++public class WasmGCStringPool implements WasmGCStringProvider, WasmGCInitializerContributor,
++        WasmGCEntityKeySource {
+     private WasmGCStandardClasses standardClasses;
+     private WasmModule module;
+     private WasmBinaryWriter binaryWriter = new WasmBinaryWriter();
+@@ -96,6 +101,13 @@ public class WasmGCStringPool implements WasmGCStringProvider, WasmGCInitializer
+         }
+     }
+ 
++    @Override
++    public void collectEntityKeys(BiConsumer<Object, String> sink) {
++        for (var entry : new ArrayList<>(stringMap.entrySet())) {
++            sink.accept(entry.getValue().global, WasmGCEntityKeys.STRING + entry.getKey());
++        }
++    }
++
+     @Override
+     public WasmGCStringConstant getStringConstant(String string) {
+         return stringMap.computeIfAbsent(string, s -> {
+diff --git a/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemArrayCopyIntrinsic.java b/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemArrayCopyIntrinsic.java
+index 6ceb71d4e..e491321c5 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemArrayCopyIntrinsic.java
++++ b/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemArrayCopyIntrinsic.java
+@@ -15,8 +15,10 @@
+  */
+ package org.teavm.backend.wasm.intrinsics;
+ 
++import java.util.function.BiConsumer;
+ import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
+ import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+ import org.teavm.backend.wasm.generate.classes.WasmGCTypeMapper;
+@@ -36,7 +38,8 @@ import org.teavm.model.MethodReference;
+ import org.teavm.model.ValueType;
+ import org.teavm.model.instructions.InvokeInstruction;
+ 
+-public class SystemArrayCopyIntrinsic implements WasmGCInlineIntrinsic {
++public class SystemArrayCopyIntrinsic implements WasmGCInlineIntrinsic, WasmGCEntityKeySource {
++    private static final String ARGS_CHECK_KEY = "checkArrayCopy";
+     private ClassHierarchy hierarchy;
+     private WasmModule module;
+     private BaseWasmFunctionRepository functions;
+@@ -166,6 +169,18 @@ public class SystemArrayCopyIntrinsic implements WasmGCInlineIntrinsic {
+         return true;
+     }
+ 
++    @Override
++    public void collectEntityKeys(BiConsumer<Object, String> sink) {
++        if (argsCheckFunction != null) {
++            sink.accept(argsCheckFunction, ARGS_CHECK_KEY);
++        }
++    }
++
++    @Override
++    public WasmFunction resolveFunction(String key) {
++        return key.equals(ARGS_CHECK_KEY) ? getArgsCheckFunction() : null;
++    }
++
+     private WasmFunction getArgsCheckFunction() {
+         if (argsCheckFunction == null) {
+             argsCheckFunction = createArgsCheckFunction();
+diff --git a/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemIntrinsic.java b/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemIntrinsic.java
+index bfb4f3b29..0dc1770dc 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemIntrinsic.java
++++ b/core/src/main/java/org/teavm/backend/wasm/intrinsics/SystemIntrinsic.java
+@@ -15,7 +15,9 @@
+  */
+ package org.teavm.backend.wasm.intrinsics;
+ 
++import java.util.function.BiConsumer;
+ import org.teavm.backend.wasm.WasmFunctionTypes;
++import org.teavm.backend.wasm.cache.WasmGCEntityKeySource;
+ import org.teavm.backend.wasm.model.WasmFunction;
+ import org.teavm.backend.wasm.model.WasmModule;
+ import org.teavm.backend.wasm.model.WasmNumType;
+@@ -23,7 +25,10 @@ import org.teavm.backend.wasm.model.WasmType;
+ import org.teavm.backend.wasm.model.instruction.WasmInstructionBuilder;
+ import org.teavm.model.instructions.InvokeInstruction;
+ 
+-public class SystemIntrinsic implements WasmGCInlineIntrinsic {
++public class SystemIntrinsic implements WasmGCInlineIntrinsic, WasmGCEntityKeySource {
++    private static final String CURRENT_TIME_KEY = "currentTimeMillis";
++    private static final String KILL_KEY = "kill";
++
+     private WasmFunctionTypes functionTypes;
+     private WasmModule module;
+     private WasmFunction currentTimeFunction;
+@@ -39,27 +44,57 @@ public class SystemIntrinsic implements WasmGCInlineIntrinsic {
+             WasmInstructionBuilder builder) {
+         switch (invocation.getMethod().getName()) {
+             case "currentTimeMillis":
+-                if (currentTimeFunction == null) {
+-                    currentTimeFunction = new WasmFunction(functionTypes.of(WasmType.FLOAT64));
+-                    currentTimeFunction.setName("teavm@currentTimeMillis");
+-                    currentTimeFunction.setImportName("currentTimeMillis");
+-                    currentTimeFunction.setImportModule("teavmDate");
+-                    module.functions.add(currentTimeFunction);
+-                }
+-                builder.call(currentTimeFunction).convert(WasmNumType.FLOAT64, WasmNumType.INT64, true);
++                builder.call(getCurrentTimeFunction()).convert(WasmNumType.FLOAT64, WasmNumType.INT64, true);
+                 break;
+             case "exit":
+-                if (killFunction == null) {
+-                    killFunction = new WasmFunction(functionTypes.of(null, WasmType.INT32));
+-                    killFunction.setName("teavm@kill");
+-                    killFunction.setImportName("kill");
+-                    killFunction.setImportModule("teavm");
+-                    module.functions.add(killFunction);
+-                }
+                 context.emitLocal(builder, invocation.getArguments().get(0))
+-                        .call(killFunction)
++                        .call(getKillFunction())
+                         .unreachable();
+                 break;
+         }
+     }
++
++    private WasmFunction getCurrentTimeFunction() {
++        if (currentTimeFunction == null) {
++            currentTimeFunction = new WasmFunction(functionTypes.of(WasmType.FLOAT64));
++            currentTimeFunction.setName("teavm@currentTimeMillis");
++            currentTimeFunction.setImportName("currentTimeMillis");
++            currentTimeFunction.setImportModule("teavmDate");
++            module.functions.add(currentTimeFunction);
++        }
++        return currentTimeFunction;
++    }
++
++    private WasmFunction getKillFunction() {
++        if (killFunction == null) {
++            killFunction = new WasmFunction(functionTypes.of(null, WasmType.INT32));
++            killFunction.setName("teavm@kill");
++            killFunction.setImportName("kill");
++            killFunction.setImportModule("teavm");
++            module.functions.add(killFunction);
++        }
++        return killFunction;
++    }
++
++    @Override
++    public void collectEntityKeys(BiConsumer<Object, String> sink) {
++        if (currentTimeFunction != null) {
++            sink.accept(currentTimeFunction, CURRENT_TIME_KEY);
++        }
++        if (killFunction != null) {
++            sink.accept(killFunction, KILL_KEY);
++        }
++    }
++
++    @Override
++    public WasmFunction resolveFunction(String key) {
++        switch (key) {
++            case CURRENT_TIME_KEY:
++                return getCurrentTimeFunction();
++            case KILL_KEY:
++                return getKillFunction();
++            default:
++                return null;
++        }
++    }
+ }
+diff --git a/core/src/main/java/org/teavm/backend/wasm/intrinsics/reflection/ProxyIntrinsic.java b/core/src/main/java/org/teavm/backend/wasm/intrinsics/reflection/ProxyIntrinsic.java
+index ff036daf2..07a9f9629 100644
+--- a/core/src/main/java/org/teavm/backend/wasm/intrinsics/reflection/ProxyIntrinsic.java
++++ b/core/src/main/java/org/teavm/backend/wasm/intrinsics/reflection/ProxyIntrinsic.java
+@@ -17,7 +17,9 @@ package org.teavm.backend.wasm.intrinsics.reflection;
+ 
+ import java.lang.reflect.Method;
+ import java.lang.reflect.Proxy;
++import java.util.ArrayList;
+ import java.util.HashSet;
++import org.teavm.backend.wasm.cache.WasmGCIntrinsicState;
+ import org.teavm.backend.wasm.generate.methods.WasmGCGenerationUtil;
+ import org.teavm.backend.wasm.intrinsics.WasmGCCodeGenContext;
+ import org.teavm.backend.wasm.intrinsics.WasmGCInlineIntrinsic;
+@@ -29,7 +31,7 @@ import org.teavm.model.instructions.InvokeInstruction;
+ import org.teavm.reflection.ReflectionDependencyListener;
+ import org.teavm.runtime.reflect.ClassInfo;
+ 
+-public class ProxyIntrinsic implements WasmGCInlineIntrinsic {
++public class ProxyIntrinsic implements WasmGCInlineIntrinsic, WasmGCIntrinsicState {
+     private ReflectionDependencyListener reflection;
+     private WasmGCCodeGenContext codeGenContext;
+     private ProxyIntrinsicContext intrinsicContext;
+@@ -54,6 +56,24 @@ public class ProxyIntrinsic implements WasmGCInlineIntrinsic {
+         }
+     }
+ 
++    @Override
++    public String describeState(MethodReference method) {
++        if (!method.getName().equals("registerProxyClasses")) {
++            return "";
++        }
++        var acquiredMethods = new ArrayList<MethodReference>();
++        for (var proxyMethod : reflection.getProxyReflectionMethods()) {
++            var methodDep = codeGenContext.dependency().getMethod(proxyMethod);
++            if (methodDep != null && methodDep.isUsed()) {
++                var methodToAcquire = reflection.getProxyWorkerAcquireMethod(proxyMethod);
++                if (!acquiredMethods.contains(methodToAcquire)) {
++                    acquiredMethods.add(methodToAcquire);
++                }
++            }
++        }
++        return acquiredMethods + " " + reflection.getProxyClasses();
++    }
++
+     private void registerProxyClasses(WasmInstructionBuilder builder) {
+         var initializedMethods = new HashSet<MethodReference>();
+         for (var method : reflection.getProxyReflectionMethods()) {
+diff --git a/core/src/main/java/org/teavm/cache/AlwaysFreshCacheStatus.java b/core/src/main/java/org/teavm/cache/AlwaysFreshCacheStatus.java
+new file mode 100644
+index 000000000..ebc6ff385
+--- /dev/null
++++ b/core/src/main/java/org/teavm/cache/AlwaysFreshCacheStatus.java
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.cache;
++
++import org.teavm.model.MethodReference;
++
++public class AlwaysFreshCacheStatus implements CacheStatus {
++    public static final AlwaysFreshCacheStatus INSTANCE = new AlwaysFreshCacheStatus();
++
++    private AlwaysFreshCacheStatus() {
++    }
++
++    @Override
++    public boolean isStaleClass(String className) {
++        return false;
++    }
++
++    @Override
++    public boolean isStaleMethod(MethodReference method) {
++        return false;
++    }
++}
+diff --git a/core/src/main/java/org/teavm/cache/ProgramFingerprint.java b/core/src/main/java/org/teavm/cache/ProgramFingerprint.java
+new file mode 100644
+index 000000000..f26094b78
+--- /dev/null
++++ b/core/src/main/java/org/teavm/cache/ProgramFingerprint.java
+@@ -0,0 +1,85 @@
++/*
++ *  Copyright 2026 Alexey Andreev.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.teavm.cache;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import org.teavm.model.ProgramReader;
++import org.teavm.model.ReferenceCache;
++
++/**
++ * Identifies a program by its full serialized form, so that a cache entry derived from one program can tell
++ * whether the program it would be derived from now is the same one.
++ */
++public final class ProgramFingerprint {
++    private ProgramFingerprint() {
++    }
++
++    public static String of(ProgramReader program) {
++        var symbols = new RecordingSymbolTable();
++        var output = new ByteArrayOutputStream();
++        try {
++            new ProgramIO(new ReferenceCache(), symbols, symbols, symbols).write(program, output);
++        } catch (IOException e) {
++            throw new UncheckedIOException(e);
++        }
++        try {
++            var messageDigest = MessageDigest.getInstance("SHA-256");
++            messageDigest.update(output.toByteArray());
++            // the encoding refers to names by index, so the names themselves are part of the identity
++            for (var symbol : symbols.symbols) {
++                var bytes = symbol.getBytes(StandardCharsets.UTF_8);
++                messageDigest.update(new byte[] { (byte) (bytes.length >>> 24), (byte) (bytes.length >>> 16),
++                        (byte) (bytes.length >>> 8), (byte) bytes.length });
++                messageDigest.update(bytes);
++            }
++            var digest = messageDigest.digest();
++            var result = new StringBuilder(digest.length * 2);
++            for (var b : digest) {
++                result.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
++            }
++            return result.toString();
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    private static class RecordingSymbolTable implements SymbolTable {
++        final List<String> symbols = new ArrayList<>();
++        private final Map<String, Integer> indexes = new HashMap<>();
++
++        @Override
++        public String at(int index) {
++            return symbols.get(index);
++        }
++
++        @Override
++        public int lookup(String symbol) {
++            return indexes.computeIfAbsent(symbol, s -> {
++                symbols.add(s);
++                return symbols.size() - 1;
++            });
++        }
++    }
++}
+diff --git a/core/src/main/java/org/teavm/cache/ProgramIO.java b/core/src/main/java/org/teavm/cache/ProgramIO.java
+index c20634081..3433b055c 100644
+--- a/core/src/main/java/org/teavm/cache/ProgramIO.java
++++ b/core/src/main/java/org/teavm/cache/ProgramIO.java
+@@ -262,7 +262,8 @@ public class ProgramIO {
+                         break;
+                     }
+                     case 126:
+-                        location = new TextLocation(inliningInfo.getFileName(), inliningInfo.getLine());
++                        location = new TextLocation(inliningInfo.getFileName(), inliningInfo.getLine(),
++                                inliningInfo.getParent());
+                         inliningInfo = inliningInfo.getParent();
+                         break;
+                     default: {
+@@ -726,13 +727,10 @@ public class ProgramIO {
+         public void invoke(VariableReader receiver, VariableReader instance, MethodReference method,
+                 List<? extends VariableReader> arguments, InvocationType type) {
+             try {
+-                switch (type) {
+-                    case SPECIAL:
+-                        output.writeUnsigned(instance == null ? 79 : 80);
+-                        break;
+-                    case VIRTUAL:
+-                        output.writeUnsigned(81);
+-                        break;
++                if (type == InvocationType.VIRTUAL) {
++                    output.writeUnsigned(81);
++                } else {
++                    output.writeUnsigned(instance == null ? 79 : 80);
+                 }
+                 output.writeUnsigned(receiver != null ? receiver.getIndex() + 1 : 0);
+                 if (instance != null) {
+diff --git a/core/src/main/java/org/teavm/cache/VarDataInput.java b/core/src/main/java/org/teavm/cache/VarDataInput.java
+index 7c0050bf3..1908f5717 100644
+--- a/core/src/main/java/org/teavm/cache/VarDataInput.java
++++ b/core/src/main/java/org/teavm/cache/VarDataInput.java
+@@ -118,11 +118,15 @@ public class VarDataInput {
+             return null;
+         }
+         sz--;
+-        char[] chars = new char[sz];
++        if (sz < 0) {
++            throw new IOException("Invalid string length");
++        }
++        // the length may come from a damaged file, so the buffer grows only as characters are actually read
++        var chars = new StringBuilder(Math.min(sz, 1024));
+         for (int i = 0; i < sz; ++i) {
+-            chars[i] = (char) readUnsigned();
++            chars.append((char) readUnsigned());
+         }
+-        return new String(chars);
++        return chars.toString();
+     }
+ 
+     public byte[] readBytes() throws IOException {
+diff --git a/core/src/main/java/org/teavm/cache/VarDataOutput.java b/core/src/main/java/org/teavm/cache/VarDataOutput.java
+index 923fc3bcd..78b235f4e 100644
+--- a/core/src/main/java/org/teavm/cache/VarDataOutput.java
++++ b/core/src/main/java/org/teavm/cache/VarDataOutput.java
+@@ -53,7 +53,8 @@ public class VarDataOutput implements Closeable {
+     }
+ 
+     public void writeFloat(float value) throws IOException {
+-        if (value == 0) {
++        // Only positive zero takes the short form; negative zero goes through the general encoding with its sign
++        if (Float.floatToRawIntBits(value) == 0) {
+             writeUnsigned(0);
+             return;
+         }
+@@ -70,7 +71,7 @@ public class VarDataOutput implements Closeable {
+     }
+ 
+     public void writeDouble(double value) throws IOException {
+-        if (value == 0) {
++        if (Double.doubleToRawLongBits(value) == 0) {
+             writeUnsigned(0);
+             return;
+         }
+diff --git a/core/src/main/java/org/teavm/vm/TeaVM.java b/core/src/main/java/org/teavm/vm/TeaVM.java
+index b432b14a2..49ac25df7 100644
+--- a/core/src/main/java/org/teavm/vm/TeaVM.java
++++ b/core/src/main/java/org/teavm/vm/TeaVM.java
+@@ -37,6 +37,7 @@ import org.teavm.cache.AnnotationAwareCacheStatus;
+ import org.teavm.cache.CacheStatus;
+ import org.teavm.cache.EmptyProgramCache;
+ import org.teavm.cache.ProgramDependencyExtractor;
++import org.teavm.cache.ProgramFingerprint;
+ import org.teavm.common.ServiceRepository;
+ import org.teavm.dependency.BootstrapMethodSubstitutor;
+ import org.teavm.dependency.ClassSourcePacker;
+@@ -148,6 +149,8 @@ public class TeaVM implements TeaVMHost, ServiceRepository {
+             ValueType.arrayOf(ValueType.object("java.lang.String")), ValueType.VOID);
+     public static final MethodDescriptor SHORT_MAIN_METHOD_DESC = new MethodDescriptor("main", ValueType.VOID);
+     private static final MethodDescriptor CLINIT_DESC = new MethodDescriptor("<clinit>", ValueType.VOID);
++    private static final String INPUT_PROGRAM_DEPENDENCY = "#input-program:";
++    private static final String PROGRAM_OPTIONS_DEPENDENCY = "#program-options:";
+ 
+     private final DependencyAnalyzer dependencyAnalyzer;
+     private final AccumulationDiagnostics diagnostics = new AccumulationDiagnostics();
+@@ -854,18 +857,59 @@ public class TeaVM implements TeaVMHost, ServiceRepository {
+             return;
+         }
+ 
++        if (programCache == EmptyProgramCache.INSTANCE) {
++            method.setProgram(optimizeMethodCacheMiss(method, ProgramUtils.copy(method.getProgram())));
++            return;
++        }
++
++        // Devirtualization, inlining and class initialization elimination rewrite a method's program using the
++        // rest of the program, so a cached optimized program is only valid for the very program it was made from
++        var optionsDependency = programOptionsDependency();
++        var inputDependency = INPUT_PROGRAM_DEPENDENCY + ProgramFingerprint.of(method.getProgram());
+         Program optimizedProgram = !cacheStatus.isStaleMethod(method.getReference())
+-                ? programCache.get(method.getReference(), cacheStatus)
++                ? programCache.get(method.getReference(), programCacheStatus(optionsDependency, inputDependency))
+                 : null;
+         if (optimizedProgram == null) {
+             optimizedProgram = optimizeMethodCacheMiss(method, ProgramUtils.copy(method.getProgram()));
+             Program finalProgram = optimizedProgram;
+-            programCache.store(method.getReference(), finalProgram,
+-                    () -> programDependencyExtractor.extractDependencies(finalProgram));
++            programCache.store(method.getReference(), finalProgram, () -> withMarkers(
++                    programDependencyExtractor.extractDependencies(finalProgram), optionsDependency, inputDependency));
+         }
+         method.setProgram(optimizedProgram);
+     }
+ 
++    private String programOptionsDependency() {
++        return PROGRAM_OPTIONS_DEPENDENCY + optimizationLevel + ";assertionsRemoved=" + assertionsRemoved + ";"
++                + target.getProgramOptionsFingerprint();
++    }
++
++    // Programs cached by other optimization levels or target options, or by the other pipeline, are not reused
++    private CacheStatus programCacheStatus(String optionsDependency, String inputDependency) {
++        return new CacheStatus() {
++            @Override
++            public boolean isStaleClass(String className) {
++                if (className.startsWith(PROGRAM_OPTIONS_DEPENDENCY)) {
++                    return !className.equals(optionsDependency);
++                }
++                if (className.startsWith(INPUT_PROGRAM_DEPENDENCY)) {
++                    return !className.equals(inputDependency);
++                }
++                return cacheStatus.isStaleClass(className);
++            }
++
++            @Override
++            public boolean isStaleMethod(MethodReference methodReference) {
++                return cacheStatus.isStaleMethod(methodReference);
++            }
++        };
++    }
++
++    private static String[] withMarkers(String[] dependencies, String... markers) {
++        var result = Arrays.copyOf(dependencies, dependencies.length + markers.length);
++        System.arraycopy(markers, 0, result, dependencies.length, markers.length);
++        return result;
++    }
++
+     private Program optimizeMethodCacheMiss(MethodHolder method, Program optimizedProgram) {
+         target.beforeOptimizations(optimizedProgram, method);
+ 
+@@ -1162,21 +1206,34 @@ public class TeaVM implements TeaVMHost, ServiceRepository {
+                     }
+                 }
+ 
++                var optionsDependency = programOptionsDependency();
++                Function<MethodHolder, Program> optimizer = method -> {
++                    var program = ProgramUtils.copy(classReader.getMethod(method.getDescriptor()).getProgram());
++                    clinitInsertion.apply(method, program);
++                    if (assertionRemoval != null) {
++                        assertionRemoval.apply(program);
++                    }
++                    target.beforeInlining(program, method);
++                    return optimizeMethodCacheMiss(method, program);
++                };
+                 Function<MethodHolder, Program> programSupplier = method -> {
++                    if (programCache == EmptyProgramCache.INSTANCE) {
++                        return optimizer.apply(method);
++                    }
++                    // class transformers can derive a program from settings or resources rather than from
++                    // the class file, so the cached program is only valid for the very program it was made from
++                    var inputDependency = INPUT_PROGRAM_DEPENDENCY
++                            + ProgramFingerprint.of(classReader.getMethod(method.getDescriptor()).getProgram());
+                     Program program = !cacheStatus.isStaleMethod(method.getReference())
+-                            ? programCache.get(method.getReference(), cacheStatus)
++                            ? programCache.get(method.getReference(),
++                                    programCacheStatus(optionsDependency, inputDependency))
+                             : null;
+                     if (program == null) {
+-                        program = ProgramUtils.copy(classReader.getMethod(method.getDescriptor()).getProgram());
+-                        clinitInsertion.apply(method, program);
+-                        if (assertionRemoval != null) {
+-                            assertionRemoval.apply(program);
+-                        }
+-                        target.beforeInlining(program, method);
+-                        program = optimizeMethodCacheMiss(method, program);
++                        program = optimizer.apply(method);
+                         Program finalProgram = program;
+-                        programCache.store(method.getReference(), finalProgram,
+-                                () -> programDependencyExtractor.extractDependencies(finalProgram));
++                        programCache.store(method.getReference(), finalProgram, () -> withMarkers(
++                                programDependencyExtractor.extractDependencies(finalProgram), optionsDependency,
++                                inputDependency));
+                     }
+                     return program;
+                 };
+diff --git a/core/src/main/java/org/teavm/vm/TeaVMTarget.java b/core/src/main/java/org/teavm/vm/TeaVMTarget.java
+index dbb26d0f7..5e388bab3 100644
+--- a/core/src/main/java/org/teavm/vm/TeaVMTarget.java
++++ b/core/src/main/java/org/teavm/vm/TeaVMTarget.java
+@@ -77,4 +77,12 @@ public interface TeaVMTarget {
+     default boolean filterClassInitializer(String initializer) {
+         return true;
+     }
++
++    /**
++     * Describes the options of this target that affect the programs it transforms before and during
++     * optimization, so that programs cached under different options are not mixed.
++     */
++    default String getProgramOptionsFingerprint() {
++        return "";
++    }
+ }

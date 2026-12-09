@@ -1,0 +1,11 @@
+Run ID: rd7cdk5mq80xbxa7vf4rh4qhfs8kkpj0
+Solver: Orion
+Run: Orion #2
+Verdict: FAIL_REGRESSION
+Status: completed
+State: stale
+Sequence length: 416590.0
+Compacted: yes
+Re-eval round: 
+Created: 2026-12-06 15:44 UTC
+Summary: The agent implemented substantial main-memory full-text and resource support, passing all 967 graded baseline tests and 11 of 14 new tests. The remaining failures expose regressed disk-resource error diagnostics and a main-memory directory rename that incorrectly fails. Missing offline GeoTools dependencies separately prevented full-reactor validation, but did not cause the graded failures.

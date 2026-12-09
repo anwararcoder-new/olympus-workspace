@@ -1,0 +1,1 @@
+Keep embedded modules when writing Grain artifacts

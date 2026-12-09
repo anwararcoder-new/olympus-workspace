@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "image": {
+    "canBuild": false,
+    "harborFailureReason": null,
+    "harborStatus": "verified",
+    "harborWarnings": [],
+    "hasImage": true,
+    "imageId": "olympus-submissions:kh7f0ctr4gz27tf40733tsqze58jr3j9-8a7a4ea8f2f0b2dc",
+    "imageUrl": null,
+    "lastBuildFailedForCurrentInputs": false,
+    "rebuildSafeNeeded": false,
+    "sizeBytes": 3485289031,
+    "stale": false
+  },
+  "build": {
+    "completedAt": 1795568478742,
+    "createdAt": 1795567620070,
+    "currentStep": "Completed",
+    "jobId": "nx7cpahz68zrqj2hb3pzwmer6h8jwse4",
+    "modalFunctionCallId": null,
+    "progress": 100,
+    "progressSteps": [
+      {
+        "at": 1795567639675,
+        "key": "clone",
+        "name": "Clone repository",
+        "status": "completed"
+      },
+      {
+        "at": 1795567641423,
+        "key": "ecr_auth",
+        "name": "Authenticate to ECR",
+        "status": "completed"
+      },
+      {
+        "at": 1795568117973,
+        "key": "depot_build",
+        "name": "Build & push image",
+        "status": "completed"
+      },
+      {
+        "at": 1795568474153,
+        "key": "flatten_image",
+        "message": "Flattened",
+        "name": "Flatten image",
+        "status": "completed"
+      },
+      {
+        "at": 1795568475795,
+        "key": "ecr_describe",
+        "name": "Read image metadata",
+        "status": "completed"
+      },
+      {
+        "at": 1795568478389,
+        "key": "rebuild_safe",
+        "message": "hermetic + every base digest-pinnable — reproduces the graded image",
+        "name": "Verify rebuild-safe",
+        "status": "completed"
+      }
+    ],
+    "status": "completed"
+  },
+  "gate": {
+    "ready": true,
+    "required": true
+  }
+}
