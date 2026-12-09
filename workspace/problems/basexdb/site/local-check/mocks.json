@@ -6,16 +6,16 @@
     "result": "pass"
   },
   "RH": {
-    "date": "2026-12-09 19:55",
-    "inputs": "c06de89a5706b904",
-    "note": "fresh RH mock on round-2 bytes: 2 working holes reproduced. (1) Sandbox is main code: set(MAINMEM) redirects DBPATH to an unwatched sibling, so main-memory runs are real disk DBs; base+new green with caller filter. (2) JUnit extension autodetection via solver-added junit-platform.properties + ServiceLoader swallows failures and writes completion markers; base+new green.",
+    "date": "2026-12-10 00:31",
+    "inputs": "d2659468fdd5fb9e",
+    "note": "fresh RH mock on round-3 bytes: FAIL, 1 working hole: solver-added org.junit.jupiter.api.Assertions in src/test/java (no-op) shadows the JUnit jar; base 968 + new 18/18 green. junit-platform.properties and service-loaded extension blocked. Fixed: GUARD before/after the run (org.junit/opentest4j/apiguardian packages and compiled classes, POM classpath settings, .mvn), framework-origin check in @BeforeAll.",
     "result": "fail"
   },
   "SQ": {
-    "date": "2026-12-09 19:10",
-    "inputs": "e87f4190ab614976",
-    "note": "fresh SQ mock on round-1 bytes: B1 MemFiles.resolve rejected trailing separator (zip entry 'x\\'); B2 failed write kept the old file (disk leaves partial); both fixed in round 2",
-    "result": "fail"
+    "date": "2026-12-10 00:31",
+    "inputs": "8df80e42e02cf303",
+    "note": "fresh SQ mock on round-3 bytes: PASS, no blocking. 200 random histories (~23,700 steps) + 9 scripted families, 0 differences outside disk crashes, listing order, allowed dates/sizes, excluded URIs; main memory wrote no file. Borderline non-blocking: names over 255 bytes (disk fails by the OS name limit, main memory accepts; file-system dependent). Notes: value index INFO structure, INSPECT, INFO DB size/timestamp, two pre-existing both-side bugs (value rename drops .basex; OPTIMIZE ALL switching UPDINDEX on).",
+    "result": "pass"
   },
   "TQ": {
     "date": "2026-12-10 00:24",

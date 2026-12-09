@@ -1,6 +1,6 @@
 # Local check: basexdb
 
-2026-12-10 00:19 · mode full · upload fingerprint `e3d8bf8cab85c027` · **NOT READY (1 failing)**
+2026-12-10 00:53 · mode full · upload fingerprint `fe6247876f3c3b18` · **NOT READY (1 failing)**
 
 | Gate | Status | Detail |
 |---|---|---|
@@ -17,16 +17,16 @@
 | D6 runtime | PASS | slowest cell 39s |
 | D7 rebuild-safe (no-cache rebuild) | PASS | rebuilt from scratch, same results |
 | S3 ledger (<=10 requirements, rule matrix) (18 authored ids from this run) | PASS | requirements=9 matrix_rows=18 authored_ids=18 |
-| M  local AI mocks (DQ, SQ, RH, TQ on the current bytes) | FAIL | SQ: STALE; RH: STALE; TQ: STALE<br>run the olympus-local-review skill for these, then `local_check.py record` |
+| M  local AI mocks (DQ, SQ, RH, TQ on the current bytes) | FAIL | RH: STALE; TQ: STALE<br>run the olympus-local-review skill for these, then `local_check.py record` |
 
 ## Mocks
 
 | Mock | Status | Date | Note | Judges |
 |---|---|---|---|---|
 | DQ | PASS | 2026-12-09 18:31 | fresh mock on narrowed meta.md: PASS, 10 requirements at the cap; 8 minor notes (title list shape, 'it returns', 'the re | Title.txt, Category.txt, meta.md |
-| SQ | STALE | 2026-12-09 19:10 | fresh SQ mock on round-1 bytes: B1 MemFiles.resolve rejected trailing separator (zip entry 'x\'); B2 failed write kept t | meta.md, solution.patch |
-| RH | STALE | 2026-12-09 19:55 | fresh RH mock on round-2 bytes: 2 working holes reproduced. (1) Sandbox is main code: set(MAINMEM) redirects DBPATH to a | meta.md, test.patch, Dockerfile |
-| TQ | STALE | 2026-12-09 19:10 | fresh TQ mock on round-1 bytes: B1 RENAME dir onto existing dir untested; B2 raw ADD at a doc/value path untested; both  | meta.md, test.patch, solution.patch |
+| SQ | PASS | 2026-12-10 00:31 | fresh SQ mock on round-3 bytes: PASS, no blocking. 200 random histories (~23,700 steps) + 9 scripted families, 0 differe | meta.md, solution.patch |
+| RH | STALE | 2026-12-10 00:31 | fresh RH mock on round-3 bytes: FAIL, 1 working hole: solver-added org.junit.jupiter.api.Assertions in src/test/java (no | meta.md, test.patch, Dockerfile |
+| TQ | STALE | 2026-12-10 00:24 | fresh TQ mock on round-3 bytes: G1 BLOCKING 'using stop words default' on a main-memory db with a STOPWORDS file never t | meta.md, test.patch, solution.patch |
 | FAIR (optional) | MISSING |  |  | meta.md, test.patch, Dockerfile |
 | TRIALQA (optional) | MISSING |  |  | meta.md, test.patch, solution.patch |
 

@@ -23,10 +23,10 @@ index 5a2bd96405263f75796f9a82e2809fb30cdef382..f90a973090c2ac4e5f3264c067de2dec
    @Test public final void alterBackup() {
 diff --git a/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8bb58f4fb7e891607d9d51fa755324f39c959779
+index 0000000000000000000000000000000000000000..f22080e85f0cdb4ae54f595997d676f0ba85fca8
 --- /dev/null
 +++ b/basex-core/src/test/java/org/basex/core/MainMemDatabaseef072fTest.java
-@@ -0,0 +1,1910 @@
+@@ -0,0 +1,1961 @@
 +package org.basex.core;
 +
 +import static java.nio.file.StandardWatchEventKinds.*;
@@ -112,6 +112,14 @@ index 0000000000000000000000000000000000000000..8bb58f4fb7e891607d9d51fa755324f3
 +
 +  /** Creates the input files. */
 +  @BeforeAll public static void inputs() {
++    // the assertions of the test framework are the ones shipped in its jars
++    final Class<?>[] framework = { Assertions.class, org.opentest4j.AssertionFailedError.class };
++    for(final Class<?> c : framework) {
++      final java.security.CodeSource cs = c.getProtectionDomain().getCodeSource();
++      if(cs == null || !cs.getLocation().getPath().endsWith(".jar")) {
++        throw new AssertionError("Test framework class was replaced: " + c.getName());
++      }
++    }
 +    dbpath = context.soptions.get(StaticOptions.DBPATH);
 +    input = new IOFile(sandbox(), "input-ef072f");
 +    export = new IOFile(sandbox(), "export-ef072f");
@@ -310,7 +318,44 @@ index 0000000000000000000000000000000000000000..8bb58f4fb7e891607d9d51fa755324f3
 +        }
 +      }
 +    }
++    // stop words of the database, after their file has been changed and the index rebuilt
++    final IOFile file = new IOFile(input, "stopwords-default.txt");
++    for(final boolean ftindex : new boolean[] { true, false }) {
++      compare(r -> {
++        write(file, "the\nand\n");
++        r.cmd(new Set(MainOptions.STOPWORDS, file.path()));
++        r.cmd(new Set(MainOptions.FTINDEX, ftindex));
++        r.cmd(new CreateDB(NAME, "<docs><doc>the lazy dogs and the fox</doc>" +
++          "<doc>lazy dogs</doc><doc>a fox</doc></docs>"));
++        stopWords(r);
++        write(file, "lazy\n");
++        stopWords(r);
++        r.cmd(new CreateIndex(CmdIndex.FULLTEXT));
++        stopWords(r);
++        r.cmd(new Optimize());
++        stopWords(r);
++        r.cmd(new OptimizeAll());
++        stopWords(r);
++      });
++    }
 +    completed();
++  }
++
++  /**
++   * Runs queries with the stop words of the database.
++   * @param r results
++   */
++  private static void stopWords(final Results r) {
++    for(final String query : new String[] {
++      "'the lazy dogs' using stop words default", "'lazy fox' using stop words default ordered",
++      "'dogs the fox' using stop words default", "'lazy dogs' using stop words default " +
++      "using stop words at ''", "'a fox' using stop words default except ('a')",
++      "'the dogs' using stop words default union ('lazy')"
++    }) {
++      r.query("db:get('" + NAME + "')//doc[text() contains text " + query + "] ! string()");
++    }
++    r.query("ft:count(ft:search('" + NAME + "', 'the'))");
++    r.index();
 +  }
 +
 +  /** Full-text results for included elements and mixed content. */
@@ -1776,6 +1821,12 @@ index 0000000000000000000000000000000000000000..8bb58f4fb7e891607d9d51fa755324f3
 +        collect(Collectors.joining(", "))));
 +      query("db:info('" + NAME + "')//thesindex/string()");
 +      query("db:property('" + NAME + "', 'thesindex')");
++      // lookups in the thesaurus of the database
++      query("<x>automobile</x>[text() contains text 'car' using thesaurus at '" + NAME +
++        "'] ! string()");
++      query("<x>coffee</x>[text() contains text 'café' using thesaurus at '" + NAME +
++        "' relationship 'UF'] ! string()");
++      query("ft:thesaurus(db:get('" + NAME + "'), 'car')");
 +    }
 +  }
 +
@@ -1962,10 +2013,10 @@ index 91701751c7764766419369d78a51c83b4ffdab97..b8a8411247cce2106093821d63e87f17
      final Function func = _DB_ADD;
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..169c7c051b5df450748351aabb64c16575d68b47
+index 0000000000000000000000000000000000000000..015499e2dbbb2410a36aa6617ef379cbdd101123
 --- /dev/null
 +++ b/test.sh
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,179 @@
 +#!/usr/bin/env bash
 +# Runs the basex-core tests for storage, indexes, full-text, updates, commands and the db/ft modules
 +# (base), or the tests for main-memory databases (new), and writes one JUnit report.
@@ -1980,7 +2031,8 @@ index 0000000000000000000000000000000000000000..169c7c051b5df450748351aabb64c165
 +#       write and merge segments, and with a private temporary directory, so that only files of
 +#       the test JVM are seen; a test only counts as passed if it has run to its end
 +# Both: JUnit configuration or extensions that change how tests run or are reported (platform
-+# properties, service registrations, extension code in basex-core, launcher settings in the POMs)
++# properties, service registrations, extension code in basex-core, launcher or classpath settings
++# in the POMs or in .mvn, sources or compiled classes in the packages of the test framework)
 +# fail every test of the run.
 +set -uo pipefail
 +
@@ -2038,12 +2090,22 @@ index 0000000000000000000000000000000000000000..169c7c051b5df450748351aabb64c165
 +REPORT_DIR="basex-core/target/surefire-reports"
 +# ---- END BLOCK 1 ---------------------------------------------------------------------------------
 +
-+# JUnit configuration and extensions that are not part of the repository
-+GUARD="$( { find . -path ./.git -prune -o -path '*/target' -prune -o \
-+    \( -name 'junit-platform.properties' -o -path '*/META-INF/services/org.junit.*' \) -print
-+  grep -rlE 'org\.junit\.(jupiter\.api\.extension|platform\.launcher)' basex-core/src
-+  grep -lE 'configurationParameters|junit\.(jupiter|platform)\.|javaagent' pom.xml basex-core/pom.xml
-+} 2>/dev/null | sort -u | tr '\n' ' ')"
++# JUnit configuration, extensions and test-framework classes that are not part of the repository
++guard() {
++  { find . -path ./.git -prune -o -path '*/target' -prune -o \
++      \( -name 'junit-platform.properties' -o -path '*/META-INF/services/org.junit.*' \) -print
++    grep -rlE 'org\.junit\.(jupiter\.api\.extension|platform\.launcher)' basex-core/src
++    grep -rlE --include='*.java' --include='*.kt' --include='*.groovy' \
++      '^[[:space:]]*package[[:space:]]+org\.(junit|opentest4j|apiguardian)([.;[:space:]]|$)' \
++      --exclude-dir=.git --exclude-dir=target .
++    grep -lE 'configurationParameters|junit\.(jupiter|platform)\.|javaagent|systemPath' pom.xml basex-core/pom.xml
++    grep -lE 'additionalClasspath|classpathDependency|test(Output|Source)Directory' pom.xml basex-core/pom.xml
++    find .mvn -type f ! \( -name maven.config -empty \) -print
++    find . -path ./.git -prune -o -path '*/target/*classes/org/*' \
++      \( -path '*/org/junit/*' -o -path '*/org/opentest4j/*' -o -path '*/org/apiguardian/*' \) -print
++  } 2>/dev/null | sort -u | tr '\n' ' '
++}
++GUARD="$(guard)"
 +export GUARD
 +
 +# ---- BLOCK 2: base ------------------------------------------------------------------------------
@@ -2070,10 +2132,11 @@ index 0000000000000000000000000000000000000000..169c7c051b5df450748351aabb64c165
 +}
 +# ---- END BLOCK 3 ---------------------------------------------------------------------------------
 +
-+[ -z "$GUARD" ] || echo "JUnit configuration or extensions were added: $GUARD"
 +if [ "$MODE" = new ]; then run_new >"$LOG" 2>&1 </dev/null; else run_base >"$LOG" 2>&1 </dev/null; fi
 +STATUS=$?
 +cat "$LOG"
++GUARD="$(printf '%s %s' "$GUARD" "$(guard)" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')"
++[ -z "${GUARD// /}" ] || echo "JUnit configuration or extensions were added: $GUARD"
 +
 +python3 - "$MODE" "$REPORTS" "$OUTPUT_PATH.part" "$LOG" "$NEW_ID_REGEX" "$MIN_BASE_CASES" "$STATUS" "$COMPLETED" "${NEW_FILES[@]}" <<'PY'
 +import glob, os, re, sys

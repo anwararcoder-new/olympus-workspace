@@ -1,6 +1,6 @@
 {
-  "date": "2026-12-10 00:19",
-  "fingerprint": "e3d8bf8cab85c027",
+  "date": "2026-12-10 00:53",
+  "fingerprint": "fe6247876f3c3b18",
   "gates": [
     {
       "detail": "all upload files present",
@@ -68,7 +68,7 @@
       "status": "PASS"
     },
     {
-      "detail": "SQ: STALE; RH: STALE; TQ: STALE\nrun the olympus-local-review skill for these, then `local_check.py record`",
+      "detail": "RH: STALE; TQ: STALE\nrun the olympus-local-review skill for these, then `local_check.py record`",
       "gate": "M  local AI mocks (DQ, SQ, RH, TQ on the current bytes)",
       "status": "FAIL"
     }

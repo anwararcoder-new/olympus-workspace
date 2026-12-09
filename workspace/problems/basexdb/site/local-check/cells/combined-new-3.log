@@ -21,7 +21,7 @@ WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
 [INFO] --- buildnumber:3.4.0:create (default) @ basex ---
 [INFO] maven is executed in offline mode, Updating project files from SCM: skipped.
 [INFO] ShortRevision tag detected. The value is '7'.
-[INFO] Storing buildNumber: 15d4e61 at timestamp: 1796854395747
+[INFO] Storing buildNumber: 15d4e61 at timestamp: 1796856419820
 [WARNING] Cannot get the branch information from the git repository: 
 Detecting the current branch failed: fatal: ref HEAD is not a symbolic ref
 
@@ -611,7 +611,7 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-/tmp/repo-tests.ws5w2u/tmp/Sandbox-95/dots/: Updates are not written back.
+/tmp/repo-tests.dJb0i4/tmp/Sandbox-99/dots/: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
@@ -645,7 +645,7 @@ Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
 Sandbox.xml: Updates are not written back.
-[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.896 s -- in org.basex.core.MainMemDatabaseef072fTest
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.761 s -- in org.basex.core.MainMemDatabaseef072fTest
 [INFO] 
 [INFO] Results:
 [INFO] 
@@ -654,6 +654,6 @@ Sandbox.xml: Updates are not written back.
 [INFO] ------------------------------------------------------------------------
 [INFO] BUILD SUCCESS
 [INFO] ------------------------------------------------------------------------
-[INFO] Total time:  21.312 s
-[INFO] Finished at: 2026-12-09T22:13:36Z
+[INFO] Total time:  21.136 s
+[INFO] Finished at: 2026-12-09T22:47:20Z
 [INFO] ------------------------------------------------------------------------
